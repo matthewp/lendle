@@ -188,6 +188,7 @@ struct TUBuilder {
   lendle_tu tu{};
   const PragmaInfo &PI;
   llvm::DenseMap<const FunctionDecl *, bool> unsafeFnCache;
+  std::set<unsigned> unsafeUsed; // unsafe macros that marked a block or function
 
   TUBuilder(ASTContext &C, const PragmaInfo &PI) : C(C), SM(C.getSourceManager()), PI(PI) {
     // The core compares lifetimes with these, so they always exist.
@@ -255,14 +256,16 @@ struct TUBuilder {
   }
 
   // `unsafe { ... }`: the unsafe macro right before this block.
-  bool unsafeBlock(SourceLocation lbrace) const {
+  bool unsafeBlock(SourceLocation lbrace) {
     lbrace = SM.getExpansionLoc(lbrace);
     unsigned lo = SM.getFileOffset(lbrace);
     for (SourceLocation U : PI.unsafeLocs) {
       if (SM.getFileID(U) != SM.getFileID(lbrace) || SM.getFileOffset(U) >= lo)
         continue;
-      if (unsafeWord(U) && skipBlank(U, lo) == lo)
+      if (unsafeWord(U) && skipBlank(U, lo) == lo) {
+        unsafeUsed.insert(U.getRawEncoding());
         return true;
+      }
     }
     return false;
   }
@@ -298,6 +301,7 @@ struct TUBuilder {
         if (p[j - bo] == ';' || p[j - bo] == '{' || p[j - bo] == '}')
           clean = false;
       if (clean) {
+        unsafeUsed.insert(best.getRawEncoding());
         r = true;
         break;
       }
@@ -1032,6 +1036,14 @@ public:
       L.run(cfgTime);
     }
     T.finish();
+
+    // An unsafe that marks neither a block nor a function does nothing.
+    unsigned unusedId = C.getDiagnostics().getCustomDiagID(
+        DiagnosticsEngine::Warning,
+        "'unsafe' here applies to nothing: put it right before a block or a function");
+    for (SourceLocation U : PI->unsafeLocs)
+      if (isChecked(U) && !T.unsafeUsed.count(U.getRawEncoding()))
+        C.getDiagnostics().Report(U, unusedId);
     double lowerTime = since(t0);
 
     if (opts.dumpIR) {

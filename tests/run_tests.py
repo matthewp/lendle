@@ -156,24 +156,24 @@ STRIP = [
     (r"\bown\b\s?", ""),
     (r"\bregion_mark\b\s*", ""),
     (r"\bregion_release\b\s*", ""),
-    (r"\b(unsafe|unchecked)\b\s*", ""),
+    (r"\b(unsafe|unchecked)\b[ \t]*", ""),
 ]
 
 
-def same_code(demo_dir, name):
+def same_code(demo_dir, name, src=None):
     """Annotated vs annotation-free source: identical machine code."""
-    src = os.path.join(demo_dir, name + ".c")
+    src = src or os.path.join(demo_dir, name + ".c")
     text = open(src).read()
     for pat, rep in STRIP:
         text = re.sub(pat, rep, text)
     os.makedirs(OUT, exist_ok=True)
-    plain = os.path.join(OUT, name + "-plain.c")
+    plain = os.path.join(OUT, os.path.basename(name) + "-plain.c")
     open(plain, "w").write(text)
     ok = True
     for cc, ccname in [(GCC, "gcc"), (CLANG, "clang")]:
         dis = []
         for s, tag in [(src, "annotated"), (plain, "plain")]:
-            obj = os.path.join(OUT, f"{name}-{tag}-{ccname}.o")
+            obj = os.path.join(OUT, f"{os.path.basename(name)}-{tag}-{ccname}.o")
             subprocess.run([cc, "-O2", "-c", "-Wno-unknown-pragmas", "-I" + INCLUDE,
                             "-I" + demo_dir, s, "-o", obj], check=True)
             d = subprocess.run(["objdump", "-d", "--no-show-raw-insn", obj],
@@ -184,6 +184,27 @@ def same_code(demo_dir, name):
         record(f"{name} objdump -d identical, annotated vs stripped ({ccname}, "
                f"{len(dis[0].splitlines())} lines)", same)
     return ok
+
+
+# Unit tests that also have to build without lendle (the unsafe macro and
+# #pragma lendle unsafe(file) must vanish) and give the same machine code
+# as their annotation-free text.
+NORMAL_BUILD = ["unsafe_levels.c", "headers.c"]
+
+
+def normal_build(path):
+    name = os.path.basename(path)[:-2]
+    os.makedirs(OUT, exist_ok=True)
+    for cc, ccname in [(GCC, "gcc"), (CLANG, "clang")]:
+        obj = os.path.join(OUT, f"{name}-{ccname}.o")
+        # (gcc's own use-after-free warning sees some of the planted bugs)
+        extra = ["-Wno-use-after-free"] if ccname == "gcc" else []
+        p = subprocess.run([cc, "-std=gnu17", "-O2", "-Wall", "-Wextra", "-Wno-unknown-pragmas",
+                            *extra, "-Werror", "-I" + INCLUDE, "-c", path, "-o", obj],
+                           capture_output=True, text=True)
+        record(f"unit/{name}.c builds without lendle ({ccname})", p.returncode == 0,
+               p.stderr.strip()[:1000])
+    same_code(os.path.dirname(path), "unit/" + name, path)
 
 
 # The C checker core checks itself: every file (checked by default, with
@@ -231,6 +252,8 @@ def main():
     for f in sorted(os.listdir(unit)):
         if f.endswith(".c") and (not only or any(o in f for o in only)):
             check_file(os.path.join(unit, f), "unit/" + f)
+            if f in NORMAL_BUILD:
+                normal_build(os.path.join(unit, f))
     demos = os.path.join(ROOT, "demos")
     for name in sorted(os.listdir(demos)):
         d = os.path.join(demos, name)
