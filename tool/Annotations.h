@@ -1,4 +1,4 @@
-// Reading bc.* annotations out of clang types and declarations.
+// Reading lendle.* annotations out of clang types and declarations.
 #pragma once
 
 #include "clang/AST/Attr.h"
@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace bc {
+namespace lendle {
 
 // Pointer kind of one pointer level.
 enum class PK { None, Own, Ref, Mut };
@@ -37,10 +37,10 @@ Ann readAnn(clang::QualType T);
 // The type one pointer/array level down, keeping sugar (and so annotations).
 clang::QualType pointeeOf(clang::QualType T);
 
-// bc.lt list on a function or struct declaration ("a, b" split).
+// lendle.lt list on a function or struct declaration ("a, b" split).
 std::vector<std::string> declLifetimes(const clang::Decl *D);
 bool hasDeclAnnotation(const clang::Decl *D, llvm::StringRef name);
 
 std::vector<std::string> splitList(llvm::StringRef s);
 
-} // namespace bc
+} // namespace lendle

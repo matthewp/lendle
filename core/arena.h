@@ -4,9 +4,9 @@
 
 #include <stddef.h>
 
-#include "borrow.h"
-#ifdef __BORROWCK__
-#pragma bc checked
+#include "lendle.h"
+#ifdef __LENDLE__
+#pragma lendle checked
 #endif
 
 struct chunk {

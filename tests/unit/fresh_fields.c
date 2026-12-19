@@ -1,11 +1,11 @@
 // A struct fresh from malloc has no owned fields yet, so freeing it right
 // away is fine. Once a field has been stored, freeing the struct leaks it,
 // even on paths that join with "nothing stored". Found while making
-// bc-check's C core check itself: the old shortcut skipped the field check
+// lendle's C core check itself: the old shortcut skipped the field check
 // for any malloc'd struct, so a forgotten free(D->seen) went unnoticed.
 #include <stdlib.h>
-#include "borrow.h"
-#pragma bc checked
+#include "lendle.h"
+#pragma lendle checked
 
 struct d { int *own seen; int n; };
 void use(struct d *mut(_) d);

@@ -1,8 +1,8 @@
-// bc-check: command line driver.
+// lendle: command line driver.
 //
-//   bc-check [--debug] [--profile] [--dump-ir] file.c... [-- extra compiler flags]
+//   lendle [--debug] [--profile] [--dump-ir] file.c... [-- extra compiler flags]
 //
-// Each file is parsed as C23 with __BORROWCK__ defined, so borrow.h turns
+// Each file is parsed as C23 with __LENDLE__ defined, so lendle.h turns
 // the annotations into clang attributes.
 
 #include "Frontend.h"
@@ -16,27 +16,27 @@
 
 using namespace clang;
 
-#ifndef BC_RESOURCE_DIR
-#define BC_RESOURCE_DIR ""
+#ifndef LENDLE_RESOURCE_DIR
+#define LENDLE_RESOURCE_DIR ""
 #endif
 
 namespace {
 struct Action : ASTFrontendAction {
-  std::shared_ptr<bc::PragmaInfo> PI = std::make_shared<bc::PragmaInfo>();
-  bc::Options opts;
-  explicit Action(bc::Options o) : opts(o) {}
+  std::shared_ptr<lendle::PragmaInfo> PI = std::make_shared<lendle::PragmaInfo>();
+  lendle::Options opts;
+  explicit Action(lendle::Options o) : opts(o) {}
   bool BeginSourceFileAction(CompilerInstance &CI) override {
-    bc::registerPragmas(CI.getPreprocessor(), PI);
+    lendle::registerPragmas(CI.getPreprocessor(), PI);
     return true;
   }
   std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &CI,
                                                  StringRef) override {
-    return bc::makeConsumer(CI, PI, opts);
+    return lendle::makeConsumer(CI, PI, opts);
   }
 };
 
 struct Factory : tooling::FrontendActionFactory {
-  bc::Options opts;
+  lendle::Options opts;
   std::unique_ptr<FrontendAction> create() override {
     return std::make_unique<Action>(opts);
   }
@@ -44,12 +44,12 @@ struct Factory : tooling::FrontendActionFactory {
 } // namespace
 
 static void usage() {
-  llvm::errs() << "usage: bc-check [--debug] [--profile] [--dump-ir] file.c... [-- compiler flags]\n";
+  llvm::errs() << "usage: lendle [--debug] [--profile] [--dump-ir] file.c... [-- compiler flags]\n";
 }
 
 int main(int argc, char **argv) {
   std::vector<std::string> files, flags;
-  bc::Options opts;
+  lendle::Options opts;
   bool afterDashes = false;
   for (int i = 1; i < argc; i++) {
     if (afterDashes) {
@@ -77,11 +77,11 @@ int main(int argc, char **argv) {
     usage();
     return 2;
   }
-  std::vector<std::string> args = {"-std=c23", "-D__BORROWCK__",
+  std::vector<std::string> args = {"-std=c23", "-D__LENDLE__",
                                    "-Wno-unknown-pragmas",
                                    "-fno-color-diagnostics"};
-  if (strlen(BC_RESOURCE_DIR))
-    args.push_back(std::string("-resource-dir=") + BC_RESOURCE_DIR);
+  if (strlen(LENDLE_RESOURCE_DIR))
+    args.push_back(std::string("-resource-dir=") + LENDLE_RESOURCE_DIR);
   args.insert(args.end(), flags.begin(), flags.end());
   tooling::FixedCompilationDatabase DB(".", args);
   tooling::ClangTool Tool(DB, files);

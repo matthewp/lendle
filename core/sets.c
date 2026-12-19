@@ -3,7 +3,7 @@
 
 #include "core.h"
 
-#pragma bc checked
+#pragma lendle checked
 
 uint32_t iset_size(const struct iset *ref(_) s) { return s ? s->n : 0; }
 

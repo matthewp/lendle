@@ -1,8 +1,8 @@
 // Borrows through pointers stored in struct fields (found while making
-// bc-check's C core check itself).
+// lendle's C core check itself).
 #include <stddef.h>
-#include "borrow.h"
-#pragma bc checked
+#include "lendle.h"
+#pragma lendle checked
 
 struct table { int vals[4]; };
 

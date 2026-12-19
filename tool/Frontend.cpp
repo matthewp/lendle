@@ -1,5 +1,5 @@
-// bc-check frontend: lower the clang AST of a translation unit to the C IR
-// in include/bcir.h, run the C checker core on it, and turn the core's
+// lendle frontend: lower the clang AST of a translation unit to the C IR
+// in include/lendle_ir.h, run the C checker core on it, and turn the core's
 // diagnostics back into clang diagnostics.
 //
 // The frontend does everything that needs clang: pragmas, reading the
@@ -26,8 +26,8 @@
 #include <map>
 #include <unordered_map>
 
-#include "bcir.h"
-// borrow.h's annotation macros mean nothing to C++; don't let them leak.
+#include "lendle_ir.h"
+// lendle.h's annotation macros mean nothing to C++; don't let them leak.
 #undef own
 #undef ref
 #undef mut
@@ -39,19 +39,19 @@
 
 using namespace clang;
 
-namespace bc {
+namespace lendle {
 
 // ---------------------------------------------------------------------------
-// Pragmas: #pragma bc checked marks a file; unchecked expands to
-// _Pragma("bc unchecked"), and the block after it is found by position.
+// Pragmas: #pragma lendle checked marks a file; unchecked expands to
+// _Pragma("lendle unchecked"), and the block after it is found by position.
 
 namespace {
-class BCPragma : public PragmaHandler {
+class LendlePragma : public PragmaHandler {
   std::shared_ptr<PragmaInfo> PI;
   bool unchecked;
 
 public:
-  BCPragma(llvm::StringRef name, std::shared_ptr<PragmaInfo> PI, bool u)
+  LendlePragma(llvm::StringRef name, std::shared_ptr<PragmaInfo> PI, bool u)
       : PragmaHandler(name), PI(std::move(PI)), unchecked(u) {}
   void HandlePragma(Preprocessor &PP, PragmaIntroducer Intro, Token &Tok) override {
     SourceManager &SM = PP.getSourceManager();
@@ -68,17 +68,17 @@ public:
 } // namespace
 
 void registerPragmas(Preprocessor &PP, std::shared_ptr<PragmaInfo> PI) {
-  PP.AddPragmaHandler("bc", new BCPragma("checked", PI, false));
-  PP.AddPragmaHandler("bc", new BCPragma("unchecked", PI, true));
+  PP.AddPragmaHandler("lendle", new LendlePragma("checked", PI, false));
+  PP.AddPragmaHandler("lendle", new LendlePragma("unchecked", PI, true));
 }
 
-// Diagnostic texts, indexed by enum bc_diag_kind.
+// Diagnostic texts, indexed by enum lendle_diag_kind.
 struct DiagSpec {
   DiagnosticsEngine::Level level;
   const char *text;
 };
 
-static const DiagSpec kDiags[BC_D_Count] = {
+static const DiagSpec kDiags[LENDLE_D_Count] = {
     {DiagnosticsEngine::Error, "use of moved value '%0'"},
     {DiagnosticsEngine::Error, "use of '%0' after it was freed"},
     {DiagnosticsEngine::Error, "use of uninitialized owned pointer '%0'"},
@@ -142,81 +142,81 @@ static double since(Clock::time_point t) {
   return std::chrono::duration<double>(Clock::now() - t).count();
 }
 
-// Owns every array the bc_tu points into.
+// Owns every array the lendle_tu points into.
 struct TUBuilder {
   ASTContext &C;
   SourceManager &SM;
 
   std::deque<std::string> strStore;
   std::vector<const char *> strs;
-  std::unordered_map<std::string, bc_id> strIds;
-  std::deque<std::vector<bc_id>> lists;
-  std::deque<std::vector<bc_param>> paramLists;
-  std::deque<std::vector<bc_var>> varLists;
-  std::deque<std::vector<bc_node>> nodeLists;
-  std::deque<std::vector<bc_elem>> elemLists;
-  std::deque<std::vector<bc_block>> blockLists;
+  std::unordered_map<std::string, lendle_id> strIds;
+  std::deque<std::vector<lendle_id>> lists;
+  std::deque<std::vector<lendle_param>> paramLists;
+  std::deque<std::vector<lendle_var>> varLists;
+  std::deque<std::vector<lendle_node>> nodeLists;
+  std::deque<std::vector<lendle_elem>> elemLists;
+  std::deque<std::vector<lendle_block>> blockLists;
 
-  std::vector<bc_type> types;
-  llvm::DenseMap<void *, bc_id> typeIds;
-  std::vector<bc_record> records;
-  llvm::DenseMap<const RecordDecl *, bc_id> recIds;
-  std::vector<bc_field> fields;
-  llvm::DenseMap<const FieldDecl *, bc_id> fieldIds;
-  std::vector<bc_sig> sigs;
-  llvm::DenseMap<const FunctionDecl *, bc_id> sigIds;
-  std::vector<bc_decl> decls;
-  std::vector<bc_fn> fns;
+  std::vector<lendle_type> types;
+  llvm::DenseMap<void *, lendle_id> typeIds;
+  std::vector<lendle_record> records;
+  llvm::DenseMap<const RecordDecl *, lendle_id> recIds;
+  std::vector<lendle_field> fields;
+  llvm::DenseMap<const FieldDecl *, lendle_id> fieldIds;
+  std::vector<lendle_sig> sigs;
+  llvm::DenseMap<const FunctionDecl *, lendle_id> sigIds;
+  std::vector<lendle_decl> decls;
+  std::vector<lendle_fn> fns;
   std::vector<unsigned> locRaw{0};
-  llvm::DenseMap<unsigned, bc_loc> locIds;
+  llvm::DenseMap<unsigned, lendle_loc> locIds;
   std::vector<unsigned char> locUnchecked;
   std::vector<std::pair<SourceLocation, SourceLocation>> uncheckedRanges;
 
-  bc_tu tu{};
+  lendle_tu tu{};
 
   TUBuilder(ASTContext &C) : C(C), SM(C.getSourceManager()) {}
 
-  bc_id str(llvm::StringRef s) {
+  lendle_id str(llvm::StringRef s) {
     auto it = strIds.find(s.str());
     if (it != strIds.end())
       return it->second;
     strStore.push_back(s.str());
     strs.push_back(strStore.back().c_str());
-    return strIds[s.str()] = (bc_id)strs.size() - 1;
+    return strIds[s.str()] = (lendle_id)strs.size() - 1;
   }
 
-  bc_list list(std::vector<bc_id> v) {
+  lendle_list list(std::vector<lendle_id> v) {
     if (v.empty())
       return {nullptr, 0};
     lists.push_back(std::move(v));
     return {lists.back().data(), (uint32_t)lists.back().size()};
   }
 
-  bc_list strList(const std::vector<std::string> &v) {
-    std::vector<bc_id> r;
+  lendle_list strList(const std::vector<std::string> &v) {
+    std::vector<lendle_id> r;
     for (auto &s : v)
       r.push_back(str(s));
     return list(std::move(r));
   }
 
-  bc_loc loc(SourceLocation L) {
+  lendle_loc loc(SourceLocation L) {
     if (L.isInvalid())
       return 0;
     L = SM.getExpansionLoc(L);
-    auto r = locIds.try_emplace(L.getRawEncoding(), (bc_loc)locRaw.size());
+    auto r = locIds.try_emplace(L.getRawEncoding(), (lendle_loc)locRaw.size());
     if (r.second)
       locRaw.push_back(L.getRawEncoding());
     return r.first->second;
   }
 
-  bc_id typeId(QualType T) {
+  lendle_id typeId(QualType T) {
     if (T.isNull())
       return -1;
     auto it = typeIds.find(T.getAsOpaquePtr());
     if (it != typeIds.end())
       return it->second;
     Ann a = readAnn(T);
-    bc_type t{};
+    lendle_type t{};
     t.is_ptr = a.isPtr;
     t.is_array = a.isArray;
     t.fn_ptr = a.fnPtr;
@@ -227,31 +227,31 @@ struct TUBuilder {
     t.args = strList(a.args);
     t.rec = -1;
     t.pointee = -1;
-    bc_id id = (bc_id)types.size();
+    lendle_id id = (lendle_id)types.size();
     types.push_back(t);
     typeIds[T.getAsOpaquePtr()] = id;
-    bc_id rec = a.rec ? recId(a.rec) : -1;
-    bc_id pe = typeId(pointeeOf(T));
+    lendle_id rec = a.rec ? recId(a.rec) : -1;
+    lendle_id pe = typeId(pointeeOf(T));
     types[id].rec = rec;
     types[id].pointee = pe;
     return id;
   }
 
-  bc_id recId(const RecordDecl *RD) {
+  lendle_id recId(const RecordDecl *RD) {
     RD = cast<RecordDecl>(RD->getCanonicalDecl());
     auto it = recIds.find(RD);
     if (it != recIds.end())
       return it->second;
-    bc_id id = (bc_id)records.size();
-    records.push_back(bc_record{});
+    lendle_id id = (lendle_id)records.size();
+    records.push_back(lendle_record{});
     recIds[RD] = id;
     const RecordDecl *Def = RD->getDefinition();
-    bc_record r{};
+    lendle_record r{};
     r.name = str(RD->getName());
     r.lts = strList(declLifetimes(RD));
     r.has_def = Def != nullptr;
     r.is_union = Def && Def->isUnion();
-    std::vector<bc_id> fs;
+    std::vector<lendle_id> fs;
     if (Def)
       for (const FieldDecl *F : Def->fields())
         fs.push_back(fieldId(F));
@@ -260,14 +260,14 @@ struct TUBuilder {
     return id;
   }
 
-  bc_id fieldId(const FieldDecl *F) {
+  lendle_id fieldId(const FieldDecl *F) {
     auto it = fieldIds.find(F);
     if (it != fieldIds.end())
       return it->second;
-    bc_id id = (bc_id)fields.size();
-    fields.push_back(bc_field{});
+    lendle_id id = (lendle_id)fields.size();
+    fields.push_back(lendle_field{});
     fieldIds[F] = id;
-    bc_field f{};
+    lendle_field f{};
     f.name = str(F->getName());
     f.loc = loc(F->getLocation());
     f.rec = recId(F->getParent());
@@ -290,7 +290,7 @@ struct TUBuilder {
 
   // The signature as the declaration FD sees it: the definition's
   // annotations if it has any, else the first annotated redeclaration.
-  bc_id sigId(const FunctionDecl *FD) {
+  lendle_id sigId(const FunctionDecl *FD) {
     auto it = sigIds.find(FD);
     if (it != sigIds.end())
       return it->second;
@@ -304,18 +304,18 @@ struct TUBuilder {
           best = R;
           break;
         }
-    bc_sig s{};
+    lendle_sig s{};
     s.name = str(FD->getNameAsString());
     s.annotated = sigHasAnn(best);
     s.variadic = FD->isVariadic();
-    s.mark = hasDeclAnnotation(FD, "bc.region_mark");
-    s.release = hasDeclAnnotation(FD, "bc.region_release");
+    s.mark = hasDeclAnnotation(FD, "lendle.region_mark");
+    s.release = hasDeclAnnotation(FD, "lendle.region_release");
     s.ret = typeId(best->getReturnType());
-    std::vector<bc_id> ps;
+    std::vector<lendle_id> ps;
     for (auto *P : best->parameters())
       ps.push_back(typeId(P->getType()));
     s.params = list(std::move(ps));
-    bc_id id = (bc_id)sigs.size();
+    lendle_id id = (lendle_id)sigs.size();
     sigs.push_back(s);
     sigIds[FD] = id;
     return id;
@@ -366,10 +366,10 @@ class FnLowerer {
   const FunctionDecl *FD;
   std::unique_ptr<CFG> cfg;
   std::unique_ptr<ParentMap> PM;
-  llvm::DenseMap<const VarDecl *, bc_id> varIds;
-  std::vector<bc_var> vars;
-  llvm::DenseMap<const Stmt *, bc_id> nodeIds;
-  std::vector<bc_node> nodes;
+  llvm::DenseMap<const VarDecl *, lendle_id> varIds;
+  std::vector<lendle_var> vars;
+  llvm::DenseMap<const Stmt *, lendle_id> nodeIds;
+  std::vector<lendle_node> nodes;
 
 public:
   FnLowerer(TUBuilder &T, const FunctionDecl *FD) : T(T), C(T.C), FD(FD) {}
@@ -423,39 +423,39 @@ private:
       addVar(VD);
   }
 
-  bc_id addVar(const VarDecl *VD) {
+  lendle_id addVar(const VarDecl *VD) {
     auto it = varIds.find(VD);
     if (it != varIds.end())
       return it->second;
-    bc_var v{};
+    lendle_var v{};
     v.name = T.str(VD->getName());
     v.type = T.typeId(VD->getType());
     v.loc = T.loc(VD->getLocation());
     v.param = -1;
     for (unsigned i = 0; i < FD->getNumParams(); i++)
       if (FD->getParamDecl(i) == VD)
-        v.param = (bc_id)i;
+        v.param = (lendle_id)i;
     v.local = VD->hasLocalStorage();
-    bc_id id = (bc_id)vars.size();
+    lendle_id id = (lendle_id)vars.size();
     vars.push_back(v);
     varIds[VD] = id;
     return id;
   }
 
-  bc_id sigOf(const FunctionDecl *F) { return T.sigId(F->getFirstDecl()); }
+  lendle_id sigOf(const FunctionDecl *F) { return T.sigId(F->getFirstDecl()); }
 
   static uint8_t castKind(CastKind k) {
     switch (k) {
-    case CK_LValueToRValue: return BC_C_LTOR;
-    case CK_ArrayToPointerDecay: return BC_C_DECAY;
-    case CK_NullToPointer: return BC_C_NULL;
-    case CK_FunctionToPointerDecay: return BC_C_FUNC;
-    case CK_NoOp: return BC_C_NOOP;
-    case CK_LValueBitCast: return BC_C_LBITCAST;
-    case CK_BitCast: return BC_C_BITCAST;
-    case CK_PointerToIntegral: return BC_C_PTRTOINT;
-    case CK_PointerToBoolean: return BC_C_PTRTOBOOL;
-    default: return BC_C_OTHER;
+    case CK_LValueToRValue: return LENDLE_C_LTOR;
+    case CK_ArrayToPointerDecay: return LENDLE_C_DECAY;
+    case CK_NullToPointer: return LENDLE_C_NULL;
+    case CK_FunctionToPointerDecay: return LENDLE_C_FUNC;
+    case CK_NoOp: return LENDLE_C_NOOP;
+    case CK_LValueBitCast: return LENDLE_C_LBITCAST;
+    case CK_BitCast: return LENDLE_C_BITCAST;
+    case CK_PointerToIntegral: return LENDLE_C_PTRTOINT;
+    case CK_PointerToBoolean: return LENDLE_C_PTRTOBOOL;
+    default: return LENDLE_C_OTHER;
     }
   }
 
@@ -471,7 +471,7 @@ private:
   }
 
   // The call this value is an argument of (through casts and parens).
-  bc_id freeSig(const Expr *E) {
+  lendle_id freeSig(const Expr *E) {
     const Stmt *P = PM->getParent(E);
     while (P && (isa<ImplicitCastExpr>(P) || isa<ParenExpr>(P) ||
                  isa<CStyleCastExpr>(P)))
@@ -492,9 +492,9 @@ private:
            (isa<CastExpr>(P) && cast<CastExpr>(P)->getType()->isVoidType());
   }
 
-  bc_id newNode(const Stmt *S, uint8_t kind) {
-    bc_id id = (bc_id)nodes.size();
-    bc_node n{};
+  lendle_id newNode(const Stmt *S, uint8_t kind) {
+    lendle_id id = (lendle_id)nodes.size();
+    lendle_node n{};
     n.kind = kind;
     n.type = -1;
     n.a = n.b = n.var = n.field = n.sig = n.free_sig = -1;
@@ -504,118 +504,118 @@ private:
     return id;
   }
 
-  bc_id node(const Expr *E) {
+  lendle_id node(const Expr *E) {
     if (!E)
       return -1;
     E = E->IgnoreParens();
     auto it = nodeIds.find(E);
     if (it != nodeIds.end())
       return it->second;
-    bc_id id = newNode(E, BC_N_OTHER);
+    lendle_id id = newNode(E, LENDLE_N_OTHER);
     uint8_t flags = 0;
     if (E->isNullPointerConstant(C, Expr::NPC_ValueDependentIsNotNull))
-      flags |= BC_F_NPC;
+      flags |= LENDLE_F_NPC;
     if (E->getType()->isIntegerType())
-      flags |= BC_F_INT;
+      flags |= LENDLE_F_INT;
     if (E->getType()->isPointerType())
-      flags |= BC_F_PTR;
-    bc_id type = T.typeId(E->getType());
-    uint8_t kind = BC_N_OTHER, op = 0;
-    bc_id a = -1, b = -1, var = -1, field = -1, sig = -1, fsig = -1;
-    bc_list lst{nullptr, 0};
+      flags |= LENDLE_F_PTR;
+    lendle_id type = T.typeId(E->getType());
+    uint8_t kind = LENDLE_N_OTHER, op = 0;
+    lendle_id a = -1, b = -1, var = -1, field = -1, sig = -1, fsig = -1;
+    lendle_list lst{nullptr, 0};
 
     if (auto *DRE = dyn_cast<DeclRefExpr>(E)) {
       if (auto *VD = dyn_cast<VarDecl>(DRE->getDecl())) {
-        kind = BC_N_VAR;
+        kind = LENDLE_N_VAR;
         var = addVar(VD);
         const Stmt *P = PM->getParentIgnoreParens(const_cast<DeclRefExpr *>(DRE));
         if (auto *BO = dyn_cast_or_null<BinaryOperator>(P))
           if (BO->getOpcode() == BO_Assign && BO->getLHS()->IgnoreParens() == DRE)
-            flags |= BC_F_ASSIGN_LHS;
+            flags |= LENDLE_F_ASSIGN_LHS;
       }
     } else if (auto *ME = dyn_cast<MemberExpr>(E)) {
-      kind = BC_N_MEMBER;
+      kind = LENDLE_N_MEMBER;
       op = ME->isArrow();
       a = node(ME->getBase());
       if (auto *F = dyn_cast<FieldDecl>(ME->getMemberDecl()))
         field = T.fieldId(F);
     } else if (auto *UO = dyn_cast<UnaryOperator>(E)) {
-      kind = BC_N_UNARY;
+      kind = LENDLE_N_UNARY;
       switch (UO->getOpcode()) {
-      case UO_AddrOf: op = BC_U_ADDR; break;
-      case UO_Deref: op = BC_U_DEREF; break;
+      case UO_AddrOf: op = LENDLE_U_ADDR; break;
+      case UO_Deref: op = LENDLE_U_DEREF; break;
       case UO_PreInc: case UO_PreDec: case UO_PostInc: case UO_PostDec:
-        op = BC_U_INCDEC; break;
-      default: op = BC_U_OTHER;
+        op = LENDLE_U_INCDEC; break;
+      default: op = LENDLE_U_OTHER;
       }
       a = node(UO->getSubExpr());
     } else if (auto *AS = dyn_cast<ArraySubscriptExpr>(E)) {
-      kind = BC_N_INDEX;
+      kind = LENDLE_N_INDEX;
       a = node(AS->getBase());
       node(AS->getIdx());
     } else if (auto *CE = dyn_cast<CastExpr>(E)) {
-      kind = isa<ImplicitCastExpr>(CE) ? BC_N_ICAST : BC_N_ECAST;
+      kind = isa<ImplicitCastExpr>(CE) ? LENDLE_N_ICAST : LENDLE_N_ECAST;
       op = castKind(CE->getCastKind());
       a = node(CE->getSubExpr());
-      if (kind == BC_N_ICAST && op == BC_C_LTOR) {
+      if (kind == LENDLE_N_ICAST && op == LENDLE_C_LTOR) {
         if (isDerefBase(E))
-          flags |= BC_F_DEREF_BASE;
+          flags |= LENDLE_F_DEREF_BASE;
         fsig = freeSig(E);
       }
     } else if (auto *BO = dyn_cast<BinaryOperator>(E)) {
-      kind = BC_N_BINARY;
+      kind = LENDLE_N_BINARY;
       if (BO->getOpcode() == BO_Assign)
-        op = BC_B_ASSIGN;
+        op = LENDLE_B_ASSIGN;
       else if (BO->isCompoundAssignmentOp())
-        op = BC_B_COMPOUND;
+        op = LENDLE_B_COMPOUND;
       else if (BO->getOpcode() == BO_Comma)
-        op = BC_B_COMMA;
+        op = LENDLE_B_COMMA;
       else if (BO->isAdditiveOp())
-        op = BC_B_ADDITIVE;
+        op = LENDLE_B_ADDITIVE;
       else if (BO->getOpcode() == BO_EQ)
-        op = BC_B_EQ;
+        op = LENDLE_B_EQ;
       else if (BO->getOpcode() == BO_NE)
-        op = BC_B_NE;
+        op = LENDLE_B_NE;
       a = node(BO->getLHS());
       b = node(BO->getRHS());
     } else if (auto *CO = dyn_cast<AbstractConditionalOperator>(E)) {
-      kind = BC_N_COND;
+      kind = LENDLE_N_COND;
       a = node(CO->getTrueExpr());
       b = node(CO->getFalseExpr());
     } else if (auto *CE = dyn_cast<CallExpr>(E)) {
-      kind = BC_N_CALL;
+      kind = LENDLE_N_CALL;
       if (auto *F = CE->getDirectCallee())
         sig = sigOf(F);
       // (argument node, where the argument begins as written)
-      std::vector<bc_id> args;
+      std::vector<lendle_id> args;
       for (unsigned i = 0; i < CE->getNumArgs(); i++) {
         args.push_back(node(CE->getArg(i)));
-        args.push_back((bc_id)T.loc(CE->getArg(i)->getBeginLoc()));
+        args.push_back((lendle_id)T.loc(CE->getArg(i)->getBeginLoc()));
       }
       lst = T.list(std::move(args));
       if (discarded(CE))
-        flags |= BC_F_DISCARDED;
+        flags |= LENDLE_F_DISCARDED;
     } else if (isa<StringLiteral>(E)) {
-      kind = BC_N_STRING;
+      kind = LENDLE_N_STRING;
     } else if (auto *IL = dyn_cast<InitListExpr>(E)) {
-      kind = BC_N_INITLIST;
-      std::vector<bc_id> inits;
+      kind = LENDLE_N_INITLIST;
+      std::vector<lendle_id> inits;
       for (unsigned i = 0; i < IL->getNumInits(); i++)
         inits.push_back(node(IL->getInit(i)));
       lst = T.list(std::move(inits));
     } else if (auto *CL = dyn_cast<CompoundLiteralExpr>(E)) {
-      kind = BC_N_COMPLIT;
+      kind = LENDLE_N_COMPLIT;
       a = node(CL->getInitializer());
     } else if (isa<IntegerLiteral>(E) || isa<CharacterLiteral>(E) ||
                isa<FloatingLiteral>(E) || isa<UnaryExprOrTypeTraitExpr>(E)) {
-      kind = BC_N_SCALAR;
+      kind = LENDLE_N_SCALAR;
     } else if (isa<ImplicitValueInitExpr>(E)) {
-      kind = BC_N_IMPLICIT;
+      kind = LENDLE_N_IMPLICIT;
     } else if (auto *FE = dyn_cast<FullExpr>(E)) {
-      kind = BC_N_FULL;
+      kind = LENDLE_N_FULL;
       a = node(FE->getSubExpr());
     }
-    bc_node &n = nodes[id];
+    lendle_node &n = nodes[id];
     n.kind = kind;
     n.op = op;
     n.flags = flags;
@@ -630,12 +630,12 @@ private:
     return id;
   }
 
-  bc_id declNode(const DeclStmt *DS) {
+  lendle_id declNode(const DeclStmt *DS) {
     auto it = nodeIds.find(DS);
     if (it != nodeIds.end())
       return it->second;
-    bc_id id = newNode(DS, BC_N_DECL);
-    std::vector<bc_id> l;
+    lendle_id id = newNode(DS, LENDLE_N_DECL);
+    std::vector<lendle_id> l;
     for (const Decl *Dl : DS->decls()) {
       auto *VD = dyn_cast<VarDecl>(Dl);
       if (!VD || !VD->hasLocalStorage())
@@ -643,7 +643,7 @@ private:
       l.push_back(addVar(VD));
       l.push_back(node(VD->getInit()));
     }
-    bc_id single = -1;
+    lendle_id single = -1;
     if (DS->isSingleDecl())
       if (auto *VD = dyn_cast<VarDecl>(DS->getSingleDecl()))
         single = addVar(VD);
@@ -652,19 +652,19 @@ private:
     return id;
   }
 
-  bc_id returnNode(const ReturnStmt *RS) {
+  lendle_id returnNode(const ReturnStmt *RS) {
     auto it = nodeIds.find(RS);
     if (it != nodeIds.end())
       return it->second;
-    bc_id id = newNode(RS, BC_N_RETURN);
-    bc_id v = node(RS->getRetValue());
+    lendle_id id = newNode(RS, LENDLE_N_RETURN);
+    lendle_id v = node(RS->getRetValue());
     nodes[id].a = v;
     return id;
   }
 
   // A branch on `p`, `!p`, `p == NULL`, `NULL != p`, ...: which pointer,
   // and whether it is null when the condition is true.
-  void nullTest(const CFGBlock *B, bc_block &out) {
+  void nullTest(const CFGBlock *B, lendle_block &out) {
     out.null_node = -1;
     if (B->succ_size() != 2)
       return;
@@ -705,10 +705,10 @@ private:
 
   void lower() {
     unsigned nb = cfg->getNumBlockIDs();
-    std::vector<bc_block> blocks(nb);
+    std::vector<lendle_block> blocks(nb);
     for (const CFGBlock *B : *cfg) {
-      bc_block &bb = blocks[B->getBlockID()];
-      std::vector<bc_elem> elems;
+      lendle_block &bb = blocks[B->getBlockID()];
+      std::vector<lendle_elem> elems;
       bool sawStmt = false;
       for (const CFGElement &El : *B) {
         if (auto LE = El.getAs<CFGLifetimeEnds>()) {
@@ -717,8 +717,8 @@ private:
           SourceLocation L = trig ? trig->getBeginLoc() : V->getLocation();
           if (auto *CS = dyn_cast_or_null<CompoundStmt>(trig))
             L = CS->getRBracLoc();
-          bc_elem e{};
-          e.kind = BC_E_END;
+          lendle_elem e{};
+          e.kind = LENDLE_E_END;
           e.triggered = trig != nullptr;
           e.node = -1;
           e.var = addVar(V);
@@ -733,7 +733,7 @@ private:
         if (!sawStmt)
           bb.first_loc = T.loc(S->getBeginLoc());
         sawStmt = true;
-        bc_id n = -1;
+        lendle_id n = -1;
         if (auto *DS = dyn_cast<DeclStmt>(S))
           n = declNode(DS);
         else if (auto *RS = dyn_cast<ReturnStmt>(S))
@@ -744,8 +744,8 @@ private:
           n = node(E);
         } else
           continue;
-        bc_elem e{};
-        e.kind = BC_E_STMT;
+        lendle_elem e{};
+        e.kind = LENDLE_E_STMT;
         e.node = n;
         e.var = -1;
         e.loc = nodes[n].loc;
@@ -754,11 +754,11 @@ private:
       T.elemLists.push_back(std::move(elems));
       bb.elems = T.elemLists.back().data();
       bb.nelems = T.elemLists.back().size();
-      std::vector<bc_id> succs, preds;
+      std::vector<lendle_id> succs, preds;
       for (const CFGBlock *S : B->succs())
-        succs.push_back(S ? (bc_id)S->getBlockID() : -1);
+        succs.push_back(S ? (lendle_id)S->getBlockID() : -1);
       for (const CFGBlock *P : B->preds())
-        preds.push_back(P ? (bc_id)P->getBlockID() : -1);
+        preds.push_back(P ? (lendle_id)P->getBlockID() : -1);
       bb.succs = T.list(std::move(succs));
       bb.preds = T.list(std::move(preds));
       if (const Stmt *Tm = B->getTerminatorStmt())
@@ -766,12 +766,12 @@ private:
       bb.no_return = B->hasNoReturnElement();
       nullTest(B, bb);
     }
-    bc_fn f{};
+    lendle_fn f{};
     f.name = T.str(FD->getName());
     f.sig = sigOf(FD);
     if (auto *CS = dyn_cast<CompoundStmt>(FD->getBody()))
       f.rbrace = T.loc(CS->getRBracLoc());
-    std::vector<bc_id> ps;
+    std::vector<lendle_id> ps;
     for (auto *P : FD->parameters())
       ps.push_back(addVar(P));
     f.params = T.list(std::move(ps));
@@ -793,10 +793,10 @@ private:
 struct EmitCtx {
   DiagnosticsEngine &DE;
   TUBuilder &T;
-  unsigned ids[BC_D_Count];
+  unsigned ids[LENDLE_D_Count];
 };
 
-extern "C" void emitDiag(void *ctx, int kind, bc_loc loc, int nargs,
+extern "C" void emitDiag(void *ctx, int kind, lendle_loc loc, int nargs,
                          const char *a0, const char *a1) {
   auto *E = static_cast<EmitCtx *>(ctx);
   SourceLocation L = SourceLocation::getFromRawEncoding(E->T.locRaw[loc]);
@@ -821,7 +821,7 @@ public:
     if (PI->checkedFiles.empty()) {
       unsigned id = C.getDiagnostics().getCustomDiagID(
           DiagnosticsEngine::Warning,
-          "no '#pragma bc checked' in this translation unit; nothing checked");
+          "no '#pragma lendle checked' in this translation unit; nothing checked");
       C.getDiagnostics().Report(SM.getLocForStartOfFile(SM.getMainFileID()), id);
       return;
     }
@@ -873,8 +873,8 @@ public:
       if (!isChecked(Dl->getLocation()))
         return;
       if (auto *F = dyn_cast<FunctionDecl>(Dl)) {
-        bc_decl d{};
-        d.kind = BC_DECL_FUNC;
+        lendle_decl d{};
+        d.kind = LENDLE_DECL_FUNC;
         d.name = T.str(F->getNameAsString());
         d.loc = T.loc(F->getLocation());
         d.type = T.typeId(F->getReturnType());
@@ -882,9 +882,9 @@ public:
         d.rec = -1;
         d.is_main = F->isMain();
         d.lts = T.strList(declLifetimes(F));
-        std::vector<bc_param> ps;
+        std::vector<lendle_param> ps;
         for (auto *P : F->parameters())
-          ps.push_back(bc_param{T.str(P->getNameAsString()), T.typeId(P->getType()),
+          ps.push_back(lendle_param{T.str(P->getNameAsString()), T.typeId(P->getType()),
                                 T.loc(P->getLocation())});
         T.paramLists.push_back(std::move(ps));
         d.params = T.paramLists.back().data();
@@ -896,8 +896,8 @@ public:
       }
       if (auto *RD = dyn_cast<RecordDecl>(Dl)) {
         if (RD->isThisDeclarationADefinition()) {
-          bc_decl d{};
-          d.kind = BC_DECL_RECORD;
+          lendle_decl d{};
+          d.kind = LENDLE_DECL_RECORD;
           d.name = T.str(RD->getName());
           d.loc = T.loc(RD->getLocation());
           d.type = d.sig = -1;
@@ -909,8 +909,8 @@ public:
       if (auto *VD = dyn_cast<VarDecl>(Dl)) {
         if (isa<ParmVarDecl>(VD) || VD->hasLocalStorage())
           return;
-        bc_decl d{};
-        d.kind = BC_DECL_GLOBAL;
+        lendle_decl d{};
+        d.kind = LENDLE_DECL_GLOBAL;
         d.name = T.str(VD->getNameAsString());
         d.loc = T.loc(VD->getLocation());
         d.type = T.typeId(VD->getType());
@@ -930,24 +930,24 @@ public:
 
     if (opts.dumpIR) {
       fflush(stdout);
-      bc_dump_ir(&T.tu);
+      lendle_dump_ir(&T.tu);
       fflush(stdout);
       return;
     }
 
     EmitCtx E{C.getDiagnostics(), T, {}};
-    for (int i = 0; i < BC_D_Count; i++)
+    for (int i = 0; i < LENDLE_D_Count; i++)
       E.ids[i] = C.getDiagnostics().getDiagnosticIDs()->getCustomDiagID(
           (DiagnosticIDs::Level)kDiags[i].level, kDiags[i].text);
-    bc_options o{};
+    lendle_options o{};
     o.emit = emitDiag;
     o.ctx = &E;
     o.debug = opts.debug;
     o.profile = opts.profile;
     if (opts.profile)
-      llvm::errs() << llvm::format("bc-check frontend: cfg build %.3fs, lowering %.3fs\n",
+      llvm::errs() << llvm::format("lendle frontend: cfg build %.3fs, lowering %.3fs\n",
                                    cfgTime, lowerTime - cfgTime);
-    bc_check(&T.tu, &o);
+    lendle_check(&T.tu, &o);
   }
 };
 
@@ -958,4 +958,4 @@ std::unique_ptr<ASTConsumer> makeConsumer(CompilerInstance &CI,
   return std::make_unique<Consumer>(std::move(PI), opts);
 }
 
-} // namespace bc
+} // namespace lendle

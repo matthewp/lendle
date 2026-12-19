@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""make bench: time bc-check against clang -fsyntax-only on generated inputs.
+"""make bench: time lendle against clang -fsyntax-only on generated inputs.
 
     run.py [--timeout S] [kind:n ...]
 
-Each bc-check / clang run is limited to BENCH_MEM_MB (default 1500) of
+Each lendle / clang run is limited to BENCH_MEM_MB (default 1500) of
 address space; a run that hits the cap is reported as OOM, like a timeout.
-BCCHECK=path overrides the binary (to time an older build).
+LENDLE=path overrides the binary (to time an older build).
 """
 import os
 import resource
@@ -14,7 +14,7 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BC = os.environ.get("BCCHECK", os.path.join(ROOT, "build", "bc-check"))
+LENDLE_BIN = os.environ.get("LENDLE", os.path.join(ROOT, "build", "lendle"))
 CLANG = os.path.join(os.path.expanduser("~/.local/opt/llvm-20.1.8"), "bin", "clang")
 OUT = os.path.join(ROOT, "build", "bench")
 DEFAULT = ["many:500", "straight:100", "straight:400", "straight:1600", "straight:6400",
@@ -51,7 +51,7 @@ def main():
         args = args[2:]
     cases = args or DEFAULT
     os.makedirs(OUT, exist_ok=True)
-    print(f"{'case':<16}{'lines':>8}{'clang -fsyntax-only':>22}{'bc-check':>12}{'ratio':>8}  diagnostics")
+    print(f"{'case':<16}{'lines':>8}{'clang -fsyntax-only':>22}{'lendle':>12}{'ratio':>8}  diagnostics")
     for case in cases:
         kind, n = case.split(":")
         src = os.path.join(OUT, f"{kind}-{n}.c")
@@ -59,19 +59,19 @@ def main():
             subprocess.run([sys.executable, os.path.join(ROOT, "bench", "gen.py"), kind, n],
                            stdout=f, check=True)
         lines = sum(1 for _ in open(src))
-        tc, pc = timed([CLANG, "-fsyntax-only", "-std=c23", "-D__BORROWCK__",
+        tc, pc = timed([CLANG, "-fsyntax-only", "-std=c23", "-D__LENDLE__",
                        "-Wno-unknown-pragmas", "-I" + os.path.join(ROOT, "include"), src], timeout)
-        tb, p = timed([BC, src, "--", "-I" + os.path.join(ROOT, "include")], timeout)
+        tb, p = timed([LENDLE_BIN, src, "--", "-I" + os.path.join(ROOT, "include")], timeout)
         if tc is None:
             tc = float("nan")
         if tb is None:
-            bcs, ratio = (f">{timeout:.0f}s", "") if p == "timeout" else ("OOM", "")
+            ls_time, ratio = (f">{timeout:.0f}s", "") if p == "timeout" else ("OOM", "")
             diag = "timed out" if p == "timeout" else f"hit {MEM_LIMIT >> 20} MB cap"
         else:
-            bcs, ratio = f"{tb:.2f}s", f"{tb / tc:.1f}x"
+            ls_time, ratio = f"{tb:.2f}s", f"{tb / tc:.1f}x"
             errs = (p.stdout + p.stderr).count(" error: ")
             diag = "clean" if errs == 0 and p.returncode == 0 else f"{errs} errors!"
-        print(f"{case:<16}{lines:>8}{tc:>21.2f}s{bcs:>12}{ratio:>8}  {diag}")
+        print(f"{case:<16}{lines:>8}{tc:>21.2f}s{ls_time:>12}{ratio:>8}  {diag}")
         sys.stdout.flush()
 
 

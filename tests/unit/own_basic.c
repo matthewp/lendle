@@ -1,7 +1,7 @@
 #include <stdlib.h>
 #include <string.h>
-#include "borrow.h"
-#pragma bc checked
+#include "lendle.h"
+#pragma lendle checked
 
 void consume(char *own p) { free(p); }
 size_t len(const char *ref(_) s) { return strlen(s); }

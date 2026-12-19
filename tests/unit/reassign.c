@@ -1,9 +1,9 @@
 // Giving a pointer variable a new value ends the loans of what it used to
-// point to (Rust's NLL does the same). Found while making bc-check's C
+// point to (Rust's NLL does the same). Found while making lendle's C
 // core check itself: a loop that allocates a fresh buffer per iteration.
 #include <stddef.h>
-#include "borrow.h"
-#pragma bc checked
+#include "lendle.h"
+#pragma lendle checked
 
 char *mut(_) advance(char *mut(_) p);
 int *mut(region) get(const int *ref(region) pool);

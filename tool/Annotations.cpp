@@ -2,7 +2,7 @@
 
 using namespace clang;
 
-namespace bc {
+namespace lendle {
 
 std::vector<std::string> splitList(llvm::StringRef s) {
   std::vector<std::string> out;
@@ -67,10 +67,10 @@ static void applyPtrAttrs(const std::vector<const AnnotateTypeAttr *> &attrs,
                           PK &kind, std::string &lt) {
   for (auto *A : attrs) {
     llvm::StringRef n = A->getAnnotation();
-    if (n == "bc.own") {
+    if (n == "lendle.own") {
       kind = PK::Own;
-    } else if (n == "bc.ref" || n == "bc.mut") {
-      kind = n == "bc.ref" ? PK::Ref : PK::Mut;
+    } else if (n == "lendle.ref" || n == "lendle.mut") {
+      kind = n == "lendle.ref" ? PK::Ref : PK::Mut;
       lt = A->args_size() ? stringArg(*A->args_begin()) : "_";
       if (lt.empty())
         lt = "_";
@@ -81,7 +81,7 @@ static void applyPtrAttrs(const std::vector<const AnnotateTypeAttr *> &attrs,
 static void applyArgs(const std::vector<const AnnotateTypeAttr *> &attrs,
                       std::vector<std::string> &args) {
   for (auto *A : attrs)
-    if (A->getAnnotation() == "bc.args" && A->args_size())
+    if (A->getAnnotation() == "lendle.args" && A->args_size())
       args = splitList(stringArg(*A->args_begin()));
 }
 
@@ -134,7 +134,7 @@ std::vector<std::string> declLifetimes(const Decl *D) {
   std::vector<std::string> out;
   for (const Decl *R : D->redecls())
     for (auto *A : R->specific_attrs<AnnotateAttr>())
-      if (A->getAnnotation() == "bc.lt" && A->args_size())
+      if (A->getAnnotation() == "lendle.lt" && A->args_size())
         for (auto &s : splitList(stringArg(*A->args_begin())))
           if (std::find(out.begin(), out.end(), s) == out.end())
             out.push_back(s);
@@ -149,4 +149,4 @@ bool hasDeclAnnotation(const Decl *D, llvm::StringRef name) {
   return false;
 }
 
-} // namespace bc
+} // namespace lendle

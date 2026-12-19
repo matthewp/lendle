@@ -1,14 +1,14 @@
-# bc-check: build with CMake against the LLVM release in ~/.local/opt.
+# lendle: build with CMake against the LLVM release in ~/.local/opt.
 LLVM ?= $(HOME)/.local/opt/llvm-20.1.8
 BUILD ?= build
 
-all: $(BUILD)/bc-check
+all: $(BUILD)/lendle
 
 $(BUILD)/Makefile: CMakeLists.txt
 	cmake -S . -B $(BUILD) -DCMAKE_CXX_COMPILER=$(LLVM)/bin/clang++ -DCMAKE_C_COMPILER=$(LLVM)/bin/clang \
 	  -DClang_DIR=$(LLVM)/lib/cmake/clang -DLLVM_DIR=$(LLVM)/lib/cmake/llvm
 
-$(BUILD)/bc-check: $(BUILD)/Makefile $(wildcard tool/*.cpp tool/*.h core/*.c core/*.h include/*.h)
+$(BUILD)/lendle: $(BUILD)/Makefile $(wildcard tool/*.cpp tool/*.h core/*.c core/*.h include/*.h)
 	cmake --build $(BUILD) -j2
 
 test: all

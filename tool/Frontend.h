@@ -1,4 +1,4 @@
-// bc-check frontend: pragmas and an ASTConsumer (so it can also be wrapped
+// lendle frontend: pragmas and an ASTConsumer (so it can also be wrapped
 // as a plugin) that lowers each translation unit to the C IR and runs the
 // C checker core on it.
 #pragma once
@@ -12,11 +12,11 @@
 #include <set>
 #include <vector>
 
-namespace bc {
+namespace lendle {
 
 // What the #pragma handlers saw while preprocessing.
 struct PragmaInfo {
-  std::set<clang::FileID> checkedFiles;            // #pragma bc checked
+  std::set<clang::FileID> checkedFiles;            // #pragma lendle checked
   std::vector<clang::SourceLocation> uncheckedLocs; // unchecked { ... }
 };
 
@@ -32,4 +32,4 @@ std::unique_ptr<clang::ASTConsumer>
 makeConsumer(clang::CompilerInstance &CI, std::shared_ptr<PragmaInfo> PI,
              Options opts);
 
-} // namespace bc
+} // namespace lendle

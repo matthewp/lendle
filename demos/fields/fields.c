@@ -13,8 +13,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "borrow.h"
-#pragma bc checked
+#include "lendle.h"
+#pragma lendle checked
 
 struct lifetimes(a) splitter {
   const char *ref(a) rest;

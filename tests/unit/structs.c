@@ -1,7 +1,7 @@
 #include <stddef.h>
 #include <string.h>
-#include "borrow.h"
-#pragma bc checked
+#include "lendle.h"
+#pragma lendle checked
 
 struct lifetimes(a) view { const char *ref(a) p; size_t n; };
 struct lifetimes(a, b) two { const char *ref(a) x; const char *ref(b) y; };

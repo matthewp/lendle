@@ -1,0 +1,270 @@
+// lendle_ir.h: the IR between lendle's clang frontend (C++) and its checker
+// core (C). Plain C structs, built by tool/Lower.cpp and read by core/*.c.
+//
+// One translation unit is a set of tables (types, records, fields,
+// signatures, locations) plus the declarations to check and the function
+// bodies to analyse. A function body is a CFG whose blocks hold elements in
+// evaluation order; each element evaluates one node. Nodes mirror the C
+// expressions the checker cares about (variable, member, deref, cast,
+// call, assignment, ...), so the core can decide what a read means (a move,
+// a borrow, a copy) from the destination's annotations, the way the
+// original C++ checker did on the clang AST.
+//
+// Everything here is immutable and outlives the core's run, hence
+// ref(static) throughout. Strings, types, records, fields, signatures and
+// locations are referred to by index. Location 0 is "no location"; the
+// frontend maps the others back to clang SourceLocations.
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "lendle.h"
+#ifdef __LENDLE__
+#pragma lendle checked
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef int32_t lendle_id;  // index into a table, -1 for none
+typedef uint32_t lendle_loc; // location id, 0 for none
+
+// Pointer kind of one pointer level.
+enum lendle_pk { LENDLE_PK_NONE, LENDLE_PK_OWN, LENDLE_PK_REF, LENDLE_PK_MUT };
+
+// A list of indices (string ids, type ids, node ids, ...).
+struct lendle_list {
+  const lendle_id *ref(static) v;
+  uint32_t n;
+};
+
+// What the annotations say about one (sugared) type.
+struct lendle_type {
+  bool is_ptr;        // outermost level (after arrays) is a pointer
+  bool is_array;      // an array of the thing described
+  bool fn_ptr;        // pointer to function
+  bool pointee_const; // const pointee
+  uint8_t kind;       // enum lendle_pk of the outermost pointer
+  uint8_t inner_kind; // second level (T *own *own)
+  lendle_id lt;           // its lifetime name (string), -1 if none
+  struct lendle_list args; // struct lifetime arguments (strings)
+  lendle_id rec;          // the struct (value or pointee), -1 if none
+  lendle_id pointee;      // the type one pointer/array level down, -1 if none
+};
+
+struct lendle_record {
+  lendle_id name;
+  struct lendle_list fields; // field ids, in order
+  struct lendle_list lts;    // declared lifetimes (strings)
+  bool has_def;
+  bool is_union;
+};
+
+struct lendle_field {
+  lendle_id name;
+  lendle_id type;
+  lendle_id rec;
+  lendle_loc loc;
+};
+
+// A callee as declared: the redeclaration whose annotations count.
+struct lendle_sig {
+  lendle_id name;
+  struct lendle_list params; // parameter types
+  lendle_id ret;             // return type
+  bool annotated;        // some parameter or the result has an annotation
+  bool variadic;
+  bool mark;    // region_mark
+  bool release; // region_release
+};
+
+struct lendle_param {
+  lendle_id name;
+  lendle_id type;
+  lendle_loc loc;
+};
+
+// Declarations in the order the frontend met them, for the declaration
+// checks (missing annotations, undeclared lifetimes, failed elision).
+enum lendle_decl_kind { LENDLE_DECL_FUNC, LENDLE_DECL_RECORD, LENDLE_DECL_GLOBAL };
+
+struct lendle_decl {
+  uint8_t kind;
+  lendle_id name;
+  lendle_loc loc;
+  lendle_id type;    // FUNC: return type; GLOBAL: its type
+  lendle_id sig;     // FUNC: signature built from this declaration
+  lendle_id rec;     // RECORD
+  bool is_main;  // FUNC
+  struct lendle_list lts; // FUNC: declared lifetimes
+  const struct lendle_param *ref(static) params; // FUNC
+  uint32_t nparams;
+};
+
+struct lendle_var {
+  lendle_id name;
+  lendle_id type;
+  lendle_loc loc;
+  lendle_id param; // parameter index, -1 if not a parameter
+  bool local;  // local storage (params and automatic variables)
+};
+
+enum lendle_node_kind {
+  LENDLE_N_OTHER,     // anything the checker doesn't look into
+  LENDLE_N_VAR,       // var
+  LENDLE_N_MEMBER,    // a.field / a->field (op = 1 for ->); field -1 if not a plain field
+  LENDLE_N_UNARY,     // op: enum lendle_unop, a
+  LENDLE_N_INDEX,     // a[...], a = the base
+  LENDLE_N_ICAST,     // implicit cast, op: enum lendle_cast, a
+  LENDLE_N_ECAST,     // explicit cast, op: enum lendle_cast, a
+  LENDLE_N_BINARY,    // op: enum lendle_binop, a, b
+  LENDLE_N_COND,      // a ? : b (a = true value, b = false value)
+  LENDLE_N_CALL,      // sig (-1: not a direct call), list = arguments
+  LENDLE_N_STRING,    // string literal
+  LENDLE_N_INITLIST,  // list = initializers
+  LENDLE_N_COMPLIT,   // compound literal, a = initializer
+  LENDLE_N_SCALAR,    // number / character literal, sizeof
+  LENDLE_N_IMPLICIT,  // implicit value initialization (zero)
+  LENDLE_N_FULL,      // wrapper with no effect of its own, a
+  LENDLE_N_DECL,      // declaration statement: list = (var, init node or -1)...;
+                  // var = the declared variable if there is just one
+  LENDLE_N_RETURN,    // return statement, a = value or -1
+};
+
+enum lendle_unop { LENDLE_U_OTHER, LENDLE_U_ADDR, LENDLE_U_DEREF, LENDLE_U_INCDEC };
+enum lendle_binop { LENDLE_B_OTHER, LENDLE_B_ASSIGN, LENDLE_B_COMPOUND, LENDLE_B_COMMA, LENDLE_B_ADDITIVE, LENDLE_B_EQ, LENDLE_B_NE };
+enum lendle_cast {
+  LENDLE_C_OTHER, LENDLE_C_LTOR, LENDLE_C_DECAY, LENDLE_C_NULL, LENDLE_C_FUNC, LENDLE_C_NOOP,
+  LENDLE_C_LBITCAST, LENDLE_C_BITCAST, LENDLE_C_PTRTOINT, LENDLE_C_PTRTOBOOL,
+};
+
+enum lendle_node_flag {
+  LENDLE_F_NPC = 1,        // a null pointer constant
+  LENDLE_F_INT = 2,        // integer type
+  LENDLE_F_PTR = 4,        // pointer type
+  LENDLE_F_ASSIGN_LHS = 8, // VAR: the left side of a plain assignment
+  LENDLE_F_DEREF_BASE = 16, // only used as the base of *p, p->f or p[i]
+  LENDLE_F_DISCARDED = 32, // CALL: the result is thrown away
+};
+
+struct lendle_node {
+  uint8_t kind;  // enum lendle_node_kind
+  uint8_t op;
+  uint8_t flags; // enum lendle_node_flag
+  lendle_id type;    // -1 for statements
+  lendle_loc loc;    // where it begins
+  lendle_id a, b;
+  lendle_id var;
+  lendle_id field;
+  lendle_id sig;
+  lendle_id free_sig; // ICAST LTOR: signature of the call it is an argument of
+  struct lendle_list list;
+};
+
+enum lendle_elem_kind { LENDLE_E_STMT, LENDLE_E_END };
+
+// LENDLE_E_STMT evaluates node. LENDLE_E_END ends var's storage at loc
+// (triggered = it ends because a statement or scope ends).
+struct lendle_elem {
+  uint8_t kind;
+  bool triggered;
+  lendle_id node;
+  lendle_id var;
+  lendle_loc loc;
+};
+
+struct lendle_block {
+  const struct lendle_elem *ref(static) elems;
+  uint32_t nelems;
+  struct lendle_list succs; // block ids, -1 for an unreachable edge
+  struct lendle_list preds; // block ids, -1 for an unreachable edge
+  lendle_loc first_loc;     // first statement in the block, 0 if none
+  lendle_loc term_loc;      // its terminator statement, 0 if none
+  bool no_return;
+  // The branch condition tests a pointer against null:
+  // null_node is the pointer, null when the condition is null_when_true.
+  lendle_id null_node;
+  bool null_when_true;
+};
+
+struct lendle_fn {
+  lendle_id name;
+  lendle_id sig;
+  lendle_loc rbrace;
+  struct lendle_list params; // var ids
+  const struct lendle_var *ref(static) vars; // in a fixed order (see Lower.cpp)
+  uint32_t nvars;
+  const struct lendle_node *ref(static) nodes;
+  uint32_t nnodes;
+  const struct lendle_block *ref(static) blocks;
+  uint32_t nblocks;
+  lendle_id entry, exit;
+};
+
+struct lendle_tu {
+  const char *ref(static) const *ref(static) strs;
+  uint32_t nstrs;
+  const struct lendle_type *ref(static) types;
+  uint32_t ntypes;
+  const struct lendle_record *ref(static) records;
+  uint32_t nrecords;
+  const struct lendle_field *ref(static) fields;
+  uint32_t nfields;
+  const struct lendle_sig *ref(static) sigs;
+  uint32_t nsigs;
+  const struct lendle_decl *ref(static) decls;
+  uint32_t ndecls;
+  const struct lendle_fn *ref(static) fns;
+  uint32_t nfns;
+  const bool *ref(static) loc_unchecked; // by location id: inside unchecked { }
+  uint32_t nlocs;
+};
+
+// Diagnostics, in the order the core reports them.
+enum lendle_diag_kind {
+  // ownership
+  LENDLE_D_UseMoved, LENDLE_D_UseFreed, LENDLE_D_UseUninit, LENDLE_D_DoubleFree, LENDLE_D_Leak, LENDLE_D_LeakMaybe,
+  LENDLE_D_LeakParam, LENDLE_D_Overwrite, LENDLE_D_FreeLeaksField, LENDLE_D_MovePartial,
+  LENDLE_D_MoveOutOfRef, LENDLE_D_MovedOutOfBorrow, LENDLE_D_OwnFromBorrow, LENDLE_D_OwnFromRaw,
+  LENDLE_D_OwnTempDiscarded, LENDLE_D_OwnTempBorrowed,
+  // borrows
+  LENDLE_D_UseWhileMut, LENDLE_D_AssignBorrowed, LENDLE_D_MoveBorrowed, LENDLE_D_FreeBorrowed,
+  LENDLE_D_SharedWhileMut, LENDLE_D_MutWhileShared, LENDLE_D_MutTwice, LENDLE_D_NotLongEnough,
+  LENDLE_D_ArgMutTwice, LENDLE_D_ArgMutShared, LENDLE_D_MutFromRef, LENDLE_D_AssignThroughRef,
+  LENDLE_D_ReturnLocal, LENDLE_D_ReturnOwnedLocal, LENDLE_D_ReturnLtMismatch, LENDLE_D_ReturnRegion,
+  LENDLE_D_StoreLocal, LENDLE_D_StoreOwnedLocal, LENDLE_D_StoreLtMismatch, LENDLE_D_StoreRegion,
+  // regions
+  LENDLE_D_RegionReleased, LENDLE_D_RegionUnknown, LENDLE_D_RegionAlreadyReleased,
+  LENDLE_D_RegionMismatch, LENDLE_D_RegionOpenAtReturn,
+  // declarations
+  LENDLE_D_NeedAnn, LENDLE_D_NeedAnnRet, LENDLE_D_NeedAnnLocal, LENDLE_D_UndeclaredLt, LENDLE_D_ElideFail,
+  // notes
+  LENDLE_N_MovedHere, LENDLE_N_FreedHere, LENDLE_N_BorrowHere, LENDLE_N_UsedLater, LENDLE_N_DeclaredHere,
+  LENDLE_N_AllocHere, LENDLE_N_RegionOpened, LENDLE_N_Info,
+  LENDLE_D_Count
+};
+
+// Where diagnostics go: emit(ctx, kind, loc, nargs, arg0, arg1). The
+// strings only live for the duration of the call.
+typedef void (*lendle_emit_fn)(void *ctx, int kind, lendle_loc loc, int nargs,
+                           const char *a0, const char *a1);
+
+struct lendle_options {
+  lendle_emit_fn emit;
+  void *ref(static) ctx;
+  bool debug;   // dump per-block states to stderr
+  bool profile; // print where the time went to stderr
+};
+
+// Check a translation unit. Returns the number of errors reported.
+int lendle_check(const struct lendle_tu *ref(_) tu, const struct lendle_options *ref(_) opts);
+
+// Print the IR (lendle --dump-ir).
+void lendle_dump_ir(const struct lendle_tu *ref(_) tu);
+
+#ifdef __cplusplus
+}
+#endif

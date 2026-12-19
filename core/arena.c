@@ -4,14 +4,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-#pragma bc checked
+#pragma lendle checked
 
 enum { CHUNK_MIN = 64 * 1024 };
 
 struct arena *own arena_new(void) {
   struct arena *own a = malloc(sizeof *a);
   if (!a) {
-    fputs("bc-check: out of memory\n", stderr);
+    fputs("lendle: out of memory\n", stderr);
     exit(1);
   }
   a->top = NULL;
@@ -57,7 +57,7 @@ void *mut(region) arena_alloc(const struct arena *ref(region) a, size_t n) {
         cap = c->cap * 2;
       struct chunk *nc = malloc(sizeof *nc + cap);
       if (!nc) {
-        fputs("bc-check: out of memory\n", stderr);
+        fputs("lendle: out of memory\n", stderr);
         exit(1);
       }
       nc->base = c ? c->base + c->cap : 0;

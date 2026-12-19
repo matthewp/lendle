@@ -30,7 +30,7 @@
 
 #include "core.h"
 
-#pragma bc checked
+#pragma lendle checked
 
 // ---------------------------------------------------------------------------
 // Ownership bits, places, loans, values, states
@@ -44,7 +44,7 @@ enum { PK_ROOT, PK_DEREF, PK_FIELD, PK_INDEX };
 
 struct place {
   int32_t parent, root, field;
-  bc_id type;  // its type (for the annotations)
+  lendle_id type;  // its type (for the annotations)
   int32_t ord; // order of first ownership lookup, -1 if none yet
   uint16_t depth;
   uint8_t pk;
@@ -55,8 +55,8 @@ struct loan {
   int32_t place;  // borrowed place, -1 for parameter and region loans
   int32_t region; // region loan: the region, else -1
   int32_t param;  // parameter loan: the parameter's variable, else -1
-  bc_id lt;       // parameter loan: its lifetime
-  bc_loc loc;
+  lendle_id lt;       // parameter loan: its lifetime
+  lendle_loc loc;
   bool mut;
 };
 
@@ -67,7 +67,7 @@ struct lkey {
 // Ownership state of one place; states keep them sorted by ord.
 struct ownent {
   int32_t ord;
-  bc_loc where; // last move / free
+  lendle_loc where; // last move / free
   uint8_t bits;
 };
 
@@ -113,7 +113,7 @@ struct lifetimes(r) absval {
   const struct iset *ref(r) inner;
   const struct iset *ref(r) marks;
   int32_t inner_owner;
-  bc_id callee;
+  lendle_id callee;
 };
 
 enum { A_READ, A_READSHALLOW, A_WRITE, A_ASSIGN, A_MOVE, A_FREE, A_BORROWSHARED, A_BORROWMUT };
@@ -129,11 +129,11 @@ struct dest {
 struct lifetimes(r) fa {
   const struct arena *ref(r) A;
   const struct LT(tuctx, r) *ref(r) T;
-  const struct bc_tu *ref(r) tu;
-  const struct bc_fn *ref(r) fn;
-  const struct bc_node *ref(r) nodes;
-  const struct bc_block *ref(r) blocks;
-  const struct bc_var *ref(r) vars;
+  const struct lendle_tu *ref(r) tu;
+  const struct lendle_fn *ref(r) fn;
+  const struct lendle_node *ref(r) nodes;
+  const struct lendle_block *ref(r) blocks;
+  const struct lendle_var *ref(r) vars;
   const struct LT(sig, r) *ref(r) sigs;
   const struct LT(sig, r) *ref(r) self;
   struct diags *mut(r) D;
@@ -190,17 +190,17 @@ struct lifetimes(r) fa {
 // ---------------------------------------------------------------------------
 // Small helpers
 
-lifetimes(r) static struct ann type_ann(const struct LT(fa, r) *ref(_) F, bc_id type) {
+lifetimes(r) static struct ann type_ann(const struct LT(fa, r) *ref(_) F, lendle_id type) {
   return ann_of(F->T, type);
 }
 
 lifetimes(r) static struct ann var_ann(const struct LT(fa, r) *ref(_) F, int32_t v) {
-  const struct bc_var *ref(_) vars = F->vars;
+  const struct lendle_var *ref(_) vars = F->vars;
   return ann_of(F->T, vars[v].type);
 }
 
 lifetimes(r) static const char *ref(r) var_name(const struct LT(fa, r) *ref(_) F, int32_t v) {
-  const struct bc_var *ref(_) vars = F->vars;
+  const struct lendle_var *ref(_) vars = F->vars;
   return F->tu->strs[vars[v].name];
 }
 
@@ -210,7 +210,7 @@ lifetimes(r) static bool is_borrow_var(const struct LT(fa, r) *ref(_) F, int32_t
 }
 
 lifetimes(r) static bool is_param(const struct LT(fa, r) *ref(_) F, int32_t v) {
-  const struct bc_var *ref(_) vars = F->vars;
+  const struct lendle_var *ref(_) vars = F->vars;
   return vars[v].param >= 0;
 }
 
@@ -286,7 +286,7 @@ lifetimes(r) static int32_t place_child(struct LT(fa, r) *mut(_) F, int32_t p, u
   if (pk == PK_FIELD)
     c.type = F->tu->fields[field].type;
   else {
-    bc_id t = F->places[p].type;
+    lendle_id t = F->places[p].type;
     c.type = t >= 0 ? F->tu->types[t].pointee : -1;
   }
   F->places[id] = c;
@@ -455,7 +455,7 @@ lifetimes(r) static int32_t loan_get(struct LT(fa, r) *mut(_) F, struct lkey key
   return id;
 }
 
-lifetimes(r) static int32_t mk_loan(struct LT(fa, r) *mut(_) F, int32_t site, bc_loc loc,
+lifetimes(r) static int32_t mk_loan(struct LT(fa, r) *mut(_) F, int32_t site, lendle_loc loc,
                                     int32_t p, bool mut) {
   struct lkey k = {1, site, p, mut};
   struct loan l = {p, -1, -1, LT_NONE, loc, mut};
@@ -464,9 +464,9 @@ lifetimes(r) static int32_t mk_loan(struct LT(fa, r) *mut(_) F, int32_t site, bc
   return loan_get(F, k, l);
 }
 
-lifetimes(r) static int32_t mk_param_loan(struct LT(fa, r) *mut(_) F, int32_t var, bc_id lt) {
+lifetimes(r) static int32_t mk_param_loan(struct LT(fa, r) *mut(_) F, int32_t var, lendle_id lt) {
   struct lkey k = {2, var, lt, 0};
-  const struct bc_var *ref(_) vars = F->vars;
+  const struct lendle_var *ref(_) vars = F->vars;
   struct loan l = {-1, -1, var, lt, vars[var].loc, false};
   return loan_get(F, k, l);
 }
@@ -474,14 +474,14 @@ lifetimes(r) static int32_t mk_param_loan(struct LT(fa, r) *mut(_) F, int32_t va
 lifetimes(r) static int32_t mk_region_loan(struct LT(fa, r) *mut(_) F, int32_t site,
                                            int32_t region) {
   struct lkey k = {3, site, region, 0};
-  const struct bc_node *ref(_) nodes = F->nodes;
+  const struct lendle_node *ref(_) nodes = F->nodes;
   struct loan l = {-1, region, -1, LT_NONE, nodes[site].loc, false};
   return loan_get(F, k, l);
 }
 
 lifetimes(r) static int32_t region_id_for(struct LT(fa, r) *mut(_) F, int32_t site) {
   if (F->region_of[site] < 0) {
-    const struct bc_node *ref(_) nodes = F->nodes;
+    const struct lendle_node *ref(_) nodes = F->nodes;
     F->region_of[site] = (int32_t)F->region_locs.n;
     ivec_push(F->A, &F->region_locs, (int32_t)nodes[site].loc);
   }
@@ -719,7 +719,7 @@ lifetimes(r) static bool state_eq(const struct LT(state, r) *ref(_) a,
 
 struct owninfo {
   uint8_t bits;
-  bc_loc where;
+  lendle_loc where;
 };
 
 // Ownership state of P (defaults if the state says nothing).
@@ -748,7 +748,7 @@ lifetimes(r) static struct owninfo lookup_own(struct LT(fa, r) *mut(_) F,
 }
 
 lifetimes(r) static void set_own(struct LT(fa, r) *mut(_) F, struct LT(state, r) *mut(_) S,
-                                 int32_t p, uint8_t bits, bc_loc where) {
+                                 int32_t p, uint8_t bits, lendle_loc where) {
   int32_t ord = place_ord(F, p);
   bool found;
   uint32_t i = own_find(&S->owned, ord, &found);
@@ -779,11 +779,11 @@ lifetimes(r) static void erase_sub(struct LT(fa, r) *mut(_) F, struct LT(state, 
 // The callee may have replaced them, but the owned fields of struct
 // storage P are still valid and owned (it can't leave them freed).
 lifetimes(r) static void own_fields_init(struct LT(fa, r) *mut(_) F,
-                                         struct LT(state, r) *mut(_) S, int32_t p, bc_loc loc) {
+                                         struct LT(state, r) *mut(_) S, int32_t p, lendle_loc loc) {
   struct ann a = place_ann(F, p);
   if (a.is_ptr || a.is_array || a.rec < 0)
     return;
-  const struct bc_record *ref(r) rec = &F->tu->records[a.rec];
+  const struct lendle_record *ref(r) rec = &F->tu->records[a.rec];
   if (!rec->has_def)
     return;
   for (uint32_t i = 0; i < rec->fields.n; i++) {
@@ -886,13 +886,13 @@ lifetimes(r) static struct LT(absval, r) val(const struct LT(fa, r) *ref(_) F, i
     return av_unknown();
   if (F->has_val[e])
     return F->vals[e];
-  const struct bc_node *ref(_) n = &F->nodes[e];
-  if (n->kind == BC_N_FULL)
+  const struct lendle_node *ref(_) n = &F->nodes[e];
+  if (n->kind == LENDLE_N_FULL)
     return val(F, n->a);
-  if (n->kind == BC_N_ICAST && n->op != BC_C_LTOR)
+  if (n->kind == LENDLE_N_ICAST && n->op != LENDLE_C_LTOR)
     return val(F, n->a);
   struct LT(absval, r) v = av_unknown();
-  if (n->flags & BC_F_NPC)
+  if (n->flags & LENDLE_F_NPC)
     v.k = V_NULL;
   return v;
 }
@@ -903,13 +903,13 @@ lifetimes(r) static int32_t place_of_ptr(struct LT(fa, r) *mut(_) F, int32_t e, 
 lifetimes(r) static int32_t place_of(struct LT(fa, r) *mut(_) F, int32_t e) {
   if (e < 0)
     return -1;
-  const struct bc_node *ref(r) nodes = F->nodes;
-  const struct bc_node *ref(_) n = &nodes[e];
-  if (n->kind == BC_N_VAR) {
-    const struct bc_var *ref(_) vars = F->vars;
+  const struct lendle_node *ref(r) nodes = F->nodes;
+  const struct lendle_node *ref(_) n = &nodes[e];
+  if (n->kind == LENDLE_N_VAR) {
+    const struct lendle_var *ref(_) vars = F->vars;
     return vars[n->var].local ? n->var : -1;
   }
-  if (n->kind == BC_N_MEMBER) {
+  if (n->kind == LENDLE_N_MEMBER) {
     if (n->field < 0)
       return -1;
     int32_t b;
@@ -926,14 +926,14 @@ lifetimes(r) static int32_t place_of(struct LT(fa, r) *mut(_) F, int32_t e) {
     }
     return p_field(F, b, n->field);
   }
-  if ((n->kind == BC_N_UNARY && n->op == BC_U_DEREF) || n->kind == BC_N_INDEX) {
+  if ((n->kind == LENDLE_N_UNARY && n->op == LENDLE_U_DEREF) || n->kind == LENDLE_N_INDEX) {
     bool arr = false;
     int32_t b = place_of_ptr(F, n->a, &arr);
     if (b < 0)
       return -1;
     return arr ? p_index(F, b) : p_deref(F, b);
   }
-  if (n->kind == BC_N_ICAST && (n->op == BC_C_NOOP || n->op == BC_C_LBITCAST))
+  if (n->kind == LENDLE_N_ICAST && (n->op == LENDLE_C_NOOP || n->op == LENDLE_C_LBITCAST))
     return place_of(F, n->a);
   return -1;
 }
@@ -942,23 +942,23 @@ lifetimes(r) static int32_t place_of(struct LT(fa, r) *mut(_) F, int32_t e) {
 lifetimes(r) static int32_t place_of_ptr(struct LT(fa, r) *mut(_) F, int32_t e, bool *mut(_) arr) {
   if (e < 0)
     return -1;
-  const struct bc_node *ref(r) nodes = F->nodes;
-  const struct bc_node *ref(_) n = &nodes[e];
-  if (n->kind == BC_N_ICAST || n->kind == BC_N_ECAST) {
-    if (n->op == BC_C_LTOR) {
+  const struct lendle_node *ref(r) nodes = F->nodes;
+  const struct lendle_node *ref(_) n = &nodes[e];
+  if (n->kind == LENDLE_N_ICAST || n->kind == LENDLE_N_ECAST) {
+    if (n->op == LENDLE_C_LTOR) {
       *arr = false;
       return place_of(F, n->a);
     }
-    if (n->op == BC_C_DECAY) {
+    if (n->op == LENDLE_C_DECAY) {
       *arr = true;
       return place_of(F, n->a);
     }
-    if (n->op == BC_C_NOOP || n->op == BC_C_BITCAST)
+    if (n->op == LENDLE_C_NOOP || n->op == LENDLE_C_BITCAST)
       return place_of_ptr(F, n->a, arr);
     return -1;
   }
-  if (n->kind == BC_N_BINARY && n->op == BC_B_ADDITIVE)
-    return place_of_ptr(F, (nodes[n->a].flags & BC_F_PTR) ? n->a : n->b, arr);
+  if (n->kind == LENDLE_N_BINARY && n->op == LENDLE_B_ADDITIVE)
+    return place_of_ptr(F, (nodes[n->a].flags & LENDLE_F_PTR) ? n->a : n->b, arr);
   return -1;
 }
 
@@ -967,9 +967,9 @@ lifetimes(r) static int32_t place_of_ptr(struct LT(fa, r) *mut(_) F, int32_t e, 
 
 // What each element reads (gen) and overwrites or ends (def).
 lifetimes(r) static void compute_use_def(struct LT(fa, r) *mut(_) F) {
-  const struct bc_fn *ref(r) fn = F->fn;
-  const struct bc_node *ref(r) nodes = F->nodes;
-  const struct bc_var *ref(r) vars = F->vars;
+  const struct lendle_fn *ref(r) fn = F->fn;
+  const struct lendle_node *ref(r) nodes = F->nodes;
+  const struct lendle_var *ref(r) vars = F->vars;
   uint32_t total = 0;
   F->estart = arena_alloc(F->A, (fn->nblocks + 1) * sizeof(uint32_t));
   for (uint32_t b = 0; b < fn->nblocks; b++) {
@@ -981,25 +981,25 @@ lifetimes(r) static void compute_use_def(struct LT(fa, r) *mut(_) F) {
   F->gen_node = arena_alloc(F->A, (total + 1) * sizeof(int32_t));
   F->def_var = arena_alloc(F->A, (total + 1) * sizeof(int32_t));
   for (uint32_t b = 0; b < fn->nblocks; b++) {
-    const struct bc_block *ref(r) bb = &fn->blocks[b];
+    const struct lendle_block *ref(r) bb = &fn->blocks[b];
     for (uint32_t i = 0; i < bb->nelems; i++) {
       uint32_t e = F->estart[b] + i;
       F->gen_var[e] = F->gen_node[e] = F->def_var[e] = -1;
-      const struct bc_elem *ref(r) el = &bb->elems[i];
-      if (el->kind == BC_E_END) {
+      const struct lendle_elem *ref(r) el = &bb->elems[i];
+      if (el->kind == LENDLE_E_END) {
         F->def_var[e] = el->var;
         continue;
       }
-      const struct bc_node *ref(r) n = &nodes[el->node];
-      if (n->kind == BC_N_VAR) {
-        if (vars[n->var].local && !(n->flags & BC_F_ASSIGN_LHS)) {
+      const struct lendle_node *ref(r) n = &nodes[el->node];
+      if (n->kind == LENDLE_N_VAR) {
+        if (vars[n->var].local && !(n->flags & LENDLE_F_ASSIGN_LHS)) {
           F->gen_var[e] = n->var;
           F->gen_node[e] = el->node;
         }
-      } else if (n->kind == BC_N_BINARY && n->op == BC_B_ASSIGN) {
-        if (nodes[n->a].kind == BC_N_VAR)
+      } else if (n->kind == LENDLE_N_BINARY && n->op == LENDLE_B_ASSIGN) {
+        if (nodes[n->a].kind == LENDLE_N_VAR)
           F->def_var[e] = nodes[n->a].var;
-      } else if (n->kind == BC_N_DECL) {
+      } else if (n->kind == LENDLE_N_DECL) {
         F->def_var[e] = n->var;
       }
     }
@@ -1008,7 +1008,7 @@ lifetimes(r) static void compute_use_def(struct LT(fa, r) *mut(_) F) {
 
 // Reverse post-order of the blocks reachable from the entry.
 lifetimes(r) static void compute_rpo(struct LT(fa, r) *mut(_) F) {
-  const struct bc_fn *ref(r) fn = F->fn;
+  const struct lendle_fn *ref(r) fn = F->fn;
   uint32_t nb = fn->nblocks;
   uint8_t *mut(r) seen = arena_zalloc(F->A, nb + 1);
   int32_t *mut(r) stk = arena_alloc(F->A, (nb + 1) * sizeof(int32_t));
@@ -1021,7 +1021,7 @@ lifetimes(r) static void compute_rpo(struct LT(fa, r) *mut(_) F) {
   seen[fn->entry] = 1;
   while (sp) {
     int32_t b = stk[sp - 1];
-    struct bc_list succs = fn->blocks[b].succs;
+    struct lendle_list succs = fn->blocks[b].succs;
     if (pos[sp - 1] < succs.n) {
       int32_t s = succs.v[pos[sp - 1]++];
       if (s >= 0 && !seen[s]) {
@@ -1043,7 +1043,7 @@ lifetimes(r) static void compute_rpo(struct LT(fa, r) *mut(_) F) {
 // Backward liveness to a fixpoint: a worklist seeded in post-order,
 // revisiting a block's predecessors only when its live-in set changes.
 lifetimes(r) static void compute_liveness(struct LT(fa, r) *mut(_) F) {
-  const struct bc_fn *ref(r) fn = F->fn;
+  const struct lendle_fn *ref(r) fn = F->fn;
   uint32_t nb = fn->nblocks, nw = F->nwords;
   F->live_in = arena_zalloc(F->A, ((size_t)nb * nw + 1) * sizeof(uint64_t));
   F->live_out = arena_zalloc(F->A, ((size_t)nb * nw + 1) * sizeof(uint64_t));
@@ -1065,7 +1065,7 @@ lifetimes(r) static void compute_liveness(struct LT(fa, r) *mut(_) F) {
     count--;
     queued[b] = 0;
     memset(out, 0, nw * sizeof(uint64_t));
-    struct bc_list succs = fn->blocks[b].succs;
+    struct lendle_list succs = fn->blocks[b].succs;
     for (uint32_t k = 0; k < succs.n; k++) {
       int32_t s = succs.v[k];
       if (s < 0)
@@ -1089,7 +1089,7 @@ lifetimes(r) static void compute_liveness(struct LT(fa, r) *mut(_) F) {
       memcpy(bi, in, nw * sizeof(uint64_t));
       memcpy(&F->live_out[(size_t)b * nw], out, nw * sizeof(uint64_t));
       if (inChanged) {
-        struct bc_list preds = fn->blocks[b].preds;
+        struct lendle_list preds = fn->blocks[b].preds;
         for (uint32_t k = 0; k < preds.n; k++) {
           int32_t p = preds.v[k];
           if (p >= 0 && !queued[p]) {
@@ -1107,11 +1107,11 @@ lifetimes(r) static void compute_liveness(struct LT(fa, r) *mut(_) F) {
 // The nearest later use of v after the current element: breadth-first
 // over the CFG, successors in order, stopping at redefinitions (rustc's
 // rule for "borrow later used here"). Only computed for notes.
-lifetimes(r) static bc_loc later_use(struct LT(fa, r) *mut(_) F, int32_t v) {
+lifetimes(r) static lendle_loc later_use(struct LT(fa, r) *mut(_) F, int32_t v) {
   if (F->cur_block < 0)
     return 0;
-  const struct bc_fn *ref(r) fn = F->fn;
-  const struct bc_node *ref(r) nodes = F->nodes;
+  const struct lendle_fn *ref(r) fn = F->fn;
+  const struct lendle_node *ref(r) nodes = F->nodes;
   F->bstamp++;
   F->queue.n = 0;
   int32_t b = F->cur_block;
@@ -1127,7 +1127,7 @@ lifetimes(r) static bc_loc later_use(struct LT(fa, r) *mut(_) F, int32_t v) {
       }
     }
     if (!killed) {
-      struct bc_list succs = fn->blocks[b].succs;
+      struct lendle_list succs = fn->blocks[b].succs;
       for (uint32_t k = 0; k < succs.n; k++) {
         int32_t s = succs.v[k];
         if (s >= 0 && F->block_stamp[s] != F->bstamp) {
@@ -1206,14 +1206,14 @@ lifetimes(r) static uint32_t in_scope(struct LT(fa, r) *mut(_) F,
 // ---------------------------------------------------------------------------
 // Checks
 
-lifetimes(r) static bool err(struct LT(fa, r) *mut(_) F, bc_loc loc, int kind, int nargs,
+lifetimes(r) static bool err(struct LT(fa, r) *mut(_) F, lendle_loc loc, int kind, int nargs,
                              const char *ref(_) a0, const char *ref(_) a1) {
   if (!F->reporting)
     return false;
   return diag_error(F->D, loc, kind, nargs, a0, a1);
 }
 
-lifetimes(r) static void note(struct LT(fa, r) *mut(_) F, bc_loc loc, int kind, int nargs,
+lifetimes(r) static void note(struct LT(fa, r) *mut(_) F, lendle_loc loc, int kind, int nargs,
                               const char *ref(_) a0) {
   if (F->reporting)
     diag_note(F->D, loc, kind, nargs, a0, NULL);
@@ -1225,7 +1225,7 @@ lifetimes(r) static bool through_ref(const struct LT(fa, r) *ref(_) F, int32_t p
   for (uint32_t k = 0; k < upto && k < n; k++)
     if (p_proj(F, p, k) == PK_DEREF) {
       struct ann a = place_ann(F, p_prefix(F, p, k));
-      if (a.is_ptr && a.kind == BC_PK_REF)
+      if (a.is_ptr && a.kind == LENDLE_PK_REF)
         return true;
     }
   return false;
@@ -1233,7 +1233,7 @@ lifetimes(r) static bool through_ref(const struct LT(fa, r) *ref(_) F, int32_t p
 
 // Check an access to P against the loans in scope.
 lifetimes(r) static void access(struct LT(fa, r) *mut(_) F, const struct LT(state, r) *ref(_) S,
-                                int32_t p, int acc, bc_loc loc, int32_t self_loan) {
+                                int32_t p, int acc, lendle_loc loc, int32_t self_loan) {
   if (!F->reporting || p < 0)
     return;
   uint32_t n = in_scope(F, S);
@@ -1271,33 +1271,33 @@ lifetimes(r) static void access(struct LT(fa, r) *mut(_) F, const struct LT(stat
     case A_READSHALLOW:
       if (!L.mut)
         continue;
-      k = BC_D_UseWhileMut;
+      k = LENDLE_D_UseWhileMut;
       break;
     case A_BORROWSHARED:
       if (!L.mut)
         continue;
-      k = BC_D_SharedWhileMut;
+      k = LENDLE_D_SharedWhileMut;
       break;
     case A_BORROWMUT:
-      k = L.mut ? BC_D_MutTwice : BC_D_MutWhileShared;
+      k = L.mut ? LENDLE_D_MutTwice : LENDLE_D_MutWhileShared;
       break;
     case A_WRITE:
     case A_ASSIGN:
-      k = BC_D_AssignBorrowed;
+      k = LENDLE_D_AssignBorrowed;
       break;
     case A_MOVE:
-      k = BC_D_MoveBorrowed;
+      k = LENDLE_D_MoveBorrowed;
       break;
     default:
-      k = BC_D_FreeBorrowed;
+      k = LENDLE_D_FreeBorrowed;
       break;
     }
     int32_t holder = F->scope_var.v[i];
     if (err(F, loc, k, 1, place_name(F, p), NULL)) {
-      note(F, L.loc, BC_N_BorrowHere, 1, place_name(F, L.place));
-      bc_loc u = later_use(F, holder);
+      note(F, L.loc, LENDLE_N_BorrowHere, 1, place_name(F, L.place));
+      lendle_loc u = later_use(F, holder);
       if (u)
-        note(F, u, BC_N_UsedLater, 0, NULL);
+        note(F, u, LENDLE_N_UsedLater, 0, NULL);
     }
     return; // one error per access
   }
@@ -1306,7 +1306,7 @@ lifetimes(r) static void access(struct LT(fa, r) *mut(_) F, const struct LT(stat
 // Every owned pointer on the way to P (and P itself, if `self`) must still
 // hold a value.
 lifetimes(r) static void own_use(struct LT(fa, r) *mut(_) F, const struct LT(state, r) *ref(_) S,
-                                 int32_t p, bc_loc loc, bool self, bool free_arg) {
+                                 int32_t p, lendle_loc loc, bool self, bool free_arg) {
   uint32_t n = p_depth(F, p);
   for (uint32_t k = 0; k <= n; k++) {
     if (k == n && !self)
@@ -1318,19 +1318,19 @@ lifetimes(r) static void own_use(struct LT(fa, r) *mut(_) F, const struct LT(sta
     struct owninfo o = lookup_own(F, S, pk);
     if (o.bits & FREED) {
       if (k == n && free_arg) {
-        if (err(F, loc, BC_D_DoubleFree, 1, place_name(F, pk), NULL))
-          note(F, o.where, BC_N_FreedHere, 0, NULL);
-      } else if (err(F, loc, BC_D_UseFreed, 1, place_name(F, pk), NULL))
-        note(F, o.where, BC_N_FreedHere, 0, NULL);
+        if (err(F, loc, LENDLE_D_DoubleFree, 1, place_name(F, pk), NULL))
+          note(F, o.where, LENDLE_N_FreedHere, 0, NULL);
+      } else if (err(F, loc, LENDLE_D_UseFreed, 1, place_name(F, pk), NULL))
+        note(F, o.where, LENDLE_N_FreedHere, 0, NULL);
       return;
     }
     if (o.bits & MOVED) {
-      if (err(F, loc, BC_D_UseMoved, 1, place_name(F, pk), NULL))
-        note(F, o.where, BC_N_MovedHere, 0, NULL);
+      if (err(F, loc, LENDLE_D_UseMoved, 1, place_name(F, pk), NULL))
+        note(F, o.where, LENDLE_N_MovedHere, 0, NULL);
       return;
     }
     if (o.bits & UNINIT) {
-      err(F, loc, BC_D_UseUninit, 1, place_name(F, pk), NULL);
+      err(F, loc, LENDLE_D_UseUninit, 1, place_name(F, pk), NULL);
       return;
     }
   }
@@ -1361,7 +1361,7 @@ lifetimes(r) static const char *ref(r) dest_name(const struct LT(fa, r) *ref(_) 
   return b.s;
 }
 
-lifetimes(r) static const char *ref(r) callee_name(const struct LT(fa, r) *ref(_) F, bc_id c,
+lifetimes(r) static const char *ref(r) callee_name(const struct LT(fa, r) *ref(_) F, lendle_id c,
                                                    const char *ref(r) dflt) {
   if (c == CALLEE_FNPTR)
     return "function pointer";
@@ -1374,11 +1374,11 @@ lifetimes(r) static const char *ref(r) callee_name(const struct LT(fa, r) *ref(_
 // is freed, and valid before P is moved.
 lifetimes(r) static void check_fields(struct LT(fa, r) *mut(_) F,
                                       const struct LT(state, r) *ref(_) S, int32_t p,
-                                      bool freeing, bc_loc loc) {
+                                      bool freeing, lendle_loc loc) {
   struct ann a = place_ann(F, p);
   if (!ann_own(&a) || a.rec < 0)
     return;
-  const struct bc_record *ref(r) rec = &F->tu->records[a.rec];
+  const struct lendle_record *ref(r) rec = &F->tu->records[a.rec];
   if (!rec->has_def)
     return;
   for (uint32_t i = 0; i < rec->fields.n; i++) {
@@ -1390,22 +1390,22 @@ lifetimes(r) static void check_fields(struct LT(fa, r) *mut(_) F,
     struct owninfo o = lookup_own(F, S, fp);
     if (freeing) {
       if (o.bits & (INIT | UNKNOWN)) {
-        err(F, loc, BC_D_FreeLeaksField, 2, place_name(F, p), place_name(F, fp));
+        err(F, loc, LENDLE_D_FreeLeaksField, 2, place_name(F, p), place_name(F, fp));
         return;
       }
     } else if (o.bits & (MOVED | FREED | UNINIT)) {
-      if (err(F, loc, BC_D_MovePartial, 2, place_name(F, p), place_name(F, fp)))
+      if (err(F, loc, LENDLE_D_MovePartial, 2, place_name(F, p), place_name(F, fp)))
         if (o.where)
-          note(F, o.where, (o.bits & FREED) ? BC_N_FreedHere : BC_N_MovedHere, 0, NULL);
+          note(F, o.where, (o.bits & FREED) ? LENDLE_N_FreedHere : LENDLE_N_MovedHere, 0, NULL);
       return;
     }
   }
 }
 
 lifetimes(r) static void do_move(struct LT(fa, r) *mut(_) F, struct LT(state, r) *mut(_) S,
-                                 int32_t p, bc_loc loc, bool freeing) {
+                                 int32_t p, lendle_loc loc, bool freeing) {
   if (through_ref(F, p, p_depth(F, p))) {
-    err(F, loc, BC_D_MoveOutOfRef, 1, place_name(F, p), NULL);
+    err(F, loc, LENDLE_D_MoveOutOfRef, 1, place_name(F, p), NULL);
     return;
   }
   access(F, S, p, freeing ? A_FREE : A_MOVE, loc, -1);
@@ -1423,7 +1423,7 @@ lifetimes(r) static void do_move(struct LT(fa, r) *mut(_) F, struct LT(state, r)
 // A value flows into an owned destination. Returns the new ownership bits.
 lifetimes(r) static uint8_t flow_own(struct LT(fa, r) *mut(_) F, struct LT(state, r) *mut(_) S,
                                      const struct LT(absval, r) *ref(_) v, struct dest d,
-                                     bc_loc loc) {
+                                     lendle_loc loc) {
   if (v->k == V_NULL)
     return NUL;
   if (v->has_place && ann_own(&v->ann) && !v->derived) {
@@ -1436,25 +1436,25 @@ lifetimes(r) static uint8_t flow_own(struct LT(fa, r) *mut(_) F, struct LT(state
     return INIT;
   if (v->k == V_BORROW || v->has_addr || v->derived || (v->has_place && ann_borrow(&v->ann))) {
     if (F->reporting)
-      err(F, loc, BC_D_OwnFromBorrow, 1, dest_name(F, d), NULL);
+      err(F, loc, LENDLE_D_OwnFromBorrow, 1, dest_name(F, d), NULL);
     return UNKNOWN;
   }
   if (v->k == V_RAW) {
     if (F->reporting)
-      err(F, loc, BC_D_OwnFromRaw, 1, callee_name(F, v->callee, "?"), NULL);
+      err(F, loc, LENDLE_D_OwnFromRaw, 1, callee_name(F, v->callee, "?"), NULL);
     return INIT;
   }
   return UNKNOWN;
 }
 
 lifetimes(r) static void borrow_at(struct LT(fa, r) *mut(_) F, struct LT(state, r) *mut(_) S,
-                                   int32_t q, bool mut_dest, int32_t site, bc_loc loc,
+                                   int32_t q, bool mut_dest, int32_t site, lendle_loc loc,
                                    const struct iset *ref(r) *mut(_) out,
                                    struct LT(ivec, r) *mut(_) created) {
   int32_t id = mk_loan(F, site, loc, q, mut_dest);
   if (through_ref(F, q, p_depth(F, q)) && mut_dest) {
     if (F->reporting)
-      err(F, loc, BC_D_MutFromRef, 1, place_name(F, p_prefix(F, q, p_depth(F, q) - 1)), NULL);
+      err(F, loc, LENDLE_D_MutFromRef, 1, place_name(F, p_prefix(F, q, p_depth(F, q) - 1)), NULL);
   } else
     access(F, S, q, mut_dest ? A_BORROWMUT : A_BORROWSHARED, loc, id);
   *out = iset_add(F->A, *out, id);
@@ -1468,14 +1468,14 @@ lifetimes(r) static void borrow_at(struct LT(fa, r) *mut(_) F, struct LT(state, 
 lifetimes(r) static const struct iset *ref(r) flow_borrow(struct LT(fa, r) *mut(_) F,
                                                           struct LT(state, r) *mut(_) S,
                                                           const struct LT(absval, r) *ref(_) v,
-                                                          bool mut_dest, int32_t site, bc_loc loc,
+                                                          bool mut_dest, int32_t site, lendle_loc loc,
                                                           struct LT(ivec, r) *mut(_) created) {
   const struct iset *ref(r) r = NULL;
   if (v->k == V_NULL)
     return r;
   if (v->own_temp) {
     if (F->reporting)
-      err(F, loc, BC_D_OwnTempBorrowed, 1, callee_name(F, v->callee, ""), NULL);
+      err(F, loc, LENDLE_D_OwnTempBorrowed, 1, callee_name(F, v->callee, ""), NULL);
     return r;
   }
   if (v->has_addr) {
@@ -1483,23 +1483,23 @@ lifetimes(r) static const struct iset *ref(r) flow_borrow(struct LT(fa, r) *mut(
     return r;
   }
   if (v->has_place) {
-    if (ann_own(&v->ann) || (v->ann.is_ptr && v->ann.kind == BC_PK_MUT)) {
+    if (ann_own(&v->ann) || (v->ann.is_ptr && v->ann.kind == LENDLE_PK_MUT)) {
       borrow_at(F, S, p_deref(F, v->place), mut_dest, site, loc, &r, created);
       return iset_union(F->A, r, v->outer);
     }
-    if (v->ann.is_ptr && v->ann.kind == BC_PK_REF && mut_dest) {
+    if (v->ann.is_ptr && v->ann.kind == LENDLE_PK_REF && mut_dest) {
       if (F->reporting)
-        err(F, loc, BC_D_MutFromRef, 1, place_name(F, v->place), NULL);
+        err(F, loc, LENDLE_D_MutFromRef, 1, place_name(F, v->place), NULL);
       return v->outer;
     }
     return v->outer;
   }
-  if (mut_dest && v->k == V_BORROW && v->ann.kind == BC_PK_REF && F->reporting)
-    err(F, loc, BC_D_MutFromRef, 1, callee_name(F, v->callee, "value"), NULL);
+  if (mut_dest && v->k == V_BORROW && v->ann.kind == LENDLE_PK_REF && F->reporting)
+    err(F, loc, LENDLE_D_MutFromRef, 1, callee_name(F, v->callee, "value"), NULL);
   return v->outer;
 }
 
-static bool lt_in(const bc_id *ref(_) allowed, uint32_t n, bc_id l) {
+static bool lt_in(const lendle_id *ref(_) allowed, uint32_t n, lendle_id l) {
   for (uint32_t i = 0; i < n; i++)
     if (allowed[i] == l)
       return true;
@@ -1510,14 +1510,14 @@ static bool lt_in(const bc_id *ref(_) allowed, uint32_t n, bc_id l) {
 // into memory the caller can see, must have one of the allowed lifetimes.
 lifetimes(r) static void check_return_loans(struct LT(fa, r) *mut(_) F,
                                             const struct iset *ref(_) ls,
-                                            const bc_id *ref(_) allowed, uint32_t nallowed,
-                                            bc_loc loc, bool ret) {
-  int kLocal = ret ? BC_D_ReturnLocal : BC_D_StoreLocal;
-  int kOwned = ret ? BC_D_ReturnOwnedLocal : BC_D_StoreOwnedLocal;
-  int kLt = ret ? BC_D_ReturnLtMismatch : BC_D_StoreLtMismatch;
-  int kRegion = ret ? BC_D_ReturnRegion : BC_D_StoreRegion;
-  bc_id s_static = F->T->s_static;
-  bc_id first = nallowed ? allowed[0] : LT_FAILED;
+                                            const lendle_id *ref(_) allowed, uint32_t nallowed,
+                                            lendle_loc loc, bool ret) {
+  int kLocal = ret ? LENDLE_D_ReturnLocal : LENDLE_D_StoreLocal;
+  int kOwned = ret ? LENDLE_D_ReturnOwnedLocal : LENDLE_D_StoreOwnedLocal;
+  int kLt = ret ? LENDLE_D_ReturnLtMismatch : LENDLE_D_StoreLtMismatch;
+  int kRegion = ret ? LENDLE_D_ReturnRegion : LENDLE_D_StoreRegion;
+  lendle_id s_static = F->T->s_static;
+  lendle_id first = nallowed ? allowed[0] : LT_FAILED;
   const struct LT(sig, r) *ref(_) self = F->self;
   for (uint32_t i = 0; i < iset_size(ls); i++) {
     struct loan L = F->loans[ls->v[i]];
@@ -1551,7 +1551,7 @@ lifetimes(r) static void check_return_loans(struct LT(fa, r) *mut(_) F,
     if (is_param(F, root)) {
       if (viaDeref && ann_borrow(&ra)) {
         // reborrow through a parameter: the lifetime of that parameter
-        const struct bc_var *ref(_) vars = F->vars;
+        const struct lendle_var *ref(_) vars = F->vars;
         uint32_t pi = (uint32_t)vars[root].param;
         if (pi < self->np && self->plt[pi] != s_static &&
             !lt_in(allowed, nallowed, self->plt[pi])) {
@@ -1574,8 +1574,8 @@ lifetimes(r) static void check_return_loans(struct LT(fa, r) *mut(_) F,
     if (viaDeref)
       continue;
     if (err(F, loc, kLocal, 1, place_name(F, L.place), NULL)) {
-      const struct bc_var *ref(_) vars = F->vars;
-      note(F, vars[root].loc, BC_N_DeclaredHere, 1, var_name(F, root));
+      const struct lendle_var *ref(_) vars = F->vars;
+      note(F, vars[root].loc, LENDLE_N_DeclaredHere, 1, var_name(F, root));
     }
     return;
   }
@@ -1592,7 +1592,7 @@ lifetimes(r) static const struct iset *ref(r) field_loans(const struct LT(fa, r)
   if (!ann_borrow(a) || F->places[p].pk != PK_FIELD)
     return all;
   int32_t f = F->places[p].field;
-  struct bc_list declared = F->tu->records[F->tu->fields[f].rec].lts;
+  struct lendle_list declared = F->tu->records[F->tu->fields[f].rec].lts;
   uint32_t k = 0;
   while (k < declared.n && declared.v[k] != a->lt)
     k++;
@@ -1601,7 +1601,7 @@ lifetimes(r) static const struct iset *ref(r) field_loans(const struct LT(fa, r)
   struct ann inst = place_ann(F, p_prefix(F, p, n - 1));
   if (k >= inst.args.n || inst.args.v[k] == F->T->s_under)
     return all;
-  bc_id want = inst.args.v[k];
+  lendle_id want = inst.args.v[k];
   uint32_t m = 0;
   for (uint32_t i = 0; i < iset_size(all); i++) {
     struct loan L = F->loans[all->v[i]];
@@ -1624,26 +1624,26 @@ lifetimes(r) static const struct iset *ref(r) field_loans(const struct LT(fa, r)
 lifetimes(r) static void check_store_escape(struct LT(fa, r) *mut(_) F, int32_t p,
                                             const struct ann *ref(_) a,
                                             const struct iset *ref(r) outer,
-                                            const struct LT(absval, r) *ref(_) v, bc_loc loc) {
+                                            const struct LT(absval, r) *ref(_) v, lendle_loc loc) {
   if (!ann_borrow(a) || p_depth(F, p) != 2 || p_proj(F, p, 0) != PK_DEREF ||
       p_proj(F, p, 1) != PK_FIELD)
     return;
   int32_t root = p_root(F, p);
-  const struct bc_var *ref(_) vars = F->vars;
+  const struct lendle_var *ref(_) vars = F->vars;
   if (vars[root].param < 0 || !is_borrow_var(F, root))
     return;
   uint32_t i = (uint32_t)vars[root].param;
   const struct LT(sig, r) *ref(_) self = F->self;
   if (i >= self->np)
     return;
-  struct bc_list declared = F->tu->records[F->tu->fields[F->places[p].field].rec].lts;
+  struct lendle_list declared = F->tu->records[F->tu->fields[F->places[p].field].rec].lts;
   uint32_t k = 0;
   while (k < declared.n && declared.v[k] != a->lt)
     k++;
   if (k == declared.n || k >= self->pargs[i].n)
     return;
   const struct iset *ref(r) ls = iset_union(F->A, outer, v->inner);
-  bc_id allowed = self->pargs[i].v[k];
+  lendle_id allowed = self->pargs[i].v[k];
   check_return_loans(F, ls, &allowed, 1, loc, false);
 }
 
@@ -1684,12 +1684,12 @@ lifetimes(r) static void kill_loans_through(struct LT(fa, r) *mut(_) F,
 // Store a value into place P (already checked).
 lifetimes(r) static void store(struct LT(fa, r) *mut(_) F, struct LT(state, r) *mut(_) S,
                                int32_t p, const struct ann *ref(_) a,
-                               const struct LT(absval, r) *ref(_) v, int32_t site, bc_loc loc) {
+                               const struct LT(absval, r) *ref(_) v, int32_t site, lendle_loc loc) {
   int32_t root = p_root(F, p);
   if (ann_own(a) && !a->is_array) {
     struct owninfo old = lookup_own(F, S, p);
     if (old.bits & INIT)
-      err(F, loc, BC_D_Overwrite, 1, place_name(F, p), NULL);
+      err(F, loc, LENDLE_D_Overwrite, 1, place_name(F, p), NULL);
     struct dest d = {DEST_PLACE, p};
     uint8_t nb = flow_own(F, S, v, d, loc);
     erase_sub(F, S, p);
@@ -1703,7 +1703,7 @@ lifetimes(r) static void store(struct LT(fa, r) *mut(_) F, struct LT(state, r) *
   }
   const struct iset *ref(r) outer = NULL;
   if (ann_borrow(a))
-    outer = flow_borrow(F, S, v, a->kind == BC_PK_MUT, site, loc, NULL);
+    outer = flow_borrow(F, S, v, a->kind == LENDLE_PK_MUT, site, loc, NULL);
   else if (!ann_own(a) && (a->is_ptr || a->rec >= 0 || a->is_array))
     outer = v->outer;
   check_store_escape(F, p, a, outer, v, loc);
@@ -1728,8 +1728,8 @@ lifetimes(r) static void store(struct LT(fa, r) *mut(_) F, struct LT(state, r) *
 
 lifetimes(r) static struct LT(absval, r) read_place(struct LT(fa, r) *mut(_) F,
                                                     struct LT(state, r) *mut(_) S, int32_t e) {
-  const struct bc_node *ref(r) nodes = F->nodes;
-  const struct bc_node *ref(r) n = &nodes[e];
+  const struct lendle_node *ref(r) nodes = F->nodes;
+  const struct lendle_node *ref(r) n = &nodes[e];
   struct LT(absval, r) v = av_unknown();
   int32_t sub = n->a;
   int32_t p = place_of(F, sub);
@@ -1746,7 +1746,7 @@ lifetimes(r) static struct LT(absval, r) read_place(struct LT(fa, r) *mut(_) F,
   own_use(F, S, p, n->loc, true, free_arg);
   // A pointer is read to be dereferenced, moved or borrowed from; the
   // consumer checks that deeper access, so the read itself is shallow.
-  access(F, S, p, (n->flags & BC_F_DEREF_BASE) || a.is_ptr ? A_READSHALLOW : A_READ, n->loc, -1);
+  access(F, S, p, (n->flags & LENDLE_F_DEREF_BASE) || a.is_ptr ? A_READSHALLOW : A_READ, n->loc, -1);
   v.has_place = true;
   v.place = p;
   if (ann_own(&a)) {
@@ -1770,7 +1770,7 @@ lifetimes(r) static struct LT(absval, r) read_place(struct LT(fa, r) *mut(_) F,
     v.inner_owner = root;
     // A mut pointer read through a borrow is a reborrow and can't outlive
     // it. A shared one is copied out with its own lifetime.
-    if (a.is_ptr && a.kind == BC_PK_MUT && p_proj(F, p, 0) == PK_DEREF && is_borrow_var(F, root))
+    if (a.is_ptr && a.kind == LENDLE_PK_MUT && p_proj(F, p, 0) == PK_DEREF && is_borrow_var(F, root))
       v.outer = iset_union(F->A, v.outer, vm_get(&S->outer, root));
   }
   if (!a.is_ptr && a.rec < 0 && !a.is_array) {
@@ -1782,15 +1782,15 @@ lifetimes(r) static struct LT(absval, r) read_place(struct LT(fa, r) *mut(_) F,
 
 lifetimes(r) static struct LT(absval, r) assign(struct LT(fa, r) *mut(_) F,
                                                 struct LT(state, r) *mut(_) S, int32_t e) {
-  const struct bc_node *ref(r) nodes = F->nodes;
-  const struct bc_node *ref(r) n = &nodes[e];
+  const struct lendle_node *ref(r) nodes = F->nodes;
+  const struct lendle_node *ref(r) n = &nodes[e];
   struct LT(absval, r) v = val(F, n->b);
   int32_t p = place_of(F, n->a);
   if (p < 0)
     return v;
   struct ann a = type_ann(F, nodes[n->a].type);
   if (through_ref(F, p, p_depth(F, p)))
-    err(F, n->loc, BC_D_AssignThroughRef, 1, place_name(F, p), NULL);
+    err(F, n->loc, LENDLE_D_AssignThroughRef, 1, place_name(F, p), NULL);
   own_use(F, S, p, n->loc, false, false);
   access(F, S, p, A_ASSIGN, n->loc, -1);
   store(F, S, p, &a, &v, e, n->loc);
@@ -1798,9 +1798,9 @@ lifetimes(r) static struct LT(absval, r) assign(struct LT(fa, r) *mut(_) F,
 }
 
 lifetimes(r) static void init_list(struct LT(fa, r) *mut(_) F, struct LT(state, r) *mut(_) S,
-                                   int32_t p, int32_t il, int32_t site, bc_loc loc) {
-  const struct bc_node *ref(r) nodes = F->nodes;
-  struct bc_list inits = nodes[il].list;
+                                   int32_t p, int32_t il, int32_t site, lendle_loc loc) {
+  const struct lendle_node *ref(r) nodes = F->nodes;
+  struct lendle_list inits = nodes[il].list;
   struct ann a = place_ann(F, p);
   int32_t root = p_root(F, p);
   if (a.is_array) {
@@ -1808,14 +1808,14 @@ lifetimes(r) static void init_list(struct LT(fa, r) *mut(_) F, struct LT(state, 
       struct LT(absval, r) x = val(F, inits.v[i]);
       if (ann_borrow(&a))
         vm_union(F->A, &S->inner, root,
-                 flow_borrow(F, S, &x, a.kind == BC_PK_MUT, site, loc, NULL));
+                 flow_borrow(F, S, &x, a.kind == LENDLE_PK_MUT, site, loc, NULL));
       vm_union(F->A, &S->inner, root, x.inner);
     }
     return;
   }
   if (a.rec < 0)
     return;
-  const struct bc_record *ref(r) rec = &F->tu->records[a.rec];
+  const struct lendle_record *ref(r) rec = &F->tu->records[a.rec];
   if (!rec->has_def || rec->is_union)
     return;
   uint32_t i = 0;
@@ -1826,19 +1826,19 @@ lifetimes(r) static void init_list(struct LT(fa, r) *mut(_) F, struct LT(state, 
     int32_t init = inits.v[i++];
     struct ann fa = type_ann(F, F->tu->fields[f].type);
     int32_t fp = p_field(F, p, f);
-    if (nodes[init].kind == BC_N_INITLIST) {
+    if (nodes[init].kind == LENDLE_N_INITLIST) {
       init_list(F, S, fp, init, site, loc);
       continue;
     }
     struct LT(absval, r) x = val(F, init);
-    if (nodes[init].kind == BC_N_IMPLICIT)
+    if (nodes[init].kind == LENDLE_N_IMPLICIT)
       x.k = V_NULL;
     if (ann_own(&fa)) {
       struct dest d = {DEST_PLACE, fp};
       set_own(F, S, fp, flow_own(F, S, &x, d, loc), 0);
     } else if (ann_borrow(&fa)) {
       vm_union(F->A, &S->inner, root,
-               flow_borrow(F, S, &x, fa.kind == BC_PK_MUT, site, loc, NULL));
+               flow_borrow(F, S, &x, fa.kind == LENDLE_PK_MUT, site, loc, NULL));
       vm_union(F->A, &S->inner, root, x.inner);
     } else {
       vm_union(F->A, &S->inner, root, x.inner);
@@ -1848,14 +1848,14 @@ lifetimes(r) static void init_list(struct LT(fa, r) *mut(_) F, struct LT(state, 
 
 lifetimes(r) static void decl_stmt(struct LT(fa, r) *mut(_) F, struct LT(state, r) *mut(_) S,
                                    int32_t e) {
-  const struct bc_node *ref(r) nodes = F->nodes;
-  const struct bc_node *ref(r) n = &nodes[e];
-  const struct bc_var *ref(r) vars = F->vars;
+  const struct lendle_node *ref(r) nodes = F->nodes;
+  const struct lendle_node *ref(r) n = &nodes[e];
+  const struct lendle_var *ref(r) vars = F->vars;
   for (uint32_t i = 0; i + 1 < n->list.n; i += 2) {
     int32_t var = n->list.v[i], init = n->list.v[i + 1];
     struct ann a = var_ann(F, var);
-    if (a.is_ptr && a.kind == BC_PK_NONE && !a.fn_ptr)
-      err(F, vars[var].loc, BC_D_NeedAnnLocal, 1, var_name(F, var), NULL);
+    if (a.is_ptr && a.kind == LENDLE_PK_NONE && !a.fn_ptr)
+      err(F, vars[var].loc, LENDLE_D_NeedAnnLocal, 1, var_name(F, var), NULL);
     vm_erase(&S->outer, var);
     vm_erase(&S->inner, var);
     vm_erase(&S->marks, var);
@@ -1871,7 +1871,7 @@ lifetimes(r) static void decl_stmt(struct LT(fa, r) *mut(_) F, struct LT(state, 
     }
     if (init < 0)
       continue;
-    if (nodes[init].kind == BC_N_INITLIST) {
+    if (nodes[init].kind == LENDLE_N_INITLIST) {
       init_list(F, S, var, init, e, n->loc);
       continue;
     }
@@ -1882,22 +1882,22 @@ lifetimes(r) static void decl_stmt(struct LT(fa, r) *mut(_) F, struct LT(state, 
 
 // byLt: lifetime name -> loans flowing in under it, for one call.
 struct lifetimes(r) ltmap {
-  bc_id *mut(r) lt;
+  lendle_id *mut(r) lt;
   const struct iset *ref(r) *mut(r) set;
   uint32_t n, cap;
 };
 
 lifetimes(r) static uint32_t lt_slot(const struct arena *ref(r) A, struct LT(ltmap, r) *mut(_) m,
-                                     bc_id lt) {
+                                     lendle_id lt) {
   for (uint32_t i = 0; i < m->n; i++)
     if (m->lt[i] == lt)
       return i;
   if (m->n == m->cap) {
     uint32_t cap = m->cap * 2 + 4;
-    bc_id *mut(r) nl = arena_alloc(A, cap * sizeof(bc_id));
+    lendle_id *mut(r) nl = arena_alloc(A, cap * sizeof(lendle_id));
     const struct iset *ref(r) *mut(r) ns = arena_alloc(A, cap * sizeof(const struct iset *));
     if (m->n) {
-      memcpy(nl, m->lt, m->n * sizeof(bc_id));
+      memcpy(nl, m->lt, m->n * sizeof(lendle_id));
       memcpy(ns, m->set, m->n * sizeof(const struct iset *));
     }
     m->lt = nl;
@@ -1910,13 +1910,13 @@ lifetimes(r) static uint32_t lt_slot(const struct arena *ref(r) A, struct LT(ltm
 }
 
 lifetimes(r) static void lt_union(const struct arena *ref(r) A, struct LT(ltmap, r) *mut(_) m,
-                                  bc_id lt, const struct iset *ref(r) s) {
+                                  lendle_id lt, const struct iset *ref(r) s) {
   uint32_t i = lt_slot(A, m, lt);
   m->set[i] = iset_union(A, m->set[i], s);
 }
 
 lifetimes(r) static const struct iset *ref(r) lt_get(const struct arena *ref(r) A,
-                                                     struct LT(ltmap, r) *mut(_) m, bc_id lt) {
+                                                     struct LT(ltmap, r) *mut(_) m, lendle_id lt) {
   uint32_t i = lt_slot(A, m, lt);
   return m->set[i];
 }
@@ -1926,8 +1926,8 @@ static const struct sig no_sig = {CALLEE_FNPTR, 0, NULL, NULL, NULL, {false, fal
 
 lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *mut(_) F,
                                               struct LT(state, r) *mut(_) S, int32_t e) {
-  const struct bc_node *ref(r) nodes = F->nodes;
-  const struct bc_node *ref(r) n = &nodes[e];
+  const struct lendle_node *ref(r) nodes = F->nodes;
+  const struct lendle_node *ref(r) n = &nodes[e];
   const struct arena *ref(r) A = F->A;
   struct LT(absval, r) res = av_unknown();
   bool direct = n->sig >= 0;
@@ -1942,7 +1942,7 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *mut(_) F,
 
   for (uint32_t i = 0; i < na; i++) {
     int32_t arg = n->list.v[2 * i];
-    bc_loc aloc = (bc_loc)n->list.v[2 * i + 1];
+    lendle_loc aloc = (lendle_loc)n->list.v[2 * i + 1];
     av[i] = val(F, arg);
     struct LT(absval, r) v = av[i];
     struct ann pa = {0};
@@ -1951,11 +1951,11 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *mut(_) F,
     bool known = direct && i < sig->np;
     if (known)
       pa = sig->params[i];
-    else if (nodes[arg].flags & BC_F_PTR) {
+    else if (nodes[arg].flags & LENDLE_F_PTR) {
       pa.is_ptr = true;
       pa.pointee_const = true; // variadic / unknown: assume read only
     }
-    if (pa.is_ptr && pa.kind == BC_PK_OWN) {
+    if (pa.is_ptr && pa.kind == LENDLE_PK_OWN) {
       struct dest d = {DEST_PARAM, sig->name};
       if (sig->builtin == B_FREE) {
         if (v.has_place && ann_own(&v.ann))
@@ -1970,7 +1970,7 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *mut(_) F,
       continue;
     }
     if (pa.is_ptr) {
-      bool mutDest = pa.kind == BC_PK_MUT || (pa.kind == BC_PK_NONE && !pa.pointee_const);
+      bool mutDest = pa.kind == LENDLE_PK_MUT || (pa.kind == LENDLE_PK_NONE && !pa.pointee_const);
       argLoans[i] = flow_borrow(F, S, &v, mutDest, arg, aloc, &created[i]);
       createdMut[i] = mutDest;
       allPtrLoans = iset_union(A, allPtrLoans, argLoans[i]);
@@ -1984,7 +1984,7 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *mut(_) F,
         int32_t q = -1;
         if (v.has_addr)
           q = v.addr;
-        else if (v.has_place && (ann_own(&v.ann) || v.ann.kind == BC_PK_MUT))
+        else if (v.has_place && (ann_own(&v.ann) || v.ann.kind == LENDLE_PK_MUT))
           q = p_deref(F, v.place);
         if (q >= 0) {
           erase_sub(F, S, q);
@@ -2001,7 +2001,7 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *mut(_) F,
       for (uint32_t j = 0; j < sig->pargs[i].n; j++)
         lt_union(A, &byLt, sig->pargs[i].v[j], v.inner);
     if (v.own_temp && F->reporting)
-      err(F, aloc, BC_D_OwnTempBorrowed, 1, callee_name(F, v.callee, ""), NULL);
+      err(F, aloc, LENDLE_D_OwnTempBorrowed, 1, callee_name(F, v.callee, ""), NULL);
   }
 
   // two arguments of one call that conflict
@@ -2020,10 +2020,10 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *mut(_) F,
             struct loan M = F->loans[other->v[k]];
             if (M.place >= 0 && overlap(F, M.place, L.place) &&
                 !through_ref(F, M.place, p_depth(F, M.place))) {
-              if (err(F, (bc_loc)n->list.v[2 * j + 1],
-                      createdMut[j] ? BC_D_ArgMutTwice : BC_D_ArgMutShared, 1,
+              if (err(F, (lendle_loc)n->list.v[2 * j + 1],
+                      createdMut[j] ? LENDLE_D_ArgMutTwice : LENDLE_D_ArgMutShared, 1,
                       place_name(F, L.place), NULL))
-                note(F, L.loc, BC_N_BorrowHere, 1, place_name(F, L.place));
+                note(F, L.loc, LENDLE_N_BorrowHere, 1, place_name(F, L.place));
               hit = true;
               break;
             }
@@ -2045,7 +2045,7 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *mut(_) F,
     for (uint32_t i = 0; i < na; i++)
       ms = iset_union(A, ms, av[i].marks);
     if (!iset_size(ms)) {
-      err(F, n->loc, BC_D_RegionUnknown, 1, callee_name(F, sig->name, ""), NULL);
+      err(F, n->loc, LENDLE_D_RegionUnknown, 1, callee_name(F, sig->name, ""), NULL);
     } else {
       uint32_t idx = S->regions.n;
       for (uint32_t k = 0; k < S->regions.n; k++)
@@ -2054,7 +2054,7 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *mut(_) F,
           break;
         }
       if (idx == S->regions.n) {
-        err(F, n->loc, BC_D_RegionAlreadyReleased, 1, callee_name(F, sig->name, ""), NULL);
+        err(F, n->loc, LENDLE_D_RegionAlreadyReleased, 1, callee_name(F, sig->name, ""), NULL);
       } else {
         if (F->reporting) {
           uint32_t ns = in_scope(F, S);
@@ -2066,11 +2066,11 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *mut(_) F,
                 popped = true;
             if (L.region >= 0 && popped) {
               int32_t holder = F->scope_var.v[k];
-              if (err(F, n->loc, BC_D_RegionReleased, 1, var_name(F, holder), NULL)) {
-                note(F, L.loc, BC_N_AllocHere, 0, NULL);
-                bc_loc u = later_use(F, holder);
+              if (err(F, n->loc, LENDLE_D_RegionReleased, 1, var_name(F, holder), NULL)) {
+                note(F, L.loc, LENDLE_N_AllocHere, 0, NULL);
+                lendle_loc u = later_use(F, holder);
                 if (u)
-                  note(F, u, BC_N_UsedLater, 0, NULL);
+                  note(F, u, LENDLE_N_UsedLater, 0, NULL);
               }
               break;
             }
@@ -2086,13 +2086,13 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *mut(_) F,
     struct ann pa = sig->params[i];
     if (!pa.is_ptr || pa.pointee_const || sig->pargs[i].n == 0)
       continue;
-    if (pa.kind == BC_PK_REF)
+    if (pa.kind == LENDLE_PK_REF)
       continue;
     int32_t owner = av[i].has_addr ? p_root(F, av[i].addr) : av[i].inner_owner;
     if (owner < 0)
       continue;
     for (uint32_t j = 0; j < sig->pargs[i].n; j++) {
-      bc_id x = sig->pargs[i].v[j];
+      lendle_id x = sig->pargs[i].v[j];
       for (uint32_t k = 0; k < byLt.n; k++)
         if (byLt.lt[k] == x)
           vm_union(A, &S->inner, owner, byLt.set[k]);
@@ -2104,7 +2104,7 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *mut(_) F,
   struct ann r = sig->ret;
   res.ann = r;
   if (r.is_ptr) {
-    if (r.kind == BC_PK_OWN) {
+    if (r.kind == LENDLE_PK_OWN) {
       res.k = V_OWN;
       res.own_temp = true;
       res.fresh = sig->builtin == B_ALLOC;
@@ -2128,7 +2128,7 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *mut(_) F,
   } else if (sig->rargs.n) {
     res.k = V_SCALAR;
     for (uint32_t j = 0; j < sig->rargs.n; j++) {
-      bc_id x = sig->rargs.v[j];
+      lendle_id x = sig->rargs.v[j];
       res.inner = iset_union(A, res.inner, lt_get(A, &byLt, x));
       if (x == F->T->s_region && S->regions.n)
         res.inner = iset_add(A, res.inner, mk_region_loan(F, e, S->regions.v[S->regions.n - 1]));
@@ -2137,15 +2137,15 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *mut(_) F,
     res.k = V_SCALAR;
   }
 
-  if (res.own_temp && (n->flags & BC_F_DISCARDED))
-    err(F, n->loc, BC_D_OwnTempDiscarded, 1, callee_name(F, sig->name, ""), NULL);
+  if (res.own_temp && (n->flags & LENDLE_F_DISCARDED))
+    err(F, n->loc, LENDLE_D_OwnTempDiscarded, 1, callee_name(F, sig->name, ""), NULL);
   return res;
 }
 
 lifetimes(r) static void return_stmt(struct LT(fa, r) *mut(_) F, struct LT(state, r) *mut(_) S,
                                      int32_t e) {
-  const struct bc_node *ref(r) nodes = F->nodes;
-  const struct bc_node *ref(r) n = &nodes[e];
+  const struct lendle_node *ref(r) nodes = F->nodes;
+  const struct lendle_node *ref(r) n = &nodes[e];
   if (n->a < 0)
     return;
   struct LT(absval, r) v = val(F, n->a);
@@ -2157,8 +2157,8 @@ lifetimes(r) static void return_stmt(struct LT(fa, r) *mut(_) F, struct LT(state
     return;
   }
   if (ann_borrow(&r)) {
-    const struct iset *ref(r) ls = flow_borrow(F, S, &v, r.kind == BC_PK_MUT, e, n->loc, NULL);
-    bc_id rlt = self->rlt;
+    const struct iset *ref(r) ls = flow_borrow(F, S, &v, r.kind == LENDLE_PK_MUT, e, n->loc, NULL);
+    lendle_id rlt = self->rlt;
     check_return_loans(F, ls, &rlt, 1, n->loc, true);
     return;
   }
@@ -2170,25 +2170,25 @@ lifetimes(r) static void return_stmt(struct LT(fa, r) *mut(_) F, struct LT(state
 
 lifetimes(r) static void stmt(struct LT(fa, r) *mut(_) F, struct LT(state, r) *mut(_) S,
                               int32_t e) {
-  const struct bc_node *ref(r) nodes = F->nodes;
-  const struct bc_node *ref(r) n = &nodes[e];
+  const struct lendle_node *ref(r) nodes = F->nodes;
+  const struct lendle_node *ref(r) n = &nodes[e];
   const struct arena *ref(r) A = F->A;
-  if (n->kind == BC_N_DECL) {
+  if (n->kind == LENDLE_N_DECL) {
     decl_stmt(F, S, e);
     return;
   }
-  if (n->kind == BC_N_RETURN) {
+  if (n->kind == LENDLE_N_RETURN) {
     return_stmt(F, S, e);
     return;
   }
   struct LT(absval, r) v = av_unknown();
   switch (n->kind) {
-  case BC_N_ICAST:
+  case LENDLE_N_ICAST:
     switch (n->op) {
-    case BC_C_LTOR:
+    case LENDLE_C_LTOR:
       v = read_place(F, S, e);
       break;
-    case BC_C_DECAY: {
+    case LENDLE_C_DECAY: {
       int32_t p = place_of(F, n->a);
       if (p >= 0) {
         v.k = V_BORROW;
@@ -2198,31 +2198,31 @@ lifetimes(r) static void stmt(struct LT(fa, r) *mut(_) F, struct LT(state, r) *m
         v.inner_owner = p_root(F, p);
       } else {
         v = val(F, n->a);
-        if (nodes[n->a].kind == BC_N_STRING)
+        if (nodes[n->a].kind == LENDLE_N_STRING)
           v.k = V_BORROW;
       }
       break;
     }
-    case BC_C_NULL:
+    case LENDLE_C_NULL:
       v.k = V_NULL;
       break;
-    case BC_C_FUNC:
+    case LENDLE_C_FUNC:
       break;
     default:
       v = val(F, n->a);
-      if (n->op == BC_C_PTRTOINT || n->op == BC_C_PTRTOBOOL) {
+      if (n->op == LENDLE_C_PTRTOINT || n->op == LENDLE_C_PTRTOBOOL) {
         v.k = V_SCALAR;
         v.has_place = false;
       }
     }
     break;
-  case BC_N_ECAST:
+  case LENDLE_N_ECAST:
     v = val(F, n->a);
-    if (n->op == BC_C_NULL)
+    if (n->op == LENDLE_C_NULL)
       v.k = V_NULL;
     break;
-  case BC_N_UNARY:
-    if (n->op == BC_U_ADDR) {
+  case LENDLE_N_UNARY:
+    if (n->op == LENDLE_U_ADDR) {
       int32_t p = place_of(F, n->a);
       if (p >= 0) {
         int32_t root = p_root(F, p);
@@ -2234,44 +2234,44 @@ lifetimes(r) static void stmt(struct LT(fa, r) *mut(_) F, struct LT(state, r) *m
           v.inner = iset_union(A, v.inner, vm_get(&S->outer, root));
         v.inner_owner = root;
       }
-    } else if (n->op == BC_U_INCDEC) {
+    } else if (n->op == LENDLE_U_INCDEC) {
       int32_t p = place_of(F, n->a);
       if (p >= 0) {
         own_use(F, S, p, n->loc, false, false);
         if (through_ref(F, p, p_depth(F, p)))
-          err(F, n->loc, BC_D_AssignThroughRef, 1, place_name(F, p), NULL);
+          err(F, n->loc, LENDLE_D_AssignThroughRef, 1, place_name(F, p), NULL);
         access(F, S, p, A_WRITE, n->loc, -1);
         if (p_depth(F, p) == 0)
           v.outer = vm_get(&S->outer, p_root(F, p)); // p++ on a borrow keeps its loans
       }
       v.k = V_SCALAR;
-    } else if (n->op != BC_U_DEREF) {
+    } else if (n->op != LENDLE_U_DEREF) {
       v.k = V_SCALAR;
     }
     break;
-  case BC_N_BINARY:
-    if (n->op == BC_B_ASSIGN) {
+  case LENDLE_N_BINARY:
+    if (n->op == LENDLE_B_ASSIGN) {
       v = assign(F, S, e);
-    } else if (n->op == BC_B_COMPOUND) {
+    } else if (n->op == LENDLE_B_COMPOUND) {
       int32_t p = place_of(F, n->a);
       if (p >= 0) {
         own_use(F, S, p, n->loc, false, false);
         if (through_ref(F, p, p_depth(F, p)))
-          err(F, n->loc, BC_D_AssignThroughRef, 1, place_name(F, p), NULL);
+          err(F, n->loc, LENDLE_D_AssignThroughRef, 1, place_name(F, p), NULL);
         access(F, S, p, A_READ, n->loc, -1);
         access(F, S, p, A_WRITE, n->loc, -1);
       }
       v.k = V_SCALAR;
-    } else if (n->op == BC_B_COMMA) {
+    } else if (n->op == LENDLE_B_COMMA) {
       v = val(F, n->b);
-    } else if (n->op == BC_B_ADDITIVE && (n->flags & BC_F_PTR)) {
-      v = val(F, (nodes[n->a].flags & BC_F_PTR) ? n->a : n->b);
+    } else if (n->op == LENDLE_B_ADDITIVE && (n->flags & LENDLE_F_PTR)) {
+      v = val(F, (nodes[n->a].flags & LENDLE_F_PTR) ? n->a : n->b);
       v.derived = true;
     } else {
       v.k = V_SCALAR;
     }
     break;
-  case BC_N_COND: {
+  case LENDLE_N_COND: {
     struct LT(absval, r) a = val(F, n->a);
     struct LT(absval, r) b = val(F, n->b);
     v = a.k == V_NULL ? b : a;
@@ -2283,16 +2283,16 @@ lifetimes(r) static void stmt(struct LT(fa, r) *mut(_) F, struct LT(state, r) *m
       v.k = V_NULL;
     break;
   }
-  case BC_N_CALL:
+  case LENDLE_N_CALL:
     v = call(F, S, e);
     break;
-  case BC_N_STRING:
+  case LENDLE_N_STRING:
     v.k = V_BORROW;
     v.ann.is_ptr = true;
-    v.ann.kind = BC_PK_REF;
+    v.ann.kind = LENDLE_PK_REF;
     v.ann.lt = F->T->s_static;
     break;
-  case BC_N_INITLIST:
+  case LENDLE_N_INITLIST:
     for (uint32_t i = 0; i < n->list.n; i++) {
       struct LT(absval, r) x = val(F, n->list.v[i]);
       v.inner = iset_union(A, v.inner, x.outer);
@@ -2300,23 +2300,23 @@ lifetimes(r) static void stmt(struct LT(fa, r) *mut(_) F, struct LT(state, r) *m
     }
     v.k = V_SCALAR;
     break;
-  case BC_N_COMPLIT:
+  case LENDLE_N_COMPLIT:
     v = val(F, n->a);
     break;
-  case BC_N_SCALAR:
+  case LENDLE_N_SCALAR:
     v.k = V_SCALAR;
     break;
   default:
     break;
   }
-  if ((n->flags & BC_F_NPC) && !(n->flags & BC_F_INT))
+  if ((n->flags & LENDLE_F_NPC) && !(n->flags & LENDLE_F_INT))
     v.k = V_NULL;
   F->vals[e] = v;
   F->has_val[e] = 1;
 }
 
 lifetimes(r) static void access_dead(struct LT(fa, r) *mut(_) F,
-                                     const struct LT(state, r) *ref(_) S, int32_t p, bc_loc loc) {
+                                     const struct LT(state, r) *ref(_) S, int32_t p, lendle_loc loc) {
   if (!F->reporting)
     return;
   uint32_t n = in_scope(F, S);
@@ -2329,11 +2329,11 @@ lifetimes(r) static void access_dead(struct LT(fa, r) *mut(_) F,
       continue;
     if (holder == p_root(F, p))
       continue;
-    if (err(F, loc, BC_D_NotLongEnough, 1, place_name(F, p), NULL)) {
-      note(F, L.loc, BC_N_BorrowHere, 1, place_name(F, L.place));
-      bc_loc u = later_use(F, holder);
+    if (err(F, loc, LENDLE_D_NotLongEnough, 1, place_name(F, p), NULL)) {
+      note(F, L.loc, LENDLE_N_BorrowHere, 1, place_name(F, L.place));
+      lendle_loc u = later_use(F, holder);
       if (u)
-        note(F, u, BC_N_UsedLater, 0, NULL);
+        note(F, u, LENDLE_N_UsedLater, 0, NULL);
     }
     return;
   }
@@ -2341,8 +2341,8 @@ lifetimes(r) static void access_dead(struct LT(fa, r) *mut(_) F,
 
 // Scope end of variable v.
 lifetimes(r) static void lifetime_ends(struct LT(fa, r) *mut(_) F, struct LT(state, r) *mut(_) S,
-                                       int32_t v, bc_loc loc, bool triggered) {
-  const struct bc_var *ref(r) vars = F->vars;
+                                       int32_t v, lendle_loc loc, bool triggered) {
+  const struct lendle_var *ref(r) vars = F->vars;
   bool saved = F->reporting;
   if (F->reporting && diag_unchecked(F->D, vars[v].loc))
     F->reporting = false;
@@ -2351,8 +2351,8 @@ lifetimes(r) static void lifetime_ends(struct LT(fa, r) *mut(_) F, struct LT(sta
     struct owninfo o = lookup_own(F, S, v);
     if (o.bits & INIT) {
       bool maybe = o.bits & (MOVED | FREED); // null on other paths: still a leak
-      if (err(F, loc, maybe ? BC_D_LeakMaybe : BC_D_Leak, 1, var_name(F, v), NULL))
-        note(F, vars[v].loc, BC_N_DeclaredHere, 1, var_name(F, v));
+      if (err(F, loc, maybe ? LENDLE_D_LeakMaybe : LENDLE_D_Leak, 1, var_name(F, v), NULL))
+        note(F, vars[v].loc, LENDLE_N_DeclaredHere, 1, var_name(F, v));
     }
   }
   // owned fields of a local struct value
@@ -2361,8 +2361,8 @@ lifetimes(r) static void lifetime_ends(struct LT(fa, r) *mut(_) F, struct LT(sta
     if (p_root(F, op) != v || p_depth(F, op) == 0 || p_has_deref(F, op))
       continue;
     if (S->owned.v[i].bits & INIT) {
-      if (err(F, loc, BC_D_Leak, 1, place_name(F, op), NULL))
-        note(F, vars[v].loc, BC_N_DeclaredHere, 1, var_name(F, v));
+      if (err(F, loc, LENDLE_D_Leak, 1, place_name(F, op), NULL))
+        note(F, vars[v].loc, LENDLE_N_DeclaredHere, 1, var_name(F, v));
       break;
     }
   }
@@ -2381,9 +2381,9 @@ lifetimes(r) static void lifetime_ends(struct LT(fa, r) *mut(_) F, struct LT(sta
 }
 
 lifetimes(r) static void transfer(struct LT(fa, r) *mut(_) F, struct LT(state, r) *mut(_) S,
-                                  const struct bc_elem *ref(_) el) {
+                                  const struct lendle_elem *ref(_) el) {
   double t0 = F->T->profile ? prof_now() : 0;
-  if (el->kind == BC_E_END) {
+  if (el->kind == LENDLE_E_END) {
     lifetime_ends(F, S, el->var, el->loc, el->triggered);
   } else {
     bool saved = F->reporting;
@@ -2401,13 +2401,13 @@ lifetimes(r) static void transfer(struct LT(fa, r) *mut(_) F, struct LT(state, r
 
 lifetimes(r) static void exit_checks(struct LT(fa, r) *mut(_) F, struct LT(state, r) *mut(_) S,
                                      int32_t b) {
-  const struct bc_fn *ref(r) fn = F->fn;
-  const struct bc_node *ref(r) nodes = F->nodes;
-  const struct bc_var *ref(r) vars = F->vars;
-  const struct bc_block *ref(r) bb = &fn->blocks[b];
-  bc_loc loc = 0;
+  const struct lendle_fn *ref(r) fn = F->fn;
+  const struct lendle_node *ref(r) nodes = F->nodes;
+  const struct lendle_var *ref(r) vars = F->vars;
+  const struct lendle_block *ref(r) bb = &fn->blocks[b];
+  lendle_loc loc = 0;
   for (uint32_t i = bb->nelems; i-- > 0;)
-    if (bb->elems[i].kind == BC_E_STMT && nodes[bb->elems[i].node].kind == BC_N_RETURN) {
+    if (bb->elems[i].kind == LENDLE_E_STMT && nodes[bb->elems[i].node].kind == LENDLE_N_RETURN) {
       loc = bb->elems[i].loc;
       break;
     }
@@ -2422,8 +2422,8 @@ lifetimes(r) static void exit_checks(struct LT(fa, r) *mut(_) F, struct LT(state
     if (ann_own(&a) && !a.is_array) {
       struct owninfo o = lookup_own(F, S, p);
       if (o.bits & INIT)
-        if (err(F, loc, BC_D_LeakParam, 1, var_name(F, p), NULL))
-          note(F, vars[p].loc, BC_N_DeclaredHere, 1, var_name(F, p));
+        if (err(F, loc, LENDLE_D_LeakParam, 1, var_name(F, p), NULL))
+          note(F, vars[p].loc, LENDLE_N_DeclaredHere, 1, var_name(F, p));
     }
   }
   for (uint32_t i = 0; i < S->owned.n; i++) {
@@ -2434,20 +2434,20 @@ lifetimes(r) static void exit_checks(struct LT(fa, r) *mut(_) F, struct LT(state
       continue;
     if (!is_borrow_var(F, root))
       continue;
-    if (err(F, loc, BC_D_MovedOutOfBorrow, 1, place_name(F, op), NULL))
-      note(F, o.where, (o.bits & FREED) ? BC_N_FreedHere : BC_N_MovedHere, 0, NULL);
+    if (err(F, loc, LENDLE_D_MovedOutOfBorrow, 1, place_name(F, op), NULL))
+      note(F, o.where, (o.bits & FREED) ? LENDLE_N_FreedHere : LENDLE_N_MovedHere, 0, NULL);
   }
   if (S->regions.n)
-    if (err(F, (bc_loc)F->region_locs.v[S->regions.v[S->regions.n - 1]],
-            BC_D_RegionOpenAtReturn, 0, NULL, NULL))
-      note(F, loc, BC_N_Info, 1, "function returns here");
+    if (err(F, (lendle_loc)F->region_locs.v[S->regions.v[S->regions.n - 1]],
+            LENDLE_D_RegionOpenAtReturn, 0, NULL, NULL))
+      note(F, loc, LENDLE_N_Info, 1, "function returns here");
   F->reporting = saved;
 }
 
 // Null refinement on the edge to successor number `succ`.
 lifetimes(r) static void refine(struct LT(fa, r) *mut(_) F, struct LT(state, r) *mut(_) S,
                                 int32_t b, uint32_t succ) {
-  const struct bc_block *ref(r) bb = &F->blocks[b];
+  const struct lendle_block *ref(r) bb = &F->blocks[b];
   if (bb->succs.n != 2 || bb->null_node < 0)
     return;
   int32_t p = place_of(F, bb->null_node);
@@ -2474,7 +2474,7 @@ lifetimes(r) static void refine(struct LT(fa, r) *mut(_) F, struct LT(state, r) 
 }
 
 lifetimes(r) static void entry_state(struct LT(fa, r) *mut(_) F, struct LT(state, r) *mut(_) S) {
-  const struct bc_fn *ref(r) fn = F->fn;
+  const struct lendle_fn *ref(r) fn = F->fn;
   const struct LT(sig, r) *ref(r) self = F->self;
   state_clear(S);
   S->reached = true;
@@ -2530,7 +2530,7 @@ lifetimes(r) static void prune(struct LT(fa, r) *mut(_) F, struct LT(state, r) *
 
 lifetimes(r) static void run_block(struct LT(fa, r) *mut(_) F, struct LT(state, r) *mut(_) S,
                                    int32_t b, bool rep) {
-  const struct bc_block *ref(r) bb = &F->blocks[b];
+  const struct lendle_block *ref(r) bb = &F->blocks[b];
   prune(F, S, b);
   F->reporting = rep;
   uint32_t e0 = F->estart[b], ne = bb->nelems, nw = F->nwords;
@@ -2604,7 +2604,7 @@ lifetimes(r) static void dump_state(struct LT(fa, r) *mut(_) F,
 // share the slot of the first.
 lifetimes(r) static uint32_t edge_slot(const struct LT(fa, r) *ref(_) F,
                                        const uint32_t *ref(_) slot0, int32_t b, uint32_t k) {
-  struct bc_list succs = F->blocks[b].succs;
+  struct lendle_list succs = F->blocks[b].succs;
   for (uint32_t j = 0; j < k; j++)
     if (succs.v[j] == succs.v[k])
       return slot0[b] + j;
@@ -2613,7 +2613,7 @@ lifetimes(r) static uint32_t edge_slot(const struct LT(fa, r) *ref(_) F,
 
 lifetimes(r) static uint32_t pred_slot(const struct LT(fa, r) *ref(_) F,
                                        const uint32_t *ref(_) slot0, int32_t p, int32_t b) {
-  struct bc_list succs = F->blocks[p].succs;
+  struct lendle_list succs = F->blocks[p].succs;
   for (uint32_t j = 0; j < succs.n; j++)
     if (succs.v[j] == b)
       return slot0[p] + j;
@@ -2632,7 +2632,7 @@ lifetimes(r) static void in_of(struct LT(fa, r) *mut(_) F, struct LT(state, r) *
     state_clear(in);
     bool first = true;
     uint32_t firstSlot = 0;
-    struct bc_list preds = F->blocks[b].preds;
+    struct lendle_list preds = F->blocks[b].preds;
     for (uint32_t k = 0; k < preds.n; k++) {
       int32_t p = preds.v[k];
       if (p < 0)
@@ -2678,7 +2678,7 @@ lifetimes(r) static bool propagate(struct LT(fa, r) *mut(_) F, const struct LT(s
                                    int32_t b) {
   double t0 = F->T->profile ? prof_now() : 0;
   bool changed = false;
-  struct bc_list succs = F->blocks[b].succs;
+  struct lendle_list succs = F->blocks[b].succs;
   for (uint32_t k = 0; k < succs.n; k++) {
     if (succs.v[k] < 0)
       continue;
@@ -2702,7 +2702,7 @@ lifetimes(r) static bool propagate(struct LT(fa, r) *mut(_) F, const struct LT(s
 }
 
 lifetimes(r) static void dataflow(struct LT(fa, r) *mut(_) F) {
-  const struct bc_fn *ref(r) fn = F->fn;
+  const struct lendle_fn *ref(r) fn = F->fn;
   const struct arena *ref(r) A = F->A;
   uint32_t *mut(r) slot0 = arena_alloc(A, (fn->nblocks + 1) * sizeof(uint32_t));
   uint32_t nslots = 0;
@@ -2739,14 +2739,14 @@ lifetimes(r) static void dataflow(struct LT(fa, r) *mut(_) F) {
   int32_t diffMin = -1;
   for (uint32_t i = 0; i < F->order.n; i++) {
     int32_t b = F->order.v[i];
-    const struct bc_block *ref(r) bb = &fn->blocks[b];
+    const struct lendle_block *ref(r) bb = &fn->blocks[b];
     bool mismatch = false;
     in_of(F, &S, slots, slot0, b, &mismatch, &diffMin);
     if (!S.reached)
       continue;
     if (mismatch && b != fn->exit && !F->reported_mismatch) {
       F->reported_mismatch = true;
-      bc_loc loc = bb->first_loc;
+      lendle_loc loc = bb->first_loc;
       if (!loc)
         loc = bb->term_loc;
       if (!loc)
@@ -2758,8 +2758,8 @@ lifetimes(r) static void dataflow(struct LT(fa, r) *mut(_) F) {
           }
         }
       F->reporting = true;
-      if (err(F, loc, BC_D_RegionMismatch, 0, NULL, NULL) && diffMin >= 0)
-        note(F, (bc_loc)F->region_locs.v[diffMin], BC_N_Info, 1,
+      if (err(F, loc, LENDLE_D_RegionMismatch, 0, NULL, NULL) && diffMin >= 0)
+        note(F, (lendle_loc)F->region_locs.v[diffMin], LENDLE_N_Info, 1,
              "this region is open on one path but not the other");
       F->reporting = false;
     }
@@ -2781,7 +2781,7 @@ lifetimes(r) static void dataflow(struct LT(fa, r) *mut(_) F) {
 }
 
 lifetimes(r) void analyze_fn(const struct arena *ref(_) A, const struct LT(tuctx, r) *ref(_) T,
-                             struct diags *mut(_) D, const struct bc_fn *ref(r) fn) {
+                             struct diags *mut(_) D, const struct lendle_fn *ref(r) fn) {
   size_t mark = arena_mark(A);
   struct LT(fa, r) F;
   memset(&F, 0, sizeof F);

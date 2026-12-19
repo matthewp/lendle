@@ -9,8 +9,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "borrow.h"
-#pragma bc checked
+#include "lendle.h"
+#pragma lendle checked
 
 // Read all of `in` into a NUL-terminated buffer the caller owns.
 static char *own read_all(FILE *mut(_) in, size_t *mut(_) out_len) {

@@ -1,10 +1,10 @@
-// bc-check --dump-ir: print the IR a translation unit was lowered to.
+// lendle --dump-ir: print the IR a translation unit was lowered to.
 #include <stdio.h>
 #include <stdlib.h>
 
 #include "core.h"
 
-#pragma bc checked
+#pragma lendle checked
 
 static const char *ref(static) const kind_names[] = {
     "other", "var", "member", "unary", "index", "icast", "ecast", "binary", "cond",
@@ -15,11 +15,11 @@ static const char *ref(static) const cast_names[] = {
     "other", "ltor", "decay", "null", "func", "noop", "lbitcast", "bitcast", "ptrtoint", "ptrtobool"};
 static const char *ref(static) const pk_names[] = {"", "own", "ref", "mut"};
 
-static const char *ref(static) str(const struct bc_tu *ref(_) tu, bc_id s) {
+static const char *ref(static) str(const struct lendle_tu *ref(_) tu, lendle_id s) {
   return s >= 0 && (uint32_t)s < tu->nstrs ? tu->strs[s] : "";
 }
 
-static void print_list(const struct bc_tu *ref(_) tu, struct bc_list l, bool strings) {
+static void print_list(const struct lendle_tu *ref(_) tu, struct lendle_list l, bool strings) {
   for (uint32_t i = 0; i < l.n; i++) {
     if (strings)
       printf("%s%s", i ? "," : "", str(tu, l.v[i]));
@@ -28,12 +28,12 @@ static void print_list(const struct bc_tu *ref(_) tu, struct bc_list l, bool str
   }
 }
 
-static void print_type(const struct bc_tu *ref(_) tu, bc_id t) {
+static void print_type(const struct lendle_tu *ref(_) tu, lendle_id t) {
   if (t < 0) {
     printf("-");
     return;
   }
-  const struct bc_type *ref(_) ty = &tu->types[t];
+  const struct lendle_type *ref(_) ty = &tu->types[t];
   printf("t%d", t);
   if (ty->is_array)
     printf("[]");
@@ -57,66 +57,66 @@ static void print_type(const struct bc_tu *ref(_) tu, bc_id t) {
   }
 }
 
-static void print_node(const struct bc_tu *ref(_) tu, const struct bc_fn *ref(_) fn, bc_id id) {
-  const struct bc_node *ref(_) n = &fn->nodes[id];
+static void print_node(const struct lendle_tu *ref(_) tu, const struct lendle_fn *ref(_) fn, lendle_id id) {
+  const struct lendle_node *ref(_) n = &fn->nodes[id];
   printf("n%d %s", id, kind_names[n->kind]);
   switch (n->kind) {
-  case BC_N_VAR:
+  case LENDLE_N_VAR:
     printf(" v%d", n->var);
     break;
-  case BC_N_MEMBER:
+  case LENDLE_N_MEMBER:
     printf(" n%d%s%s", n->a, n->op ? "->" : ".",
            n->field >= 0 ? str(tu, tu->fields[n->field].name) : "?");
     break;
-  case BC_N_UNARY:
+  case LENDLE_N_UNARY:
     printf(" %s n%d", unop_names[n->op], n->a);
     break;
-  case BC_N_INDEX:
-  case BC_N_COMPLIT:
-  case BC_N_FULL:
+  case LENDLE_N_INDEX:
+  case LENDLE_N_COMPLIT:
+  case LENDLE_N_FULL:
     printf(" n%d", n->a);
     break;
-  case BC_N_ICAST:
-  case BC_N_ECAST:
+  case LENDLE_N_ICAST:
+  case LENDLE_N_ECAST:
     printf(" %s n%d", cast_names[n->op], n->a);
     if (n->free_sig >= 0)
       printf(" arg-of %s", str(tu, tu->sigs[n->free_sig].name));
     break;
-  case BC_N_BINARY:
+  case LENDLE_N_BINARY:
     printf(" n%d %s n%d", n->a, binop_names[n->op], n->b);
     break;
-  case BC_N_COND:
+  case LENDLE_N_COND:
     printf(" ? n%d : n%d", n->a, n->b);
     break;
-  case BC_N_CALL:
+  case LENDLE_N_CALL:
     printf(" %s(", n->sig >= 0 ? str(tu, tu->sigs[n->sig].name) : "<fnptr>");
     for (uint32_t i = 0; i + 1 < n->list.n; i += 2)
       printf("%sn%d", i ? " " : "", n->list.v[i]);
     printf(")");
     break;
-  case BC_N_INITLIST:
+  case LENDLE_N_INITLIST:
     printf(" {");
     print_list(tu, n->list, false);
     printf("}");
     break;
-  case BC_N_DECL:
+  case LENDLE_N_DECL:
     for (uint32_t i = 0; i + 1 < n->list.n; i += 2)
       printf(" v%d=n%d", n->list.v[i], n->list.v[i + 1]);
     break;
-  case BC_N_RETURN:
+  case LENDLE_N_RETURN:
     if (n->a >= 0)
       printf(" n%d", n->a);
     break;
   default:
     break;
   }
-  if (n->flags & BC_F_NPC)
+  if (n->flags & LENDLE_F_NPC)
     printf(" npc");
-  if (n->flags & BC_F_ASSIGN_LHS)
+  if (n->flags & LENDLE_F_ASSIGN_LHS)
     printf(" lhs");
-  if (n->flags & BC_F_DEREF_BASE)
+  if (n->flags & LENDLE_F_DEREF_BASE)
     printf(" deref-base");
-  if (n->flags & BC_F_DISCARDED)
+  if (n->flags & LENDLE_F_DISCARDED)
     printf(" discarded");
   if (n->type >= 0) {
     printf("  : ");
@@ -125,20 +125,20 @@ static void print_node(const struct bc_tu *ref(_) tu, const struct bc_fn *ref(_)
   printf("  @%u\n", n->loc);
 }
 
-static void print_fn(const struct bc_tu *ref(_) tu, const struct bc_fn *ref(_) fn) {
+static void print_fn(const struct lendle_tu *ref(_) tu, const struct lendle_fn *ref(_) fn) {
   printf("\nfn %s (sig %d) params:", str(tu, fn->name), fn->sig);
   for (uint32_t i = 0; i < fn->params.n; i++)
     printf(" v%d", fn->params.v[i]);
   printf("  entry B%d exit B%d\n", fn->entry, fn->exit);
   for (uint32_t v = 0; v < fn->nvars; v++) {
-    const struct bc_var *ref(_) var = &fn->vars[v];
+    const struct lendle_var *ref(_) var = &fn->vars[v];
     printf("  v%u %s%s%s : ", v, str(tu, var->name), var->param >= 0 ? " param" : "",
            var->local ? "" : " global");
     print_type(tu, var->type);
     printf("  @%u\n", var->loc);
   }
   for (uint32_t b = fn->nblocks; b-- > 0;) {
-    const struct bc_block *ref(_) bb = &fn->blocks[b];
+    const struct lendle_block *ref(_) bb = &fn->blocks[b];
     printf("  B%u succs:", b);
     for (uint32_t i = 0; i < bb->succs.n; i++)
       printf(" %s%d", bb->succs.v[i] >= 0 ? "B" : "", bb->succs.v[i]);
@@ -152,8 +152,8 @@ static void print_fn(const struct bc_tu *ref(_) tu, const struct bc_fn *ref(_) f
       printf("  noreturn");
     printf("\n");
     for (uint32_t i = 0; i < bb->nelems; i++) {
-      const struct bc_elem *ref(_) el = &bb->elems[i];
-      if (el->kind == BC_E_END) {
+      const struct lendle_elem *ref(_) el = &bb->elems[i];
+      if (el->kind == LENDLE_E_END) {
         printf("    end v%d @%u%s\n", el->var, el->loc, el->triggered ? "" : " (untriggered)");
         continue;
       }
@@ -167,28 +167,28 @@ static void print_fn(const struct bc_tu *ref(_) tu, const struct bc_fn *ref(_) f
     return;
   for (uint32_t b = 0; b < fn->nblocks; b++)
     for (uint32_t i = 0; i < fn->blocks[b].nelems; i++)
-      if (fn->blocks[b].elems[i].kind == BC_E_STMT)
+      if (fn->blocks[b].elems[i].kind == LENDLE_E_STMT)
         used[fn->blocks[b].elems[i].node] = true;
   for (uint32_t id = 0; id < fn->nnodes; id++)
     if (!used[id]) {
       printf("    ");
-      print_node(tu, fn, (bc_id)id);
+      print_node(tu, fn, (lendle_id)id);
     }
   free(used);
 }
 
-void bc_dump_ir(const struct bc_tu *ref(_) tu) {
+void lendle_dump_ir(const struct lendle_tu *ref(_) tu) {
   printf("types:\n");
   for (uint32_t t = 0; t < tu->ntypes; t++) {
     printf("  ");
-    print_type(tu, (bc_id)t);
+    print_type(tu, (lendle_id)t);
     if (tu->types[t].pointee >= 0)
       printf("  -> t%d", tu->types[t].pointee);
     printf("\n");
   }
   printf("records:\n");
   for (uint32_t r = 0; r < tu->nrecords; r++) {
-    const struct bc_record *ref(_) rec = &tu->records[r];
+    const struct lendle_record *ref(_) rec = &tu->records[r];
     printf("  %s%s", str(tu, rec->name), rec->has_def ? "" : " (no definition)");
     if (rec->lts.n) {
       printf(" lifetimes(");
@@ -197,7 +197,7 @@ void bc_dump_ir(const struct bc_tu *ref(_) tu) {
     }
     printf(" {");
     for (uint32_t i = 0; i < rec->fields.n; i++) {
-      const struct bc_field *ref(_) f = &tu->fields[rec->fields.v[i]];
+      const struct lendle_field *ref(_) f = &tu->fields[rec->fields.v[i]];
       printf(" %s: ", str(tu, f->name));
       print_type(tu, f->type);
       printf(";");
@@ -206,7 +206,7 @@ void bc_dump_ir(const struct bc_tu *ref(_) tu) {
   }
   printf("signatures:\n");
   for (uint32_t s = 0; s < tu->nsigs; s++) {
-    const struct bc_sig *ref(_) sig = &tu->sigs[s];
+    const struct lendle_sig *ref(_) sig = &tu->sigs[s];
     printf("  s%u %s(", s, str(tu, sig->name));
     for (uint32_t i = 0; i < sig->params.n; i++) {
       printf("%s", i ? ", " : "");

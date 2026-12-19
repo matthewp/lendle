@@ -1,8 +1,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
-#include "borrow.h"
-#pragma bc checked
+#include "lendle.h"
+#pragma lendle checked
 
 size_t len(const char *ref(_) s) { return strlen(s); }
 void fill(char *mut(_) s, char c) { s[0] = c; }

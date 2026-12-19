@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate annotated C stress inputs for bc-check.
+"""Generate annotated C stress inputs for lendle.
 
     gen.py straight N   one function with N blocks in a row
     gen.py loop N       the same N blocks inside a loop
@@ -11,8 +11,8 @@ import sys
 
 PRE = """#include <stdlib.h>
 #include <string.h>
-#include "borrow.h"
-#pragma bc checked
+#include "lendle.h"
+#pragma lendle checked
 static size_t len(const char *ref(_) s) { return strlen(s); }
 """
 

@@ -1,6 +1,6 @@
 #include <stddef.h>
-#include "borrow.h"
-#pragma bc checked
+#include "lendle.h"
+#pragma lendle checked
 
 struct pool { char mem[1024]; size_t used; };
 region_mark size_t pool_mark(const struct pool *ref(_) p);

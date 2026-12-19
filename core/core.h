@@ -1,14 +1,14 @@
-// Shared definitions of the checker core (C). See bcir.h for the IR.
+// Shared definitions of the checker core (C). See lendle_ir.h for the IR.
 #pragma once
 
 #include <stdbool.h>
 #include <stdint.h>
 
 #include "arena.h"
-#include "bcir.h"
-#include "borrow.h"
-#ifdef __BORROWCK__
-#pragma bc checked
+#include "lendle_ir.h"
+#include "lendle.h"
+#ifdef __LENDLE__
+#pragma lendle checked
 #endif
 
 // ---------------------------------------------------------------------------
@@ -43,14 +43,14 @@ lifetimes(r) void ivec_push(const struct arena *ref(r) A, struct LT(ivec, r) *mu
                             int32_t x);
 
 // ---------------------------------------------------------------------------
-// What the annotations say about a type (bc_type, unpacked).
+// What the annotations say about a type (lendle_type, unpacked).
 
 struct ann {
   bool is_ptr, is_array, fn_ptr, pointee_const;
   uint8_t kind, inner_kind;
-  bc_id lt;  // lifetime name; see the LT_ constants
-  bc_id rec; // struct, -1 if none
-  struct bc_list args;
+  lendle_id lt;  // lifetime name; see the LT_ constants
+  lendle_id rec; // struct, -1 if none
+  struct lendle_list args;
 };
 
 // Lifetime names are string ids of the IR, or one of these.
@@ -62,10 +62,10 @@ enum {
 };
 
 static inline bool ann_borrow(const struct ann *ref(_) a) {
-  return a->is_ptr && (a->kind == BC_PK_REF || a->kind == BC_PK_MUT);
+  return a->is_ptr && (a->kind == LENDLE_PK_REF || a->kind == LENDLE_PK_MUT);
 }
 static inline bool ann_own(const struct ann *ref(_) a) {
-  return a->is_ptr && a->kind == BC_PK_OWN;
+  return a->is_ptr && a->kind == LENDLE_PK_OWN;
 }
 
 // ---------------------------------------------------------------------------
@@ -75,18 +75,18 @@ enum builtin { B_NONE, B_ALLOC, B_OWNRET, B_FREE, B_REALLOC };
 
 // A list of lifetime names the core made up (resolved elisions).
 struct lifetimes(r) idlist {
-  const bc_id *ref(r) v;
+  const lendle_id *ref(r) v;
   uint32_t n;
 };
 
 struct lifetimes(r) sig {
-  bc_id name;
+  lendle_id name;
   uint32_t np;
   struct ann *mut(r) params;
-  bc_id *mut(r) plt;               // resolved lifetime of each borrowed parameter
+  lendle_id *mut(r) plt;               // resolved lifetime of each borrowed parameter
   struct LT(idlist, r) *mut(r) pargs; // resolved struct lifetime arguments
   struct ann ret;
-  bc_id rlt;
+  lendle_id rlt;
   struct LT(idlist, r) rargs;
   bool variadic, mark, release, elision_failed;
   uint8_t builtin;
@@ -97,7 +97,7 @@ struct lifetimes(r) sig {
 // unchecked blocks; notes attach to the last error.
 
 struct diags {
-  bc_emit_fn emit;
+  lendle_emit_fn emit;
   void *ref(static) ctx;
   const bool *ref(static) quiet; // by location: inside unchecked { }
   uint64_t *own seen;                // open addressing, 0 = empty
@@ -106,28 +106,28 @@ struct diags {
   int errors;
 };
 
-bool diag_unchecked(const struct diags *ref(_) D, bc_loc loc);
-bool diag_error(struct diags *mut(_) D, bc_loc loc, int kind, int nargs,
+bool diag_unchecked(const struct diags *ref(_) D, lendle_loc loc);
+bool diag_error(struct diags *mut(_) D, lendle_loc loc, int kind, int nargs,
                 const char *ref(_) a0, const char *ref(_) a1);
-void diag_note(struct diags *mut(_) D, bc_loc loc, int kind, int nargs,
+void diag_note(struct diags *mut(_) D, lendle_loc loc, int kind, int nargs,
                const char *ref(_) a0, const char *ref(_) a1);
 
 // ---------------------------------------------------------------------------
 // The translation unit being checked.
 
 struct lifetimes(r) tuctx {
-  const struct bc_tu *ref(r) tu;
-  struct LT(sig, r) *mut(r) sigs; // by bc_sig id
-  bc_id s_static, s_region, s_under;    // string ids of "static", "region", "_"
+  const struct lendle_tu *ref(r) tu;
+  struct LT(sig, r) *mut(r) sigs; // by lendle_sig id
+  lendle_id s_static, s_region, s_under;    // string ids of "static", "region", "_"
   bool debug, profile;
 };
 
-lifetimes(r) struct ann ann_of(const struct LT(tuctx, r) *ref(_) T, bc_id type);
-lifetimes(r) const char *ref(r) lt_name(const struct LT(tuctx, r) *ref(_) T, bc_id lt);
+lifetimes(r) struct ann ann_of(const struct LT(tuctx, r) *ref(_) T, lendle_id type);
+lifetimes(r) const char *ref(r) lt_name(const struct LT(tuctx, r) *ref(_) T, lendle_id lt);
 
 // Analyse one function body (analyze.c).
 lifetimes(r) void analyze_fn(const struct arena *ref(_) A, const struct LT(tuctx, r) *ref(_) T,
-                             struct diags *mut(_) D, const struct bc_fn *ref(r) fn);
+                             struct diags *mut(_) D, const struct lendle_fn *ref(r) fn);
 
 // Profile counters (--profile).
 enum { P_LIVE, P_FIX, P_REPORT, P_JOIN, P_TRANSFER, P_SCOPE, P_DECLS, P_COUNT };

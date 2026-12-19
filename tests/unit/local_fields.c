@@ -1,10 +1,10 @@
 // Passing a local struct by mut lets the callee replace its owned fields,
 // but they are still owned afterwards and must be freed. Found while making
-// bc-check's C core check itself: the leak of a field of a local `struct
+// lendle's C core check itself: the leak of a field of a local `struct
 // diags` passed to helpers by mut went unnoticed.
 #include <stdlib.h>
-#include "borrow.h"
-#pragma bc checked
+#include "lendle.h"
+#pragma lendle checked
 
 struct d { int *own seen; int n; };
 void use(struct d *mut(_) d);

@@ -1,13 +1,15 @@
-# bc-check: a borrow checker for C (prototype)
+# Lendle: a borrow checker for C (prototype)
 
-`bc-check` checks C code annotated with Rust-style ownership and borrowing
+*Lendle* (say "LEN-dul") is the project; `lendle` is the binary.
+
+`lendle` checks C code annotated with Rust-style ownership and borrowing
 rules: owned pointers that move, shared (`ref`) and exclusive (`mut`)
 borrows with non-lexical lifetimes, lifetime parameters on functions and
 structs, and arena *regions*. The annotations are macros from
-[`include/borrow.h`](include/borrow.h). In a normal build they expand to
+[`include/lendle.h`](include/lendle.h). In a normal build they expand to
 nothing, so annotated code compiles with any C compiler, to identical
 machine code. Under the checker they turn into clang attributes that
-`bc-check` reads.
+`lendle` reads.
 
 It is a standalone Clang libTooling program (like clang-tidy), and it comes
 with six small, real CLI programs that use it. Each has a correct version
@@ -15,7 +17,7 @@ that passes the checker, builds with gcc and clang, and runs, plus bug
 variants that the checker must flag.
 
 ```
-$ bc-check demos/wc/wc.c -- -Iinclude -DBUG_MUTATE_WHILE_BORROWED
+$ lendle demos/wc/wc.c -- -Iinclude -DBUG_MUTATE_WHILE_BORROWED
 demos/wc/wc.c:121:10: error: cannot borrow '*buf' as mutable because it is also borrowed as shared
   121 |   upcase(buf);
       |          ^
@@ -36,14 +38,14 @@ compiled with the release's own `clang++ -stdlib=libc++ -fno-rtti` (the
 Makefile and CMakeLists handle that).
 
 ```sh
-make            # cmake configure + build -> build/bc-check
+make            # cmake configure + build -> build/lendle
 make test       # unit tests + all demos (about 4 s)
 
-build/bc-check file.c [more.c ...] [-- -Iinclude -DFOO ...]
+build/lendle file.c [more.c ...] [-- -Iinclude -DFOO ...]
 ```
 
-Each file is parsed as C23 (`-std=c23 -D__BORROWCK__`). Only files that
-say `#pragma bc checked` are checked; for any other file the tool warns and
+Each file is parsed as C23 (`-std=c23 -D__LENDLE__`). Only files that
+say `#pragma lendle checked` are checked; for any other file the tool warns and
 does nothing. Errors use the normal clang format, with notes pointing at the
 borrow or move involved. A file that doesn't compile gets only its compile
 errors; the borrow checker skips it. The exit status is non-zero if there were errors.
@@ -66,7 +68,7 @@ checker core (see "How it works") instead of checking.
 | `struct LT(iter, a) it` | a struct type with its lifetime argument(s) |
 | `region_mark size_t arena_mark(...)` | calling it opens a region; the result names it |
 | `region_release void arena_release(..., size_t m)` | closes region `m` and all regions opened after it |
-| `#pragma bc checked` | check this file |
+| `#pragma lendle checked` | check this file |
 | `unchecked { ... }` | escape hatch: no diagnostics inside (effects still tracked) |
 
 Type annotations go **right after the `*` they qualify**: `char *own p`,
@@ -157,7 +159,7 @@ drive the run test.
 ### Sample diagnostics (one or two per demo)
 
 ```
-$ bc-check demos/rpn/rpn.c -- -Iinclude -DBUG_POP_LOSE_REST
+$ lendle demos/rpn/rpn.c -- -Iinclude -DBUG_POP_LOSE_REST
 demos/rpn/rpn.c:59:3: error: freeing 'n' leaks 'n->next', which it owns
    59 |   free(n);
       |   ^
@@ -168,11 +170,11 @@ demos/rpn/rpn.c:56:3: note: moved here
    56 |   struct node *own n = s->head;
       |   ^
 
-$ bc-check demos/rpn/rpn.c -- -Iinclude -DBUG_PUSH_OVERWRITE
+$ lendle demos/rpn/rpn.c -- -Iinclude -DBUG_PUSH_OVERWRITE
 demos/rpn/rpn.c:49:3: error: assigning to 's->head' leaks the owned pointer it held
 demos/rpn/rpn.c:49:3: error: cannot move 'n' while 'n->next' is moved out or uninitialized
 
-$ bc-check demos/wc/wc.c -- -Iinclude -DBUG_STALE_AFTER_REALLOC
+$ lendle demos/wc/wc.c -- -Iinclude -DBUG_STALE_AFTER_REALLOC
 demos/wc/wc.c:30:7: error: use of moved value 'buf'
    30 |       buf[len] = '\0';
       |       ^
@@ -180,7 +182,7 @@ demos/wc/wc.c:24:34: note: moved here
    24 |       char *own bigger = realloc(buf, cap);
       |                                  ^
 
-$ bc-check demos/strbuild/strbuild.c -- -Iinclude -DBUG_VIEW_ACROSS_APPEND
+$ lendle demos/strbuild/strbuild.c -- -Iinclude -DBUG_VIEW_ACROSS_APPEND
 demos/strbuild/strbuild.c:91:15: error: cannot borrow '*sb' as mutable because it is also borrowed as shared
    91 |     sb_append(sb, argv[i]);
       |               ^
@@ -191,13 +193,13 @@ demos/strbuild/strbuild.c:92:31: note: borrow later used here
    92 |     printf("%2d: %s|%s\n", i, before, sb_view(sb) + had);
       |                               ^
 
-$ bc-check demos/strbuild/strbuild.c -- -Iinclude -DBUG_APPEND_SELF
+$ lendle demos/strbuild/strbuild.c -- -Iinclude -DBUG_APPEND_SELF
 demos/strbuild/strbuild.c:100:17: error: cannot borrow '*sb' as mutable because another argument of the same call borrows it
   100 |   sb_append(sb, sb_view(sb));
       |                 ^
 demos/strbuild/strbuild.c:100:13: note: borrow of '*sb' created here
 
-$ bc-check demos/revlines/revlines.c -- -Iinclude -DBUG_TABLE_OUTLIVES_TEXT
+$ lendle demos/revlines/revlines.c -- -Iinclude -DBUG_TABLE_OUTLIVES_TEXT
 demos/revlines/revlines.c:88:3: error: cannot free 'text' because it is borrowed
    88 |   free(text);
       |   ^
@@ -208,7 +210,7 @@ demos/revlines/revlines.c:89:32: note: borrow later used here
    89 |   printf("first: %.*s\n", (int)lines[0].len, lines[0].start);
       |                                ^
 
-$ bc-check demos/fields/fields.c -- -Iinclude -DBUG_KEEP_BORROW
+$ lendle demos/fields/fields.c -- -Iinclude -DBUG_KEEP_BORROW
 demos/fields/fields.c:60:16: error: cannot borrow 'line' as mutable because it is also borrowed as shared
    60 |   while (fgets(line, sizeof line, stdin)) {
       |                ^
@@ -220,7 +222,7 @@ demos/fields/fields.c:76:9: note: borrow later used here
       |         ^
 demos/fields/fields.c:61:5: error: cannot assign to 'line[]' because it is borrowed
 
-$ bc-check demos/tokenize/tokenize.c -- -Iinclude -DBUG_KEEP_TOKEN
+$ lendle demos/tokenize/tokenize.c -- -Iinclude -DBUG_KEEP_TOKEN
 demos/tokenize/tokenize.c:167:5: error: region released while 'first' still points into it
   167 |     arena_release(a, m);
       |     ^
@@ -231,7 +233,7 @@ demos/tokenize/tokenize.c:170:7: note: borrow later used here
   170 |   if (first)
       |       ^
 
-$ bc-check demos/tokenize/tokenize.c -- -Iinclude -DBUG_SKIP_COMMENT
+$ lendle demos/tokenize/tokenize.c -- -Iinclude -DBUG_SKIP_COMMENT
 demos/tokenize/tokenize.c:136:7: error: open regions differ between the paths that meet here
   136 |       continue;
       |       ^
@@ -257,7 +259,7 @@ demos/tokenize/tokenize.c:133:16: note: this region is open on one path but not 
   and diff `objdump -d`. They are identical.
 
 * **Self-check**: every file of the C checker core (`core/`) must say
-  `#pragma bc checked` and pass `bc-check` with no diagnostics at all, and
+  `#pragma lendle checked` and pass `lendle` with no diagnostics at all, and
   the number of `unchecked { }` blocks in it may not exceed 2 (see
   "Self-check" below).
 
@@ -266,18 +268,18 @@ unit-test files, 7 self-check files plus the unchecked-block budget).
 
 ## How it works
 
-bc-check has two halves joined by a small IR in plain C structs:
+Lendle has two halves joined by a small IR in plain C structs:
 
 ```
- C source ──► front end (C++, clang) ──► IR (include/bcir.h) ──► checker core (C) ──► diagnostics
+ C source ──► front end (C++, clang) ──► IR (include/lendle_ir.h) ──► checker core (C) ──► diagnostics
               parse, pragmas,             types, signatures,      places, loans,          back through
               annotations, CFG            vars, blocks, nodes     liveness, dataflow      clang's engine
 ```
 
 * **Front end** (`tool/`, C++). `tool/main.cpp` runs a `ClangTool` over the
   files with a fixed compilation database. The `FrontendAction` registers a
-  `PragmaHandler` for `#pragma bc checked` / `bc unchecked` (the `unchecked`
-  macro is `_Pragma("bc unchecked")`; the block it precedes is found by
+  `PragmaHandler` for `#pragma lendle checked` / `lendle unchecked` (the `unchecked`
+  macro is `_Pragma("lendle unchecked")`; the block it precedes is found by
   source position). `tool/Annotations.cpp` reads the annotations:
   `annotate_type` attributes survive as `AttributedType` sugar, and the
   reader peels it level by level (typedefs included) to find which pointer
@@ -289,7 +291,7 @@ bc-check has two halves joined by a small IR in plain C structs:
   is its own element, in evaluation order), and writes it out as IR. It
   also turns the core's diagnostics back into clang diagnostics, with the
   same text, locations, ranges and notes as before the split.
-* **IR** (`include/bcir.h`, plain C, shared by both halves). A `bc_tu`
+* **IR** (`include/lendle_ir.h`, plain C, shared by both halves). A `lendle_tu`
   holds interned strings, types (with their pointer annotations), records
   and fields, function signatures (lifetime lists, region markers), the
   declarations to check, and the functions. A function is its variables
@@ -300,7 +302,7 @@ bc-check has two halves joined by a small IR in plain C structs:
   few facts about their parent that the analysis needs (null pointer
   constant, discarded, assignment target, dereferenced, ...). Locations are
   small integers; the front end keeps the table that maps them back to
-  `SourceLocation`s. `bc-check --dump-ir file.c` prints it:
+  `SourceLocation`s. `lendle --dump-ir file.c` prints it:
 
   ```
   fn first (sig 0) params: v0  entry B2 exit B0
@@ -312,7 +314,7 @@ bc-check has two halves joined by a small IR in plain C structs:
       n4 icast ltor n3  : t0  @3
       n5 return n4  @5
   ```
-* **Checker core** (`core/`, C17/C23, checked by bc-check itself). It
+* **Checker core** (`core/`, C17/C23, checked by lendle itself). It
   does the whole analysis; each function gets an arena region
   (`arena_mark`/`arena_release`) that is dropped when the function is done.
   `check.c` builds signatures (libc builtins, elision) and checks
@@ -358,12 +360,12 @@ bc-check has two halves joined by a small IR in plain C structs:
 ## Self-check
 
 The checker core is written in the dialect it checks. Every file in
-`core/` (and the IR header `include/bcir.h`) is annotated with `borrow.h`
-and says `#pragma bc checked`, and `make test` runs bc-check over each
+`core/` (and the IR header `include/lendle_ir.h`) is annotated with `lendle.h`
+and says `#pragma lendle checked`, and `make test` runs lendle over each
 `core/*.c` and requires zero diagnostics:
 
 ```sh
-for f in core/*.c; do build/bc-check $f -- -Iinclude; done   # silent
+for f in core/*.c; do build/lendle $f -- -Iinclude; done   # silent
 ```
 
 It's an honest check, not a formality. Deleting a `free(D->seen)` from
@@ -382,7 +384,7 @@ The region annotations require the arena to be passed as a shared `ref`.
 Allocations borrow the arena under the `region` lifetime, and many of them
 are alive at once. Yet both functions have to change the chunk list
 behind that shared reference. This is interior mutability (Rust's `Cell`
-or `UnsafeCell` inside a bump allocator such as `bumpalo`), and borrow.h
+or `UnsafeCell` inside a bump allocator such as `bumpalo`), and lendle.h
 has no way to say it. Each block casts the `const` away and touches only
 the chunk list. Nothing else in the core needs `unchecked`. The test runner
 counts the blocks (comments stripped), so a third one fails `make test`
@@ -473,7 +475,7 @@ lack.
 
 ## Performance
 
-`make bench` generates large inputs (`bench/gen.py`) and times bc-check
+`make bench` generates large inputs (`bench/gen.py`) and times lendle
 against `clang -fsyntax-only` on the same file (`bench/run.py`; every run is
 capped at 1500 MB of address space, `BENCH_MEM_MB` to change it, and at
 `BENCH_TIMEOUT` seconds, default 60). The cases:
@@ -485,7 +487,7 @@ capped at 1500 MB of address space, `BENCH_MEM_MB` to change it, and at
 * `wide:N`: N owned pointers all live at once across N branches (the worst
   case: the state really is N places big at every one of the N points).
 
-`bc-check --profile` prints where the time went (CFG, liveness, fixpoint,
+`lendle --profile` prints where the time went (CFG, liveness, fixpoint,
 reporting, join, transfer).
 
 Before and after the speedup (homelab2, wall clock):
@@ -607,8 +609,8 @@ unit test, demo, bug variant and bench input (48 files, compared with
 ## Layout
 
 ```
-include/borrow.h        the annotation macros
-include/bcir.h          the IR shared by front end and core (plain C)
+include/lendle.h        the annotation macros
+include/lendle_ir.h          the IR shared by front end and core (plain C)
 tool/main.cpp           command line, FrontendAction, compilation database
 tool/Frontend.{h,cpp}   pragmas, CFG building, lowering to IR, diagnostics
 tool/Annotations.*      reading annotations from types and decls

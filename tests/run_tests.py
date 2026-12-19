@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bc-check test runner.
+"""lendle test runner.
 
 Unit tests (tests/unit/*.c) and demos (demos/<name>/<name>.c) carry their
 expectations as comments, like clang -verify:
@@ -13,7 +13,7 @@ is a variant, and the checker is run once per variant. Each expected error
 must be reported on that line with that text in it, and nothing else may be
 reported. Notes are ignored.
 
-Demos also have to build with gcc and clang (-O2, no __BORROWCK__), run, and
+Demos also have to build with gcc and clang (-O2, no __LENDLE__), run, and
 print what demos/<name>/expected.txt says (stdin from input.txt, arguments
 from args.txt, if present).
 """
@@ -23,7 +23,7 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BCCHECK = os.path.join(ROOT, "build", "bc-check")
+LENDLE = os.path.join(ROOT, "build", "lendle")
 INCLUDE = os.path.join(ROOT, "include")
 LLVM = os.path.expanduser("~/.local/opt/llvm-20.1.8")
 CLANG = os.environ.get("CLANG", os.path.join(LLVM, "bin", "clang"))
@@ -58,7 +58,7 @@ def expectations(path):
 
 
 def run_checker(path, variant):
-    args = [BCCHECK, path, "--", "-I" + INCLUDE]
+    args = [LENDLE, path, "--", "-I" + INCLUDE]
     if variant:
         args.append("-D" + variant)
     p = subprocess.run(args, capture_output=True, text=True)
@@ -132,8 +132,8 @@ def build_and_run(demo_dir, name, cc, ccname):
 
 
 STRIP = [
-    (r'#include\s+"borrow\.h"\s*\n', ""),
-    (r"#pragma\s+bc\s+checked\s*\n", ""),
+    (r'#include\s+"lendle\.h"\s*\n', ""),
+    (r"#pragma\s+lendle\s+checked\s*\n", ""),
     (r"\bLT\(\s*(\w+)\s*,[^)]*\)", r"\1"),
     (r"\blifetimes\([^)]*\)\s*", ""),
     (r"\b(ref|mut)\(\s*\w+\s*\)\s?", ""),
@@ -170,7 +170,7 @@ def same_code(demo_dir, name):
     return ok
 
 
-# The C checker core checks itself: every file must carry `#pragma bc
+# The C checker core checks itself: every file must carry `#pragma lendle
 # checked` and pass with no diagnostics at all. The unchecked blocks are
 # counted so a new one can't slip in without README's justification.
 UNCHECKED_BUDGET = 2  # both in core/arena.c; see README "Self-check"
@@ -186,13 +186,13 @@ def self_check():
             src = fh.read()
         code = re.sub(r"//[^\n]*|/\*.*?\*/", "", src, flags=re.S)
         blocks += len(re.findall(r"\bunchecked\s*\{", code))
-        if "#pragma bc checked" not in src:
-            record("self/" + f, False, "missing #pragma bc checked")
+        if "#pragma lendle checked" not in src:
+            record("self/" + f, False, "missing #pragma lendle checked")
             continue
         if not f.endswith(".c"):
             record("self/" + f, True)
             continue
-        p = subprocess.run([BCCHECK, path, "--", "-I" + INCLUDE, "-I" + core],
+        p = subprocess.run([LENDLE, path, "--", "-I" + INCLUDE, "-I" + core],
                            capture_output=True, text=True)
         out = p.stdout + p.stderr
         diags = [l for l in out.splitlines() if re.search(r": (error|warning): ", l)]
@@ -203,8 +203,8 @@ def self_check():
 
 
 def main():
-    if not os.path.exists(BCCHECK):
-        sys.exit("build bc-check first (make)")
+    if not os.path.exists(LENDLE):
+        sys.exit("build lendle first (make)")
     only = sys.argv[1:]
     print("unit tests")
     unit = os.path.join(ROOT, "tests", "unit")
