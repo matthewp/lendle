@@ -23,6 +23,7 @@ struct Ann {
   std::string lt;           // its lifetime name: "a", "_", "static", "region"
   bool pointeeConst = false;
   PK innerKind = PK::None;  // second level, for T *own *own and friends
+  bool isUninit = false;    // T *uninit p: a mutable borrow of storage to initialize
   // Lifetime arguments of a struct, either the struct value itself or the
   // struct pointed to: struct LT(iter, a) it;  struct LT(iter, a) *mut(b) p;
   std::vector<std::string> args;

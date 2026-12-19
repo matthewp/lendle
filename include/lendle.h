@@ -10,6 +10,7 @@
   #define own        [[clang::annotate_type("lendle.own")]]
   #define ref(a)     [[clang::annotate_type("lendle.ref", #a)]]
   #define mut(a)     [[clang::annotate_type("lendle.mut", #a)]]
+  #define uninit     [[clang::annotate_type("lendle.uninit")]]
   #define lifetimes(...) [[clang::annotate("lendle.lt", #__VA_ARGS__)]]
   #define unsafe     _Pragma("lendle unsafe")
   #define unchecked  _Pragma("lendle unchecked") // deprecated: use unsafe
@@ -17,6 +18,7 @@
   #define own
   #define ref(a)
   #define mut(a)
+  #define uninit
   #define lifetimes(...)
   #define unsafe
   #define unchecked

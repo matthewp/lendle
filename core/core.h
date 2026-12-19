@@ -50,6 +50,7 @@ struct ann {
   lendle_id lt;  // lifetime name; see the LT_ constants
   lendle_id rec; // struct, -1 if none
   struct lendle_list args;
+  bool is_uninit; // T *uninit: what it reaches is initialized through it
 };
 
 // Lifetime names are string ids of the IR, or one of these.
@@ -72,7 +73,9 @@ static inline bool ann_own(const struct ann *a) {
 
 // B_SCANF: writes through the pointers in its variadic part.
 // B_SEARCH: returns char * into its const char * argument (strchr).
-enum builtin { B_NONE, B_ALLOC, B_OWNRET, B_FREE, B_REALLOC, B_OUTOWN, B_SCANF, B_SEARCH };
+// B_ZALLOC: calloc, the memory is zeroed. B_MEMSET: memset.
+enum builtin { B_NONE, B_ALLOC, B_OWNRET, B_FREE, B_REALLOC, B_OUTOWN, B_SCANF, B_SEARCH,
+               B_ZALLOC, B_MEMSET };
 
 // A list of lifetime names the core made up (resolved elisions).
 struct lifetimes(r) idlist {

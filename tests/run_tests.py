@@ -201,6 +201,7 @@ STRIP = [
     (r"\blifetimes\([^)]*\)\s*", ""),
     (r"\b(ref|mut)\(\s*\w+\s*\)\s?", ""),
     (r"\bown\b\s?", ""),
+    (r"\buninit\b\s?", ""),
     (r"\bregion_mark\b\s*", ""),
     (r"\bregion_release\b\s*", ""),
     (r"\b(unsafe|unchecked)\b[ \t]*", ""),

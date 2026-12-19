@@ -11,7 +11,7 @@ struct pair { char *own a; char *own b; };
 static void zero_then_set(void) {
   struct pair p;
   memset(&p, 0, sizeof p);
-  p.a = strdup("a"); // reported: assigning to 'p.a' leaks the owned pointer it held // known-fp: assigning to 'p.a' leaks the owned pointer it held
+  p.a = strdup("a"); // fixed: memset zeroes the owned fields
   free(p.a);
   free(p.b);
 }
@@ -30,7 +30,7 @@ static struct pair *own pair_new(const char *x, const char *y) {
   return p;
 fail:
   free(p->a);
-  free(p->b); // reported: use of uninitialized owned pointer 'p->b' // known-fp: use of uninitialized owned pointer 'p->b'
+  free(p->b); // fixed: calloc zeroes the owned fields
   free(p);
   return NULL;
 }

@@ -121,6 +121,7 @@ lifetimes(r) struct ann ann_of(const struct LT(tuctx, r) *T, lendle_id type) {
   a.lt = t->lt;
   a.rec = t->rec;
   a.args = t->args;
+  a.is_uninit = t->is_uninit;
   return a;
 }
 
@@ -194,8 +195,12 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
   // libc: functions from system headers that nobody annotated.
   if (!b->annotated && b->system) {
     lendle_id n = b->name;
-    if (name_is(tu, n, "malloc") || name_is(tu, n, "calloc") || name_is(tu, n, "aligned_alloc"))
+    if (name_is(tu, n, "malloc") || name_is(tu, n, "aligned_alloc"))
       s->builtin = B_ALLOC;
+    else if (name_is(tu, n, "calloc"))
+      s->builtin = B_ZALLOC;
+    else if (name_is(tu, n, "memset"))
+      s->builtin = B_MEMSET;
     else if (name_is(tu, n, "strdup") || name_is(tu, n, "strndup") || name_is(tu, n, "fopen") ||
              name_is(tu, n, "fdopen") || name_is(tu, n, "tmpfile") ||
              name_is(tu, n, "open_memstream"))
@@ -216,7 +221,8 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
              name_is(tu, n, "strchrnul") || name_is(tu, n, "rawmemchr") ||
              name_is(tu, n, "strcasestr") || name_is(tu, n, "memmem"))
       s->builtin = B_SEARCH;
-    if (s->builtin == B_ALLOC || s->builtin == B_OWNRET || s->builtin == B_REALLOC)
+    if (s->builtin == B_ALLOC || s->builtin == B_ZALLOC || s->builtin == B_OWNRET ||
+        s->builtin == B_REALLOC)
       s->ret.kind = LENDLE_PK_OWN;
     if ((s->builtin == B_FREE || s->builtin == B_REALLOC) && s->np > 0)
       s->params[0].kind = LENDLE_PK_OWN;

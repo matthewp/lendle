@@ -45,6 +45,7 @@ struct lendle_type {
   bool fn_ptr;        // pointer to function
   bool pointee_const; // const pointee
   bool is_void;       // void itself (what a void * points to)
+  bool is_uninit;     // uninit pointer: the owned fields it reaches aren't set yet
   uint8_t kind;       // enum lendle_pk of the outermost pointer
   uint8_t inner_kind; // second level (T *own *own)
   lendle_id lt;           // its lifetime name (string), -1 if none
@@ -234,6 +235,7 @@ enum lendle_diag_kind {
   LENDLE_D_LeakParam, LENDLE_D_Overwrite, LENDLE_D_FreeLeaksField, LENDLE_D_MovePartial,
   LENDLE_D_BorrowPartial, LENDLE_D_OwnArith,
   LENDLE_D_MoveOutOfRef, LENDLE_D_MovedOutOfBorrow, LENDLE_D_MovedOutOfBorrowLocal,
+  LENDLE_D_UninitAtReturn, LENDLE_D_InitLeaks,
   LENDLE_D_OwnFromBorrow, LENDLE_D_OwnFromRaw,
   LENDLE_D_OwnTempDiscarded, LENDLE_D_OwnTempBorrowed,
   // borrows

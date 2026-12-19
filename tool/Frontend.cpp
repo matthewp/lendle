@@ -106,6 +106,8 @@ static const DiagSpec kDiags[] = {
     {DiagnosticsEngine::Error, "cannot move out of '%0', which is behind a shared reference"},
     {DiagnosticsEngine::Error, "'%0' is moved out of a borrowed struct and not replaced before returning"},
     {DiagnosticsEngine::Error, "'%0' is moved out of a borrowed struct and not replaced before '%1' changes or goes out of scope"},
+    {DiagnosticsEngine::Error, "'%0' is not initialized before returning, but '%1' is an uninit parameter"},
+    {DiagnosticsEngine::Error, "passing '%0' as uninit leaks '%1', which still holds an owned pointer"},
     {DiagnosticsEngine::Error, "cannot store a borrowed pointer in owned '%0'"},
     {DiagnosticsEngine::Error, "cannot take ownership of a pointer returned by unannotated '%0'"},
     {DiagnosticsEngine::Error, "owned pointer returned by '%0' is discarded (leak)"},
@@ -363,6 +365,7 @@ struct TUBuilder {
     t.fn_ptr = a.fnPtr;
     t.pointee_const = a.pointeeConst;
     t.is_void = T->isVoidType();
+    t.is_uninit = a.isUninit;
     t.kind = (uint8_t)a.kind;
     t.inner_kind = (uint8_t)a.innerKind;
     t.lt = a.lt.empty() ? -1 : str(a.lt);

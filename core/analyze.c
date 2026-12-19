@@ -110,6 +110,7 @@ struct lifetimes(r) absval {
   bool own_temp;  // owned pointer from a call, not held anywhere
   bool fresh;     // ...from an allocator
   bool own_struct; // struct value from a call: its owned fields hold values
+  bool zeroed;     // owned pointer from calloc: what it points to is zero
   uint8_t bits;
   int32_t place, addr;
   struct ann ann;
@@ -933,6 +934,29 @@ lifetimes(r) static const struct iset *ref(r) alias_cap(struct LT(fa, r) *F,
                                                         const struct iset *ref(r) ts, int32_t self);
 lifetimes(r) static bool moved_through(struct LT(fa, r) *F, const struct LT(state, r) *S,
                                        int32_t op);
+
+// The first owned field of struct storage SP (record REC, nested structs
+// held by value included) whose state has one of `bits`, or -1.
+lifetimes(r) static int32_t field_with(struct LT(fa, r) *F, const struct LT(state, r) *S,
+                                       int32_t sp, lendle_id rec, uint8_t bits, uint32_t depth) {
+  const struct lendle_record *R = &F->tu->records[rec];
+  if (!R->has_def || R->is_union || depth > 8)
+    return -1;
+  for (uint32_t i = 0; i < R->fields.n; i++) {
+    int32_t f = R->fields.v[i];
+    struct ann fa = type_ann(F, F->tu->fields[f].type);
+    int32_t fp = p_field(F, sp, f);
+    if (ann_own(&fa) && !fa.is_array) {
+      if (lookup_own(F, S, fp).bits & bits)
+        return fp;
+    } else if (struct_owns(F, &fa)) {
+      int32_t r = field_with(F, S, fp, fa.rec, bits, depth + 1);
+      if (r >= 0)
+        return r;
+    }
+  }
+  return -1;
+}
 
 // Join `from` into `into`; whether `into` changed (ignoring move/free
 // locations). A place on one side only is joined with the other side's
@@ -2217,6 +2241,9 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
         ivec_insert_sorted(F->A, &S->fresh, root);
       else
         ivec_erase_sorted(&S->fresh, root);
+      // calloc: the owned fields it points to are null
+      if (v->zeroed && a->rec >= 0)
+        set_fields(F, S, p_deref(F, p), a->rec, NUL, 0, 0, false);
     }
   }
   if (struct_owns(F, a))
@@ -2529,7 +2556,7 @@ lifetimes(r) static const struct iset *ref(r) lt_get(const struct arena *ref(r) 
   return m->set[i];
 }
 
-static const struct sig no_sig = {CALLEE_FNPTR, 0, NULL, NULL, NULL, {false, false, false, false, 0, 0, LT_NONE, -1, {NULL, 0}},
+static const struct sig no_sig = {CALLEE_FNPTR, 0, NULL, NULL, NULL, {false, false, false, false, 0, 0, LT_NONE, -1, {NULL, 0}, false},
                                   LT_NONE, {NULL, 0}, false, false, false, false, B_NONE, false, RET_OK};
 
 lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
@@ -2639,12 +2666,40 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
           q = v.addr;
         else if (v.has_place && (ann_own(&v.ann) || v.ann.kind == LENDLE_PK_MUT))
           q = p_deref(F, v.place);
+        struct ann qa = q >= 0 ? place_ann(F, q) : pa;
+        // T *uninit: the callee sets the owned fields without freeing
+        // what they held, so they must not hold anything
+        bool zero = i == 0 && sig->builtin == B_MEMSET && na >= 2 &&
+                    (nodes[n->list.v[2]].flags & LENDLE_F_NPC);
+        if (q >= 0 && F->reporting && ((known && pa.is_uninit) || zero) && struct_owns(F, &qa)) {
+          int32_t held = field_with(F, S, q, qa.rec, INIT, 0);
+          if (held >= 0) {
+            if (zero)
+              err(F, aloc, LENDLE_D_Overwrite, 1, place_name(F, held), NULL);
+            else
+              err(F, aloc, LENDLE_D_InitLeaks, 2, place_name(F, q), place_name(F, held));
+          }
+        }
+        if (q >= 0 && zero) {
+          // memset(&s, 0, sizeof s): its owned fields are null now
+          if (ann_own(&qa) && !qa.is_array) {
+            if (F->reporting && (lookup_own(F, S, q).bits & INIT))
+              err(F, aloc, LENDLE_D_Overwrite, 1, place_name(F, q), NULL);
+            erase_sub(F, S, q);
+            set_own(F, S, q, NUL, 0);
+          } else if (struct_owns(F, &qa)) {
+            erase_live(F, S, q);
+            set_fields(F, S, q, qa.rec, NUL, 0, 0, false);
+          }
+          continue;
+        }
         if (q >= 0) {
           erase_live(F, S, q);
           if (p_depth(F, q) == 1)
             ivec_erase_sorted(&S->fresh, p_root(F, q));
-          // a local struct's owned fields are still owned afterwards
-          if (!p_has_deref(F, q))
+          // a local struct's owned fields are still owned afterwards, and
+          // so are those of a struct inside fresh memory (an init function)
+          if (!p_has_deref(F, q) || ivec_has_sorted(&S->fresh, p_root(F, q)))
             own_fields_init(F, S, q, aloc, true);
           const struct iset *as = aliases(F, S, q);
           for (uint32_t k = 0; k < iset_size(as); k++) {
@@ -2793,6 +2848,7 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
       res.k = V_OWN;
       res.own_temp = true;
       res.fresh = sig->builtin == B_ALLOC;
+      res.zeroed = sig->builtin == B_ZALLOC;
       if (sig->builtin == B_REALLOC && na > 0)
         res.inner = av[0].inner; // the block keeps what was stored in it
       for (uint32_t j = 0; j < sig->rargs.n; j++)
@@ -3194,6 +3250,12 @@ lifetimes(r) static void exit_checks(struct LT(fa, r) *F, struct LT(state, r) *S
         if (err(F, loc, LENDLE_D_LeakParam, 1, var_name(F, p), NULL))
           note(F, vars[p].loc, LENDLE_N_DeclaredHere, 1, var_name(F, p));
     }
+    // T *uninit p: every owned field it reaches is set before returning
+    if (a.is_uninit && a.is_ptr && a.rec >= 0 && rec_has_own(F, a.rec, 0)) {
+      int32_t f = field_with(F, S, p_deref(F, p), a.rec, UNINIT, 0);
+      if (f >= 0 && err(F, loc, LENDLE_D_UninitAtReturn, 2, place_name(F, f), var_name(F, p)))
+        note(F, vars[p].loc, LENDLE_N_DeclaredHere, 1, var_name(F, p));
+    }
   }
   for (uint32_t i = 0; i < S->owned.n; i++) {
     struct ownent o = S->owned.v[i];
@@ -3258,6 +3320,9 @@ lifetimes(r) static void entry_state(struct LT(fa, r) *F, struct LT(state, r) *S
     struct ann a = var_ann(F, p);
     if (ann_own(&a))
       set_own(F, S, p, INIT, 0);
+    // T *uninit p: the owned fields it reaches hold nothing yet
+    if (a.is_uninit && a.is_ptr && a.rec >= 0)
+      ivec_insert_sorted(F->A, &S->fresh, p);
     if (struct_owns(F, &a))
       set_fields(F, S, p, a.rec, INIT, 0, 0, false);
     if (ann_borrow(&a) && i < self->np)
@@ -3303,7 +3368,7 @@ lifetimes(r) static void prune(struct LT(fa, r) *F, struct LT(state, r) *S,
   k = 0;
   for (uint32_t i = 0; i < S->fresh.n; i++) {
     int32_t v = S->fresh.v[i];
-    if (live_in_has(F, b, v) || F->var_stamp[v] == F->vstamp)
+    if (live_in_has(F, b, v) || F->var_stamp[v] == F->vstamp || is_param(F, v))
       S->fresh.v[k++] = v;
   }
   S->fresh.n = k;
