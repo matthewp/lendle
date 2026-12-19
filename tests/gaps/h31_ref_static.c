@@ -1,4 +1,4 @@
-// h31 HOLE: ref(static) on a parameter or a field is never enforced. A local or a
+// h31 HOLE (fixed): ref(static) on a parameter or a field is never enforced. A local or a
 // heap pointer can be passed for it or stored in it.
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,18 +41,18 @@ static void plugin_set_name(struct plugin *p, const char *ref(static) name) { p-
 static void load_a(struct plugin *p) {
   char buf[32];
   snprintf(buf, sizeof buf, "plugin-%d", 7);
-  plugin_set_name(p, buf); // known-gap: buf
+  plugin_set_name(p, buf); // expect-error: borrows local variable 'buf'
 }
 
 // (b) a heap string stored in a ref(static) field, then freed
 static void load_b(struct plugin *p) {
   struct sb *own b = sb_new("heap-name");
-  p->name = sb_view(b); // known-gap: b
+  p->name = sb_view(b); // expect-error: borrows data owned by 'b'
   sb_free(b);
 }
 
 // (c) a caller's borrow of any lifetime passed on as static
-static void load_c(struct plugin *p, const char *name) { plugin_set_name(p, name); } // known-gap: static
+static void load_c(struct plugin *p, const char *name) { plugin_set_name(p, name); } // expect-error: this one has lifetime
 
 int main(int argc, char **argv) {
   struct plugin p = {"none"};

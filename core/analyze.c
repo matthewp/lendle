@@ -2052,14 +2052,16 @@ static bool lt_in(const lendle_id *allowed, uint32_t n, lendle_id l) {
 
 // Loans escaping the function, through the return value (ret) or a store
 // into memory the caller can see, must have one of the allowed lifetimes.
-lifetimes(r) static void check_return_loans(struct LT(fa, r) *F,
-                                            const struct iset *ls,
-                                            const lendle_id *allowed, uint32_t nallowed,
-                                            lendle_loc loc, bool ret) {
-  int kLocal = ret ? LENDLE_D_ReturnLocal : LENDLE_D_StoreLocal;
-  int kOwned = ret ? LENDLE_D_ReturnOwnedLocal : LENDLE_D_StoreOwnedLocal;
-  int kLt = ret ? LENDLE_D_ReturnLtMismatch : LENDLE_D_StoreLtMismatch;
-  int kRegion = ret ? LENDLE_D_ReturnRegion : LENDLE_D_StoreRegion;
+enum { ESC_STORE, ESC_RETURN, ESC_STATIC };
+
+lifetimes(r) static void check_escape(struct LT(fa, r) *F, const struct iset *ls,
+                                      const lendle_id *allowed, uint32_t nallowed,
+                                      lendle_loc loc, int how) {
+  bool ret = how == ESC_RETURN, st = how == ESC_STATIC;
+  int kLocal = ret ? LENDLE_D_ReturnLocal : st ? LENDLE_D_StaticLocal : LENDLE_D_StoreLocal;
+  int kOwned = ret ? LENDLE_D_ReturnOwnedLocal : st ? LENDLE_D_StaticOwned : LENDLE_D_StoreOwnedLocal;
+  int kLt = ret ? LENDLE_D_ReturnLtMismatch : st ? LENDLE_D_StaticLt : LENDLE_D_StoreLtMismatch;
+  int kRegion = ret ? LENDLE_D_ReturnRegion : st ? LENDLE_D_StaticRegion : LENDLE_D_StoreRegion;
   lendle_id s_static = F->T->s_static;
   lendle_id first = nallowed ? allowed[0] : LT_FAILED;
   const struct LT(sig, r) *self = F->self;
@@ -2123,6 +2125,19 @@ lifetimes(r) static void check_return_loans(struct LT(fa, r) *F,
     }
     return;
   }
+}
+
+lifetimes(r) static void check_return_loans(struct LT(fa, r) *F, const struct iset *ls,
+                                            const lendle_id *allowed, uint32_t nallowed,
+                                            lendle_loc loc, bool ret) {
+  check_escape(F, ls, allowed, nallowed, loc, ret ? ESC_RETURN : ESC_STORE);
+}
+
+// A borrow given to a ref(static) parameter, field or variable must live
+// forever: a string literal, a global, or a 'static borrow passed in.
+lifetimes(r) static void check_static(struct LT(fa, r) *F, const struct iset *ls, lendle_loc loc) {
+  lendle_id s_static = F->T->s_static;
+  check_escape(F, ls, &s_static, 1, loc, ESC_STATIC);
 }
 
 // Loans a borrow field read out of a struct may carry. Parameter loans
@@ -2317,6 +2332,8 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
     outer = v->outer;
   }
   check_store_escape(F, p, a, outer, v, loc);
+  if (ann_borrow(a) && a->lt == F->T->s_static && F->reporting)
+    check_static(F, iset_union(F->A, outer, v->inner), loc);
   if (p_depth(F, p) == 0 && !a->is_array) {
     const struct iset *inner = v->inner;
     if (F->deref_loans[root]) {
@@ -2472,9 +2489,12 @@ lifetimes(r) static void init_list(struct LT(fa, r) *F, struct LT(state, r) *S,
         continue;
       }
       struct LT(absval, r) x = val(F, inits.v[i]);
-      if (ann_borrow(&a))
-        lunion(F, &S->inner, root,
-                 flow_borrow(F, S, &x, a.kind == LENDLE_PK_MUT, site, loc, NULL));
+      if (ann_borrow(&a)) {
+        const struct iset *ls = flow_borrow(F, S, &x, a.kind == LENDLE_PK_MUT, site, loc, NULL);
+        if (a.lt == F->T->s_static && F->reporting)
+          check_static(F, iset_union(F->A, ls, x.inner), loc);
+        lunion(F, &S->inner, root, ls);
+      }
       lunion(F, &S->inner, root, x.inner);
     }
     return;
@@ -2503,8 +2523,10 @@ lifetimes(r) static void init_list(struct LT(fa, r) *F, struct LT(state, r) *S,
       struct dest d = {DEST_PLACE, fp};
       set_own(F, S, fp, flow_own(F, S, &x, d, loc), 0);
     } else if (ann_borrow(&fa)) {
-      lunion(F, &S->inner, root,
-               flow_borrow(F, S, &x, fa.kind == LENDLE_PK_MUT, site, loc, NULL));
+      const struct iset *ls = flow_borrow(F, S, &x, fa.kind == LENDLE_PK_MUT, site, loc, NULL);
+      if (fa.lt == F->T->s_static && F->reporting)
+        check_static(F, iset_union(F->A, ls, x.inner), loc);
+      lunion(F, &S->inner, root, ls);
       lunion(F, &S->inner, root, x.inner);
     } else {
       if (struct_owns(F, &fa))
@@ -2690,6 +2712,8 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
       bool mutDest = pa.kind == LENDLE_PK_MUT || (pa.kind == LENDLE_PK_NONE && !pa.pointee_const);
       argLoans[i] = flow_borrow(F, S, &v, mutDest, arg, aloc, &created[i]);
       createdMut[i] = mutDest;
+      if (known && ann_borrow(&pa) && sig->plt[i] == F->T->s_static && F->reporting)
+        check_static(F, iset_union(A, argLoans[i], v.inner), aloc);
       // &p for a T ** (strtok_r's saveptr, strtol's end): the result may
       // point where p points, not at p itself
       lendle_id at = nodes[arg].type;
