@@ -27,8 +27,7 @@ target_compile_options(bc-core PRIVATE -Wall -Wextra -Wno-unknown-pragmas -Wno-u
 
 add_executable(bc-check
   tool/main.cpp
-  tool/Checker.cpp
-  tool/Lower.cpp
+  tool/Frontend.cpp
   tool/Annotations.cpp)
 target_include_directories(bc-check PRIVATE include)
 target_link_libraries(bc-check PRIVATE bc-core)

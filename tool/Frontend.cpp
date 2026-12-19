@@ -8,13 +8,15 @@
 // borrow-checking decisions; those are all in core/.
 
 #include "Annotations.h"
-#include "Checker.h"
+#include "Frontend.h"
 
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/ParentMap.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/Analysis/CFG.h"
 #include "clang/Basic/DiagnosticIDs.h"
+#include "clang/Lex/Pragma.h"
+#include "clang/Lex/Preprocessor.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/raw_ostream.h"
@@ -38,6 +40,37 @@
 using namespace clang;
 
 namespace bc {
+
+// ---------------------------------------------------------------------------
+// Pragmas: #pragma bc checked marks a file; unchecked expands to
+// _Pragma("bc unchecked"), and the block after it is found by position.
+
+namespace {
+class BCPragma : public PragmaHandler {
+  std::shared_ptr<PragmaInfo> PI;
+  bool unchecked;
+
+public:
+  BCPragma(llvm::StringRef name, std::shared_ptr<PragmaInfo> PI, bool u)
+      : PragmaHandler(name), PI(std::move(PI)), unchecked(u) {}
+  void HandlePragma(Preprocessor &PP, PragmaIntroducer Intro, Token &Tok) override {
+    SourceManager &SM = PP.getSourceManager();
+    SourceLocation L = SM.getExpansionLoc(Intro.Loc);
+    if (unchecked)
+      PI->uncheckedLocs.push_back(L);
+    else
+      PI->checkedFiles.insert(SM.getFileID(L));
+    Token T = Tok;
+    while (T.isNot(tok::eod))
+      PP.Lex(T);
+  }
+};
+} // namespace
+
+void registerPragmas(Preprocessor &PP, std::shared_ptr<PragmaInfo> PI) {
+  PP.AddPragmaHandler("bc", new BCPragma("checked", PI, false));
+  PP.AddPragmaHandler("bc", new BCPragma("unchecked", PI, true));
+}
 
 // Diagnostic texts, indexed by enum bc_diag_kind.
 struct DiagSpec {
@@ -920,9 +953,8 @@ public:
 
 } // namespace
 
-std::unique_ptr<ASTConsumer> makeLoweringConsumer(CompilerInstance &CI,
-                                                  std::shared_ptr<PragmaInfo> PI,
-                                                  Options opts) {
+std::unique_ptr<ASTConsumer> makeConsumer(CompilerInstance &CI,
+                                          std::shared_ptr<PragmaInfo> PI, Options opts) {
   return std::make_unique<Consumer>(std::move(PI), opts);
 }
 

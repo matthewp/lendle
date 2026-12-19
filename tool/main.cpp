@@ -1,11 +1,11 @@
 // bc-check: command line driver.
 //
-//   bc-check [--debug] file.c... [-- extra compiler flags]
+//   bc-check [--debug] [--profile] [--dump-ir] file.c... [-- extra compiler flags]
 //
 // Each file is parsed as C23 with __BORROWCK__ defined, so borrow.h turns
 // the annotations into clang attributes.
 
-#include "Checker.h"
+#include "Frontend.h"
 
 #include "clang/Frontend/FrontendAction.h"
 #include "clang/Tooling/CompilationDatabase.h"
@@ -31,9 +31,7 @@ struct Action : ASTFrontendAction {
   }
   std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &CI,
                                                  StringRef) override {
-    if (opts.oldCore)
-      return bc::makeConsumer(CI, PI, opts);
-    return bc::makeLoweringConsumer(CI, PI, opts);
+    return bc::makeConsumer(CI, PI, opts);
   }
 };
 
@@ -62,8 +60,6 @@ int main(int argc, char **argv) {
       opts.debug = true;
     } else if (!strcmp(argv[i], "--dump-ir")) {
       opts.dumpIR = true;
-    } else if (!strcmp(argv[i], "--old-core")) {
-      opts.oldCore = true;
     } else if (!strcmp(argv[i], "--profile")) {
       opts.profile = true;
     } else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
