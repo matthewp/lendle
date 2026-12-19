@@ -1958,14 +1958,16 @@ lifetimes(r) static const struct iset *ref(r) field_loans(const struct LT(fa, r)
   return r;
 }
 
-// p->field = borrow, where p is a borrowed parameter: the borrow ends up
-// in the caller's struct, so it must have the field's lifetime there.
+// p->field = borrow (or p->a.b.field), where p is a borrowed parameter:
+// the borrow ends up in the caller's struct, so it must have the field's
+// lifetime there. *out = pointer, with out a borrowed parameter and *out
+// unannotated: it must at least not point at this function's locals.
 lifetimes(r) static void check_store_escape(struct LT(fa, r) *F, int32_t p,
                                             const struct ann *a,
                                             const struct iset *ref(r) outer,
                                             const struct LT(absval, r) *v, lendle_loc loc) {
-  if (!ann_borrow(a) || p_depth(F, p) != 2 || p_proj(F, p, 0) != PK_DEREF ||
-      p_proj(F, p, 1) != PK_FIELD)
+  uint32_t n = p_depth(F, p);
+  if (n < 1 || p_proj(F, p, 0) != PK_DEREF)
     return;
   int32_t root = p_root(F, p);
   const struct lendle_var *vars = F->vars;
@@ -1975,15 +1977,48 @@ lifetimes(r) static void check_store_escape(struct LT(fa, r) *F, int32_t p,
   const struct LT(sig, r) *self = F->self;
   if (i >= self->np)
     return;
-  struct lendle_list declared = F->tu->records[F->tu->fields[F->places[p].field].rec].lts;
-  uint32_t k = 0;
-  while (k < declared.n && declared.v[k] != a->lt)
-    k++;
-  if (k == declared.n || k >= self->pargs[i].n)
-    return;
   const struct iset *ls = iset_union(F->A, outer, v->inner);
-  lendle_id allowed = self->pargs[i].v[k];
-  check_return_loans(F, ls, &allowed, 1, loc, false);
+  if (n == 1) {
+    if (!a->is_ptr || a->kind != LENDLE_PK_NONE || a->fn_ptr)
+      return;
+    const struct iset *locals = NULL;
+    for (uint32_t k = 0; k < iset_size(ls); k++) {
+      struct loan L = F->loans[ls->v[k]];
+      if (L.param < 0 && L.region < 0 && L.place >= 0 && !is_param(F, p_root(F, L.place)) &&
+          !p_has_deref(F, L.place))
+        locals = iset_add(F->A, locals, ls->v[k]);
+    }
+    check_return_loans(F, locals, NULL, 0, loc, false);
+    return;
+  }
+  if (!ann_borrow(a))
+    return;
+  for (uint32_t k = 1; k < n; k++)
+    if (p_proj(F, p, k) != PK_FIELD)
+      return;
+  // map the field's lifetime out through the structs that contain it:
+  // w->v.p, with v a struct LT(view, a) in struct LT(wrap, a)
+  lendle_id lt = a->lt;
+  for (uint32_t d = n; d > 1; d--) {
+    int32_t fp = p_prefix(F, p, d);
+    struct lendle_list declared = F->tu->records[F->tu->fields[F->places[fp].field].rec].lts;
+    uint32_t k = 0;
+    while (k < declared.n && declared.v[k] != lt)
+      k++;
+    if (k == declared.n)
+      return;
+    if (d == 2) {
+      if (k >= self->pargs[i].n)
+        return;
+      lendle_id allowed = self->pargs[i].v[k];
+      check_return_loans(F, ls, &allowed, 1, loc, false);
+      return;
+    }
+    struct ann inst = place_ann(F, p_prefix(F, p, d - 1));
+    if (k >= inst.args.n)
+      return;
+    lt = inst.args.v[k];
+  }
 }
 
 // s without the loans of places reached through variable v's value.

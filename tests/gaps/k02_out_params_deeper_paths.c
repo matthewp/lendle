@@ -14,14 +14,14 @@ struct lifetimes(a) wrap {
 
 void out_local(const char **out) {
   char tmp[8] = "abc";
-  *out = tmp; // dangling in the caller // known-gap: storing a reference to local variable 'tmp' where the caller can see it
+  *out = tmp; // dangling in the caller // expect-error: storing a reference to local variable 'tmp' where the caller can see it
 }
 
 lifetimes(a) void deeper(struct LT(wrap, a) *w) {
   char tmp[8] = "abc";
-  w->v.p = tmp; // dangling in the caller (param->a.b) // known-gap: storing a reference to local variable 'tmp' where the caller can see it
+  w->v.p = tmp; // dangling in the caller (param->a.b) // expect-error: storing a reference to local variable 'tmp' where the caller can see it
 }
 
 lifetimes(a, b) void wrong_lifetime(struct LT(wrap, a) *w, const char *ref(b) s) {
-  w->v.p = s; // 'b stored where 'a is needed // known-gap: stored borrow has lifetime 'b' but the field needs 'a'
+  w->v.p = s; // 'b stored where 'a is needed // expect-error: stored borrow has lifetime 'b' but the field needs 'a'
 }
