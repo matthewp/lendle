@@ -8,10 +8,10 @@
 void read_word(void) {
   char buf[8] = "abc";
   const char *view = buf;
-  if (scanf("%7s", buf) == 1) // writes buf while view borrows it // known-gap: cannot borrow 'buf' as mutable because it is also borrowed as shared
+  if (scanf("%7s", buf) == 1) // writes buf while view borrows it // expect-error: cannot borrow 'buf' as mutable because it is also borrowed as shared
     puts(view);
 }
 
 void read_into_shared(const char *dst) {
-  sscanf("hello", "%7s", (char *)dst); // writes through a shared reference // known-gap: cannot borrow 'dst' as mutable: it is a shared reference
+  sscanf("hello", "%7s", (char *)dst); // writes through a shared reference // expect-error: cannot borrow 'dst' as mutable: it is a shared reference
 }

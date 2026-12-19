@@ -18,7 +18,7 @@ struct flat {
 };
 
 // leaks o->in.data: no diagnostic
-void drop_outer(struct outer *own o) { free(o); } // known-gap: freeing 'o' leaks 'o->in.data', which it owns
+void drop_outer(struct outer *own o) { free(o); } // expect-error: freeing 'o' leaks 'o->in.data', which it owns
 
 // for comparison, the flat version is rejected (BUG_FLAT):
 //   error: freeing 'f' leaks 'f->data', which it owns

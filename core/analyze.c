@@ -1475,34 +1475,46 @@ lifetimes(r) static const char *ref(r) callee_name(const struct LT(fa, r) *F, le
 
 // Own fields of the struct P points to must be moved/freed/null before P
 // is freed, and valid before P is moved.
+// The owned fields of struct storage SP (record REC), and those of structs
+// nested in it by value. Whether it reported.
+lifetimes(r) static bool check_rec_fields(struct LT(fa, r) *F, const struct LT(state, r) *S,
+                                          int32_t p, int32_t sp, lendle_id rec, bool freeing,
+                                          lendle_loc loc, uint32_t depth) {
+  const struct lendle_record *R = &F->tu->records[rec];
+  if (!R->has_def || R->is_union || depth > 8)
+    return false;
+  for (uint32_t i = 0; i < R->fields.n; i++) {
+    int32_t f = R->fields.v[i];
+    struct ann fa = type_ann(F, F->tu->fields[f].type);
+    int32_t fp = p_field(F, sp, f);
+    if (!ann_own(&fa)) {
+      if (struct_owns(F, &fa) && check_rec_fields(F, S, p, fp, fa.rec, freeing, loc, depth + 1))
+        return true;
+      continue;
+    }
+    struct owninfo o = lookup_own(F, S, fp);
+    if (freeing) {
+      if (o.bits & (INIT | UNKNOWN)) {
+        err(F, loc, LENDLE_D_FreeLeaksField, 2, place_name(F, p), place_name(F, fp));
+        return true;
+      }
+    } else if (o.bits & (MOVED | FREED | UNINIT)) {
+      if (err(F, loc, LENDLE_D_MovePartial, 2, place_name(F, p), place_name(F, fp)))
+        if (o.where)
+          note(F, o.where, (o.bits & FREED) ? LENDLE_N_FreedHere : LENDLE_N_MovedHere, 0, NULL);
+      return true;
+    }
+  }
+  return false;
+}
+
 lifetimes(r) static void check_fields(struct LT(fa, r) *F,
                                       const struct LT(state, r) *S, int32_t p,
                                       bool freeing, lendle_loc loc) {
   struct ann a = place_ann(F, p);
   if (!ann_own(&a) || a.rec < 0)
     return;
-  const struct lendle_record *rec = &F->tu->records[a.rec];
-  if (!rec->has_def)
-    return;
-  for (uint32_t i = 0; i < rec->fields.n; i++) {
-    int32_t f = rec->fields.v[i];
-    struct ann fa = type_ann(F, F->tu->fields[f].type);
-    if (!ann_own(&fa))
-      continue;
-    int32_t fp = p_field(F, p_deref(F, p), f);
-    struct owninfo o = lookup_own(F, S, fp);
-    if (freeing) {
-      if (o.bits & (INIT | UNKNOWN)) {
-        err(F, loc, LENDLE_D_FreeLeaksField, 2, place_name(F, p), place_name(F, fp));
-        return;
-      }
-    } else if (o.bits & (MOVED | FREED | UNINIT)) {
-      if (err(F, loc, LENDLE_D_MovePartial, 2, place_name(F, p), place_name(F, fp)))
-        if (o.where)
-          note(F, o.where, (o.bits & FREED) ? LENDLE_N_FreedHere : LENDLE_N_MovedHere, 0, NULL);
-      return;
-    }
-  }
+  check_rec_fields(F, S, p, p_deref(F, p), a.rec, freeing, loc, 0);
 }
 
 // Local borrows of a struct or of a pointer remember what they point to
@@ -2330,16 +2342,23 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
   bool *createdMut = arena_zalloc(A, na + 1);
   struct LT(ltmap, r) byLt = {NULL, NULL, 0, 0};
   const struct iset *allPtrLoans = NULL;
+  bool moved = false; // an earlier argument of this call moved something
 
   for (uint32_t i = 0; i < na; i++) {
     int32_t arg = n->list.v[2 * i];
     lendle_loc aloc = (lendle_loc)n->list.v[2 * i + 1];
     av[i] = val(F, arg);
     struct LT(absval, r) v = av[i];
+    // sink2(p, p): the arguments were read before any of them moved, so
+    // check again what an earlier one moved
+    if (moved && v.has_place)
+      own_use(F, S, v.place, aloc, true, false);
     // a struct passed by value moves its owned fields into the callee
     struct ann ta = type_ann(F, nodes[arg].type);
-    if (struct_owns(F, &ta))
+    if (struct_owns(F, &ta)) {
       move_struct(F, S, &v, -1, ta.rec, aloc);
+      moved = true;
+    }
     struct ann pa = {0};
     pa.lt = LT_NONE;
     pa.rec = -1;
@@ -2348,15 +2367,31 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
       pa = sig->params[i];
     else if (nodes[arg].flags & LENDLE_F_PTR) {
       pa.is_ptr = true;
-      pa.pointee_const = true; // variadic / unknown: assume read only
+      // variadic / unknown: assume read only, except scanf's outputs
+      pa.pointee_const = !(direct && sig->builtin == B_SCANF);
     }
     if (pa.is_ptr && pa.kind == LENDLE_PK_OWN) {
       struct dest d = {DEST_PARAM, sig->name};
+      // read_sink(p, p): lent to this call by an earlier argument, so it
+      // can't be moved (or freed) by this one
+      if (v.has_place && F->reporting)
+        for (uint32_t j = 0; j < i; j++)
+          for (uint32_t k = 0; k < created[j].n; k++) {
+            struct loan L = F->loans[created[j].v[k]];
+            if (L.place < 0 || !is_prefix(F, v.place, L.place))
+              continue;
+            if (err(F, aloc, sig->builtin == B_FREE ? LENDLE_D_FreeBorrowed : LENDLE_D_MoveBorrowed,
+                    1, place_name(F, v.place), NULL))
+              note(F, L.loc, LENDLE_N_BorrowHere, 1, place_name(F, L.place));
+            j = i;
+            break;
+          }
       if (sig->builtin == B_FREE) {
         free_value(F, S, &v, d, n->loc, aloc);
       } else {
         flow_own(F, S, &v, d, aloc);
       }
+      moved = true;
       for (uint32_t j = 0; j < sig->pargs[i].n; j++)
         lt_union(A, &byLt, sig->pargs[i].v[j], v.inner);
       continue;

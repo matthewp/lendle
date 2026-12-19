@@ -20,11 +20,11 @@ size_t consume_len(char *own a, size_t n) {
 // (a) moved twice
 void twice(void) {
   char *p = strdup("x");
-  sink2(p, p); // double free // known-gap: use of moved value 'p'
+  sink2(p, p); // double free // expect-error: use of moved value 'p'
 }
 
 // (b) moved and lent
 void move_and_lend(void) {
   char *p = strdup("x");
-  sink_and_read(p, p); // known-gap: use of moved value 'p'
+  sink_and_read(p, p); // expect-error: use of moved value 'p'
 }
