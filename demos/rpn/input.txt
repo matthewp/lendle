@@ -1,0 +1,1 @@
+3 4 + p 5 * p dup * p show 2 drop show 10 20 30 show - show / p drop show

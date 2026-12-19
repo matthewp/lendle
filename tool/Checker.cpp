@@ -1335,8 +1335,10 @@ private:
       v.outer = S.inner[P.root];
       v.inner = S.inner[P.root];
       v.innerOwner = P.root;
-      // a borrow read through a borrow variable can't outlive it
-      if (a.isBorrow() && P.proj[0].k == Proj::Deref && isBorrowVar(P.root))
+      // A mut pointer read through a borrow is a reborrow and can't outlive
+      // it. A shared one is copied out with its own lifetime.
+      if (a.isPtr && a.kind == PK::Mut && P.proj[0].k == Proj::Deref &&
+          isBorrowVar(P.root))
         unionInto(v.outer, S.outer[P.root]);
     }
     return v;
@@ -1633,6 +1635,8 @@ private:
         res.k = AbsVal::Own;
         res.ownTemp = true;
         res.fresh = sig.builtin == B_Alloc;
+        if (sig.builtin == B_Realloc && n > 0)
+          res.inner = av[0].inner; // the block keeps what was stored in it
         for (auto &x : sig.rargs)
           unionInto(res.inner, byLt[x]);
       } else if (r.isBorrow()) {
