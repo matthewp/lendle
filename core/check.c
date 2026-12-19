@@ -1,5 +1,6 @@
 // The checker core's entry point: signatures, declaration checks,
 // diagnostics, and the loop over function bodies.
+#define _POSIX_C_SOURCE 199309L // clock_gettime
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -312,7 +313,20 @@ lifetimes(r) static void check_decl(const struct LT(tuctx, r) *ref(_) T, struct 
 
 int bc_check(const struct bc_tu *ref(_) tu, const struct bc_options *ref(_) opts) {
   struct arena *own A = arena_new();
-  struct diags D = {opts->emit, opts->ctx, tu->loc_unchecked, NULL, 0, 0, false, 0};
+  // On the heap rather than a local: then the checker makes sure D->seen
+  // is freed before D (a local struct passed by mut isn't leak-checked).
+  struct diags *own D = malloc(sizeof *D);
+  if (!D) {
+    fputs("bc-check: out of memory\n", stderr);
+    exit(1);
+  }
+  D->emit = opts->emit;
+  D->ctx = opts->ctx;
+  D->quiet = tu->loc_unchecked;
+  D->seen = NULL;
+  D->nseen = D->cap = 0;
+  D->last = false;
+  D->errors = 0;
   struct LT(tuctx, _) T;
   T.tu = tu;
   T.s_static = find_str(tu, "static");
@@ -320,25 +334,28 @@ int bc_check(const struct bc_tu *ref(_) tu, const struct bc_options *ref(_) opts
   T.s_under = find_str(tu, "_");
   T.debug = opts->debug;
   T.profile = opts->profile;
-  T.sigs = arena_alloc(A, (tu->nsigs + 1) * sizeof(struct LT(sig, _)));
+  T.sigs = NULL;
+  struct LT(sig, _) *mut(_) sigs = arena_alloc(A, (tu->nsigs + 1) * sizeof(struct LT(sig, _)));
   for (uint32_t i = 0; i < tu->nsigs; i++)
-    build_sig(A, &T, &tu->sigs[i], &T.sigs[i]);
+    build_sig(A, &T, &tu->sigs[i], &sigs[i]);
+  T.sigs = sigs;
 
   double t0 = prof_now();
   for (uint32_t i = 0; i < tu->ndecls; i++)
-    check_decl(&T, &D, &tu->decls[i]);
+    check_decl(&T, D, &tu->decls[i]);
   prof_add(P_DECLS, prof_now() - t0);
 
   for (uint32_t i = 0; i < tu->nfns; i++) {
     const struct bc_fn *ref(_) fn = &tu->fns[i];
     if (T.debug)
       fprintf(stderr, "== %s\n", tu->strs[fn->name]);
-    analyze_fn(A, &T, &D, fn);
+    analyze_fn(A, &T, D, fn);
   }
   if (T.profile)
     prof_print(tu->nfns);
-  int errors = D.errors;
-  free(D.seen);
+  int errors = D->errors;
+  free(D->seen);
+  free(D);
   arena_free(A);
   return errors;
 }
