@@ -1,4 +1,4 @@
-// h36 HOLE: when an owner is moved or freed, only its direct fields (and structs
+// h36 HOLE (fixed): when an owner is moved or freed, only its direct fields (and structs
 // nested by value) are checked. A field freed one owned pointer further down is missed.
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +26,6 @@ static void outer_free(struct outer *own o) {
 int main(void) {
   struct outer *own o = outer_new();
   free(o->in->data); // o is now partly moved, two levels down
-  outer_free(o);     // accepted; double free of o->in->data // known-gap: cannot move 'o' while 'o->in->data' is moved out
+  outer_free(o);     // accepted; double free of o->in->data // expect-error: cannot move 'o' while 'o->in->data' is moved out
   return 0;
 }

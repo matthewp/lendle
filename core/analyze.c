@@ -1610,6 +1610,20 @@ lifetimes(r) static const char *ref(r) callee_name(const struct LT(fa, r) *F, le
 // is freed, and valid before P is moved.
 // The owned fields of struct storage SP (record REC), and those of structs
 // nested in it by value. Whether it reported.
+// The state says something about a place below P.
+lifetimes(r) static bool has_entries_below(const struct LT(fa, r) *F, const struct LT(state, r) *S,
+                                           int32_t p) {
+  if (!F->places[p].has_child)
+    return false;
+  uint32_t dp = p_depth(F, p);
+  for (uint32_t i = 0; i < S->owned.n; i++) {
+    int32_t q = ord_place(F, S->owned.v[i].ord);
+    if (p_depth(F, q) > dp && is_prefix(F, p, q))
+      return true;
+  }
+  return false;
+}
+
 lifetimes(r) static bool check_rec_fields(struct LT(fa, r) *F, const struct LT(state, r) *S,
                                           int32_t p, int32_t sp, lendle_id rec, bool freeing,
                                           lendle_loc loc, uint32_t depth) {
@@ -1635,6 +1649,11 @@ lifetimes(r) static bool check_rec_fields(struct LT(fa, r) *F, const struct LT(s
       if (err(F, loc, LENDLE_D_MovePartial, 2, place_name(F, p), place_name(F, fp)))
         if (o.where)
           note(F, o.where, (o.bits & FREED) ? LENDLE_N_FreedHere : LENDLE_N_MovedHere, 0, NULL);
+      return true;
+    } else if (fa.is_ptr && !fa.is_array && fa.rec >= 0 && has_entries_below(F, S, fp) &&
+               check_rec_fields(F, S, p, p_deref(F, fp), fa.rec, false, loc, depth + 1)) {
+      // what an owned field points to goes with it: free(o->in->data) then
+      // moving o gives away o->in without its data
       return true;
     }
   }
