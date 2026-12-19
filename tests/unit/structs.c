@@ -56,3 +56,26 @@ void dangling_view(void) {
   }                            // expect-error: 'tmp' does not live long enough
   (void)v.n;
 }
+
+// storing borrows into a struct the caller owns
+lifetimes(a) void set_view(struct LT(view, a) *mut(_) v, const char *ref(a) s) {
+  v->p = s;
+  v->n = strlen(s);
+}
+
+lifetimes(a) void set_view_local(struct LT(view, a) *mut(_) v) {
+  char tmp[4] = "abc";
+  v->p = tmp;                  // expect-error: storing a reference to local variable 'tmp' where the caller can see it
+}
+
+lifetimes(a, b) void set_view_wrong(struct LT(view, a) *mut(_) v, const char *ref(b) s) {
+  v->p = s;                    // expect-error: stored borrow has lifetime 'b' but the field needs 'a'
+}
+
+void set_view_caller(void) {
+  char buf[8] = "hi";
+  struct LT(view, _) v = {NULL, 0};
+  set_view(&v, buf);
+  buf[0] = 'H';                // expect-error: cannot assign to 'buf[]' because it is borrowed
+  (void)v.p;
+}

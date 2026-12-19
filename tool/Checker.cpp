@@ -87,6 +87,7 @@ enum DiagKind {
   D_SharedWhileMut, D_MutWhileShared, D_MutTwice, D_NotLongEnough,
   D_ArgMutTwice, D_ArgMutShared, D_MutFromRef, D_AssignThroughRef,
   D_ReturnLocal, D_ReturnOwnedLocal, D_ReturnLtMismatch, D_ReturnRegion,
+  D_StoreLocal, D_StoreOwnedLocal, D_StoreLtMismatch, D_StoreRegion,
   // regions
   D_RegionReleased, D_RegionUnknown, D_RegionAlreadyReleased,
   D_RegionMismatch, D_RegionOpenAtReturn,
@@ -136,6 +137,10 @@ static const DiagSpec kDiags[D_Count] = {
     {DiagnosticsEngine::Error, "returning a reference to data owned by '%0', which is freed or moved by the caller's rules"},
     {DiagnosticsEngine::Error, "returned borrow has lifetime '%0' but the signature promises '%1'"},
     {DiagnosticsEngine::Error, "returning memory from a region opened in this function"},
+    {DiagnosticsEngine::Error, "storing a reference to local variable '%0' where the caller can see it"},
+    {DiagnosticsEngine::Error, "storing a reference to data owned by '%0' where the caller can see it"},
+    {DiagnosticsEngine::Error, "stored borrow has lifetime '%0' but the field needs '%1'"},
+    {DiagnosticsEngine::Error, "storing memory from a region opened in this function where the caller can see it"},
     {DiagnosticsEngine::Error, "region released while '%0' still points into it"},
     {DiagnosticsEngine::Error, "cannot tell which region '%0' releases: pass the value returned by a region_mark function"},
     {DiagnosticsEngine::Error, "region released by '%0' is not open here (already released?)"},
@@ -1415,6 +1420,7 @@ private:
       outer = flowBorrow(S, v, a.kind == PK::Mut, site);
     else if (!a.isOwn() && (a.isPtr || a.rec || a.isArray))
       outer = v.outer;
+    checkStoreEscape(S, P, a, outer, v, site);
     if (P.proj.empty() && !a.isArray) {
       S.outer[P.root] = outer;
       S.inner[P.root] = v.inner;
@@ -1423,6 +1429,31 @@ private:
       unionInto(S.inner[P.root], outer);
       unionInto(S.inner[P.root], v.inner);
     }
+  }
+
+  // p->field = borrow, where p is a borrowed parameter: the borrow ends up
+  // in the caller's struct, so it must have the field's lifetime there.
+  void checkStoreEscape(State &S, const Place &P, const Ann &a,
+                        const LoanSet &outer, const AbsVal &v,
+                        const Stmt *site) {
+    if (!a.isBorrow() || P.proj.size() != 2 || P.proj[0].k != Proj::Deref ||
+        P.proj[1].k != Proj::Field)
+      return;
+    auto *PV = dyn_cast<ParmVarDecl>(P.root);
+    if (!PV || !readAnn(PV->getType()).isBorrow())
+      return;
+    unsigned i = 0;
+    while (i < FD->getNumParams() && FD->getParamDecl(i) != PV)
+      i++;
+    if (i >= self.pargs.size())
+      return;
+    auto declared = declLifetimes(P.proj[1].fd->getParent());
+    auto k = std::find(declared.begin(), declared.end(), a.lt);
+    if (k == declared.end() || size_t(k - declared.begin()) >= self.pargs[i].size())
+      return;
+    LoanSet ls = outer;
+    unionInto(ls, v.inner);
+    checkReturnLoans(S, ls, {self.pargs[i][k - declared.begin()]}, site, false);
   }
 
   AbsVal assign(const BinaryOperator *BO, State &S) {
@@ -1748,9 +1779,15 @@ private:
     }
   }
 
+  // Loans escaping the function, through the return value (ret) or a store
+  // into memory the caller can see, must have one of the allowed lifetimes.
   void checkReturnLoans(State &S, const LoanSet &ls,
                         const std::vector<std::string> &allowed,
-                        const ReturnStmt *RS) {
+                        const Stmt *RS, bool ret = true) {
+    DiagKind kLocal = ret ? D_ReturnLocal : D_StoreLocal,
+             kOwned = ret ? D_ReturnOwnedLocal : D_StoreOwnedLocal,
+             kLt = ret ? D_ReturnLtMismatch : D_StoreLtMismatch,
+             kRegion = ret ? D_ReturnRegion : D_StoreRegion;
     auto ok = [&](const std::string &l) {
       return l == "static" ||
              std::find(allowed.begin(), allowed.end(), l) != allowed.end();
@@ -1758,12 +1795,12 @@ private:
     for (int id : ls) {
       const Loan &L = loans[id];
       if (L.region >= 0) {
-        err(RS->getBeginLoc(), D_ReturnRegion);
+        err(RS->getBeginLoc(), kRegion);
         return;
       }
       if (L.param) {
         if (!ok(L.lt)) {
-          err(RS->getBeginLoc(), D_ReturnLtMismatch,
+          err(RS->getBeginLoc(), kLt,
               {prettyLt(L.lt), prettyLt(allowed.empty() ? "?" : allowed[0])});
           return;
         }
@@ -1780,7 +1817,7 @@ private:
           for (unsigned i = 0; i < FD->getNumParams(); i++)
             if (FD->getParamDecl(i) == PV && i < self.plt.size() &&
                 !ok(self.plt[i])) {
-              err(RS->getBeginLoc(), D_ReturnLtMismatch,
+              err(RS->getBeginLoc(), kLt,
                   {prettyLt(self.plt[i]),
                    prettyLt(allowed.empty() ? "?" : allowed[0])});
               return;
@@ -1788,19 +1825,19 @@ private:
           continue;
         }
         if (viaDeref && ra.isOwn()) {
-          err(RS->getBeginLoc(), D_ReturnOwnedLocal, {root->getNameAsString()});
+          err(RS->getBeginLoc(), kOwned, {root->getNameAsString()});
           return;
         }
       }
       if (viaDeref && ra.isBorrow())
         continue; // its own loans are in the set too
       if (viaDeref && ra.isOwn()) {
-        err(RS->getBeginLoc(), D_ReturnOwnedLocal, {root->getNameAsString()});
+        err(RS->getBeginLoc(), kOwned, {root->getNameAsString()});
         return;
       }
       if (viaDeref)
         continue;
-      if (err(RS->getBeginLoc(), D_ReturnLocal, {L.place.name()}))
+      if (err(RS->getBeginLoc(), kLocal, {L.place.name()}))
         note(root->getLocation(), N_DeclaredHere, {root->getNameAsString()});
       return;
     }
@@ -2189,6 +2226,8 @@ public:
     Diags D(C.getDiagnostics(), SM);
     std::map<const FunctionDecl *, FnSig> sigs;
 
+    if (C.getDiagnostics().hasErrorOccurred())
+      return; // don't pile borrow errors on top of compile errors
     if (PI->checkedFiles.empty()) {
       unsigned id = C.getDiagnostics().getCustomDiagID(
           DiagnosticsEngine::Warning,

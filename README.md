@@ -45,7 +45,8 @@ build/bc-check file.c [more.c ...] [-- -Iinclude -DFOO ...]
 Each file is parsed as C23 (`-std=c23 -D__BORROWCK__`). Only files that
 say `#pragma bc checked` are checked; for any other file the tool warns and
 does nothing. Errors use the normal clang format, with notes pointing at the
-borrow or move involved. The exit status is non-zero if there were errors.
+borrow or move involved. A file that doesn't compile gets only its compile
+errors; the borrow checker skips it. The exit status is non-zero if there were errors.
 `--debug` dumps the dataflow state per CFG block.
 
 ## The annotations
@@ -321,8 +322,10 @@ unit-test files).
   false positives with several lifetimes on one struct inside one function.
 * **No outlives relations between named lifetimes** (Rust's `'a: 'b`).
   Different names are unrelated.
-* **Writes into caller-visible memory aren't lifetime-checked.** Storing a
-  borrow of a local into `*out` or `param->field` isn't caught.
+* **Writes into caller-visible memory are only partly checked.**
+  `param->field = borrow` (through a borrowed struct parameter) is checked
+  against the field's lifetime, but deeper paths (`param->a->b`) and
+  pointer-to-pointer out-parameters (`*out = borrow`) aren't.
 * **realloc** is modelled as consume-and-return. The real "on failure the
   old block is still yours" can't be expressed, so the demos exit on
   allocation failure.
