@@ -12,7 +12,7 @@ void free_twice(void) {
   char *p = strdup("x");
   char *own *pp = &p;
   free(*pp);
-  free(p); // double free // known-gap: double free of 'p'
+  free(p); // double free // expect-error: double free of 'p'
 }
 
 // (b) move out through the pointer, keep using the owner
@@ -22,6 +22,6 @@ void move_then_use(void) {
     return;
   char *own *pp = &p;
   sink(*pp);
-  puts(p); // use after free // known-gap: use of moved value 'p'
-  free(p); // double free // known-gap: use of moved value 'p'
+  puts(p); // use after free // expect-error: use of moved value 'p'
+  free(p); // double free // expect-error: use of moved value 'p'
 }

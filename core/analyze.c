@@ -7,7 +7,10 @@
 //   * per variable, the set of loans its value may carry: "outer" for the
 //     pointer itself, "inner" for borrows stored inside what it points to
 //     or inside a struct value,
-//   * the integer tags from region_mark calls (marks), and
+//   * the integer tags from region_mark calls (marks),
+//   * per local borrow of a struct or pointer, the places it points to
+//     (alias), so a field moved or freed through it is moved or freed in
+//     the original too, and
 //   * the stack of open regions.
 //
 // A loan is created when a value flows into a ref/mut destination (a
@@ -90,6 +93,7 @@ struct lifetimes(r) state {
   struct LT(ownvec, r) owned;
   struct LT(ivec, r) fresh; // pointee fields uninitialized (malloc'd)
   struct LT(vmap, r) outer, inner, marks;
+  struct LT(vmap, r) alias; // borrow variable -> places it points to (place ids)
   struct LT(ivec, r) regions;
 };
 
@@ -700,13 +704,14 @@ lifetimes(r) static void state_copy(const struct arena *ref(r) A, struct LT(stat
   vm_copy(A, &d->outer, &s->outer);
   vm_copy(A, &d->inner, &s->inner);
   vm_copy(A, &d->marks, &s->marks);
+  vm_copy(A, &d->alias, &s->alias);
   ivec_copy(A, &d->regions, &s->regions);
 }
 
 lifetimes(r) static void state_clear(struct LT(state, r) *s) {
   s->reached = false;
   s->owned.n = s->fresh.n = s->regions.n = 0;
-  s->outer.n = s->inner.n = s->marks.n = 0;
+  s->outer.n = s->inner.n = s->marks.n = s->alias.n = 0;
 }
 
 static void state_swap(struct LT(state, _) *a, struct LT(state, _) *b) {
@@ -720,7 +725,8 @@ lifetimes(r) static bool state_eq(const struct LT(state, r) *a,
                                   const struct LT(state, r) *b) {
   if (a->reached != b->reached || !ivec_eq(&a->fresh, &b->fresh) ||
       !vm_eq(&a->outer, &b->outer) || !vm_eq(&a->inner, &b->inner) ||
-      !vm_eq(&a->marks, &b->marks) || !ivec_eq(&a->regions, &b->regions) ||
+      !vm_eq(&a->marks, &b->marks) || !vm_eq(&a->alias, &b->alias) ||
+      !ivec_eq(&a->regions, &b->regions) ||
       a->owned.n != b->owned.n)
     return false;
   for (uint32_t i = 0; i < a->owned.n; i++)
@@ -895,9 +901,10 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
   for (uint32_t i = 0; i < from->fresh.n; i++)
     if (ivec_insert_sorted(F->A, &into->fresh, from->fresh.v[i]))
       changed = true;
-  const struct LT(vmap, r) *ref(_) srcs[3] = {&from->outer, &from->inner, &from->marks};
-  struct LT(vmap, r) *mut(_) dsts[3] = {&into->outer, &into->inner, &into->marks};
-  for (int m = 0; m < 3; m++) {
+  const struct LT(vmap, r) *ref(_) srcs[4] = {&from->outer, &from->inner, &from->marks,
+                                              &from->alias};
+  struct LT(vmap, r) *mut(_) dsts[4] = {&into->outer, &into->inner, &into->marks, &into->alias};
+  for (int m = 0; m < 4; m++) {
     const struct LT(vmap, r) *src = srcs[m];
     for (uint32_t i = 0; i < src->n; i++) {
       if (!iset_size(src->v[i].s))
@@ -1458,6 +1465,85 @@ lifetimes(r) static void check_fields(struct LT(fa, r) *F,
   }
 }
 
+// Local borrows of a struct or of a pointer remember what they point to
+// (S->alias), so moving or freeing a field through one (a = b; free(a->x))
+// moves or frees it in the original as well (b->x), and the original's own
+// rules apply: put back before returning if it is borrowed from the
+// caller, valid before it is moved or freed, freed before its scope ends.
+lifetimes(r) static bool tracks_alias(struct LT(fa, r) *F, int32_t v) {
+  if (!is_borrow_var(F, v))
+    return false;
+  const struct lendle_var *vars = F->vars;
+  lendle_id t = vars[v].type;
+  if (t < 0 || F->tu->types[t].is_array)
+    return false;
+  struct ann pa = type_ann(F, F->tu->types[t].pointee);
+  return pa.is_ptr || (pa.rec >= 0 && !pa.is_array);
+}
+
+// P with its first k projections replaced by place T.
+lifetimes(r) static int32_t rebase(struct LT(fa, r) *F, int32_t p, uint32_t k, int32_t t) {
+  uint32_t n = p_depth(F, p);
+  for (uint32_t j = k + 1; j <= n; j++) {
+    int32_t q = p_prefix(F, p, j);
+    t = place_child(F, t, F->places[q].pk, F->places[q].field);
+  }
+  return t;
+}
+
+// The places P also names through the alias of its root (*a... -> t...).
+lifetimes(r) static const struct iset *ref(r) aliases(struct LT(fa, r) *F,
+                                                      const struct LT(state, r) *S, int32_t p) {
+  if (p < 0 || p_depth(F, p) == 0 || p_proj(F, p, 0) != PK_DEREF)
+    return NULL;
+  const struct iset *ts = vm_get(&S->alias, p_root(F, p));
+  if (!iset_size(ts))
+    return NULL;
+  struct ann pa = place_ann(F, p_prefix(F, p, 1));
+  const struct iset *r = NULL;
+  for (uint32_t i = 0; i < iset_size(ts); i++) {
+    int32_t t = ts->v[i];
+    struct ann ta = place_ann(F, t);
+    if (ta.is_ptr != pa.is_ptr || ta.rec != pa.rec || ta.is_array)
+      continue;
+    r = iset_add(F->A, r, rebase(F, p, 1, t));
+  }
+  return r;
+}
+
+// What a pointer value points to, as places (for S->alias).
+lifetimes(r) static const struct iset *ref(r) targets(struct LT(fa, r) *F,
+                                                      const struct LT(state, r) *S,
+                                                      const struct LT(absval, r) *v) {
+  if (v->arm_a >= 0) {
+    struct LT(absval, r) x = val(F, v->arm_a);
+    struct LT(absval, r) y = val(F, v->arm_b);
+    return iset_union(F->A, targets(F, S, &x), targets(F, S, &y));
+  }
+  int32_t q = -1;
+  if (v->derived)
+    return NULL;
+  if (v->has_addr)
+    q = v->addr;
+  else if (v->has_place && v->ann.is_ptr && v->ann.kind != LENDLE_PK_NONE)
+    q = p_deref(F, v->place);
+  if (q < 0)
+    return NULL;
+  return iset_add(F->A, aliases(F, S, q), q);
+}
+
+// The ownership state of P changed to bits: the same in what P aliases.
+lifetimes(r) static void set_own_aliases(struct LT(fa, r) *F, struct LT(state, r) *S,
+                                         int32_t p, uint8_t bits, lendle_loc where) {
+  const struct iset *as = aliases(F, S, p);
+  for (uint32_t i = 0; i < iset_size(as); i++) {
+    erase_sub(F, S, as->v[i]);
+    if (p_depth(F, as->v[i]) == 0)
+      ivec_erase_sorted(&S->fresh, as->v[i]);
+    set_own(F, S, as->v[i], bits, where);
+  }
+}
+
 lifetimes(r) static void do_move(struct LT(fa, r) *F, struct LT(state, r) *S,
                                  int32_t p, lendle_loc loc, bool freeing) {
   if (through_ref(F, p, p_depth(F, p))) {
@@ -1474,6 +1560,7 @@ lifetimes(r) static void do_move(struct LT(fa, r) *F, struct LT(state, r) *S,
   if (p_depth(F, p) == 0)
     ivec_erase_sorted(&S->fresh, p_root(F, p));
   set_own(F, S, p, nb, loc);
+  set_own_aliases(F, S, p, nb, loc);
 }
 
 // The value of arm `e` of a ?: whose value is v.
@@ -1844,6 +1931,7 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
     uint8_t nb = flow_own(F, S, v, d, loc);
     erase_sub(F, S, p);
     set_own(F, S, p, nb, 0);
+    set_own_aliases(F, S, p, nb, 0);
     if (p_depth(F, p) == 0) {
       if (v->fresh)
         ivec_insert_sorted(F->A, &S->fresh, root);
@@ -1869,9 +1957,24 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
     vm_set(F->A, &S->outer, root, outer);
     vm_set(F->A, &S->inner, root, inner);
     vm_set(F->A, &S->marks, root, v->marks);
+    if (is_borrow_var(F, root)) {
+      // a borrow pointed elsewhere: what was known about the fields it
+      // reached is about the old target (a cursor moving along a list)
+      erase_sub(F, S, root);
+      if (tracks_alias(F, root))
+        vm_set(F->A, &S->alias, root, targets(F, S, v));
+    }
   } else {
     vm_union(F->A, &S->inner, root, outer);
     vm_union(F->A, &S->inner, root, v->inner);
+    // a borrow stored through a local alias lives in what it points to
+    const struct iset *as = aliases(F, S, p);
+    for (uint32_t i = 0; i < iset_size(as); i++) {
+      int32_t t = as->v[i];
+      bool top = p_depth(F, t) == 0;
+      vm_union(F->A, top ? &S->outer : &S->inner, p_root(F, t), outer);
+      vm_union(F->A, &S->inner, p_root(F, t), v->inner);
+    }
   }
 }
 
@@ -2014,6 +2117,7 @@ lifetimes(r) static void complit(struct LT(fa, r) *F, struct LT(state, r) *S, in
   vm_erase(&S->outer, var);
   vm_erase(&S->inner, var);
   vm_erase(&S->marks, var);
+  vm_erase(&S->alias, var);
   ivec_erase_sorted(&S->fresh, var);
   erase_sub(F, S, var);
   struct ann a = var_ann(F, var);
@@ -2035,6 +2139,7 @@ lifetimes(r) static void decl_stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
     vm_erase(&S->outer, var);
     vm_erase(&S->inner, var);
     vm_erase(&S->marks, var);
+    vm_erase(&S->alias, var);
     ivec_erase_sorted(&S->fresh, var);
     erase_sub(F, S, var);
     if (ann_own(&a) && !a.is_array) {
@@ -2174,6 +2279,12 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
           // a local struct's owned fields are still owned afterwards
           if (!p_has_deref(F, q))
             own_fields_init(F, S, q, aloc);
+          const struct iset *as = aliases(F, S, q);
+          for (uint32_t k = 0; k < iset_size(as); k++) {
+            erase_sub(F, S, as->v[k]);
+            if (!p_has_deref(F, as->v[k]))
+              own_fields_init(F, S, as->v[k], aloc);
+          }
         }
       }
       continue;
@@ -2578,6 +2689,7 @@ lifetimes(r) static void lifetime_ends(struct LT(fa, r) *F, struct LT(state, r) 
   vm_erase(&S->outer, v);
   vm_erase(&S->inner, v);
   vm_erase(&S->marks, v);
+  vm_erase(&S->alias, v);
   ivec_erase_sorted(&S->fresh, v);
   erase_sub(F, S, v);
   bool found;
@@ -2713,8 +2825,8 @@ lifetimes(r) static void entry_state(struct LT(fa, r) *F, struct LT(state, r) *S
 // their ownership entries for the checks at return.
 lifetimes(r) static void prune(struct LT(fa, r) *F, struct LT(state, r) *S,
                                int32_t b) {
-  struct LT(vmap, r) *mut(_) maps[3] = {&S->outer, &S->inner, &S->marks};
-  for (int m = 0; m < 3; m++) {
+  struct LT(vmap, r) *mut(_) maps[4] = {&S->outer, &S->inner, &S->marks, &S->alias};
+  for (int m = 0; m < 4; m++) {
     struct LT(vmap, r) *vm = maps[m];
     uint32_t k = 0;
     for (uint32_t i = 0; i < vm->n; i++)
@@ -2788,6 +2900,7 @@ lifetimes(r) static void run_block(struct LT(fa, r) *F, struct LT(state, r) *S,
   vm_drop_empty(&S->outer);
   vm_drop_empty(&S->inner);
   vm_drop_empty(&S->marks);
+  vm_drop_empty(&S->alias);
   F->def_cur = -1;
   F->reporting = false;
 }

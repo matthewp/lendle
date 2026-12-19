@@ -21,5 +21,5 @@ void rename_second(struct list *l) {
   free(n->name);
   n->name = NULL; // first node: now null
   n = n->next;    // second node, but 'n->name' still counts as null
-  n->name = strdup("x"); // known-gap: assigning to 'n->name' leaks the owned pointer it held
+  n->name = strdup("x"); // expect-error: assigning to 'n->name' leaks the owned pointer it held
 }

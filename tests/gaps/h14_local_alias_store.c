@@ -30,7 +30,7 @@ void via_struct_ptr(void) {
     char tmp[4] = "abc";
     pv->p = tmp;
     pv->n = 3;
-  } // known-gap: 'tmp' does not live long enough
+  } // expect-error: 'tmp' does not live long enough
   printf("%.*s\n", (int)v.n, v.p); // tmp is gone
 }
 
@@ -42,6 +42,6 @@ void via_struct_ptr_free(void) {
   struct LT(view, _) v = {NULL, 0};
   struct LT(view, _) *pv = &v;
   pv->p = buf;
-  free(buf); // known-gap: cannot free 'buf' because it is borrowed
+  free(buf); // expect-error: cannot free 'buf' because it is borrowed
   puts(v.p); // use after free
 }

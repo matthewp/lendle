@@ -36,12 +36,12 @@ void wipe_first(struct list *l) {
   struct node *n = l->head;
   if (n)
     free(n->name);
-} // known-gap: 'l->head->name' is moved out of a borrowed struct and not replaced before returning
+} // expect-error: 'l->head->name' is moved out of a borrowed struct and not replaced before returning
 
 // (b) steal an owned field through an alias: two owners afterwards
 char *own steal(struct sb *b) {
   struct sb *a = b;
-  return a->data; // known-gap: 'b->data' is moved out of a borrowed struct and not replaced before returning
+  return a->data; // expect-error: 'b->data' is moved out of a borrowed struct and not replaced before returning
 }
 
 // (c) free through an alias of a local owner, then free the owner
@@ -49,7 +49,7 @@ void alias_then_owner(void) {
   struct sb *b = sb_new("x");
   struct sb *a = b;
   free(a->data);
-  sb_free(b); // frees b->data again // known-gap: cannot move 'b' while 'b->data' is moved out or uninitialized
+  sb_free(b); // frees b->data again // expect-error: cannot move 'b' while 'b->data' is moved out or uninitialized
 }
 
 // (d) the same through a pointer to a local struct value
@@ -57,5 +57,5 @@ void alias_of_local(void) {
   struct sb s = {strdup("x"), 1};
   struct sb *a = &s;
   free(a->data);
-  free(s.data); // double free // known-gap: double free of 's.data'
+  free(s.data); // double free // expect-error: double free of 's.data'
 }
