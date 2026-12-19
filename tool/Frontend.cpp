@@ -14,6 +14,7 @@
 #include "clang/AST/ParentMap.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/Analysis/CFG.h"
+#include "clang/Basic/Builtins.h"
 #include "clang/Basic/DiagnosticIDs.h"
 #include "clang/Lex/Pragma.h"
 #include "clang/Lex/Preprocessor.h"
@@ -914,11 +915,20 @@ private:
       return;
     Cd = Cd->IgnoreParenImpCasts();
     bool neg = false;
-    while (auto *UO = dyn_cast<UnaryOperator>(Cd)) {
-      if (UO->getOpcode() != UO_LNot)
-        break;
-      neg = !neg;
-      Cd = UO->getSubExpr()->IgnoreParenImpCasts();
+    for (;;) {
+      if (auto *UO = dyn_cast<UnaryOperator>(Cd); UO && UO->getOpcode() == UO_LNot) {
+        neg = !neg;
+        Cd = UO->getSubExpr()->IgnoreParenImpCasts();
+        continue;
+      }
+      // unlikely(!p): __builtin_expect(!!(!p), 0) tests what its first argument does
+      if (auto *CE = dyn_cast<CallExpr>(Cd); CE && CE->getNumArgs() >= 1 &&
+          (CE->getBuiltinCallee() == Builtin::BI__builtin_expect ||
+           CE->getBuiltinCallee() == Builtin::BI__builtin_expect_with_probability)) {
+        Cd = CE->getArg(0)->IgnoreParenImpCasts();
+        continue;
+      }
+      break;
     }
     bool nullIfTrue = false;
     const Expr *X = Cd;

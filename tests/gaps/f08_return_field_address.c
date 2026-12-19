@@ -8,10 +8,10 @@ struct lifetimes(a) holder { const char *ref(a) p; };
 struct lifetimes(a) reg { struct LT(holder, a) slots[4]; int n; };
 
 lifetimes(a, b) static struct LT(holder, a) *mut(b) slot(struct LT(reg, a) *mut(b) r, int i) {
-  return &r->slots[i]; // reported: returned borrow has lifetime 'a' but the signature promises 'b' // known-fp: returned borrow has lifetime 'a' but the signature promises 'b'
+  return &r->slots[i]; // fixed
 }
 lifetimes(a, b) static int *mut(b) count(struct LT(reg, a) *mut(b) r) {
-  return &r->n; // reported the same way // known-fp: returned borrow has lifetime 'a' but the signature promises 'b'
+  return &r->n; // fixed
 }
 
 int main(void) {

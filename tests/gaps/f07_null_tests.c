@@ -11,7 +11,7 @@
 static int a(void) {
   char *p = malloc(8);
   if (unlikely(!p))
-    return -1; // reported: 'p' leaks // known-fp: 'p' leaks
+    return -1; // fixed
   p[0] = 0;
   free(p);
   return 0;
@@ -21,7 +21,7 @@ static int b(void) {
   char *own p = malloc(8);
   char *cur = p;
   if (!cur)
-    return -1; // reported: 'p' leaks // known-fp: 'p' leaks
+    return -1; // fixed
   cur[0] = 0;
   free(p);
   return 0;
