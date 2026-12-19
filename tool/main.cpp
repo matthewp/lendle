@@ -31,7 +31,9 @@ struct Action : ASTFrontendAction {
   }
   std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &CI,
                                                  StringRef) override {
-    return bc::makeConsumer(CI, PI, opts);
+    if (opts.oldCore)
+      return bc::makeConsumer(CI, PI, opts);
+    return bc::makeLoweringConsumer(CI, PI, opts);
   }
 };
 
@@ -44,7 +46,7 @@ struct Factory : tooling::FrontendActionFactory {
 } // namespace
 
 static void usage() {
-  llvm::errs() << "usage: bc-check [--debug] [--profile] file.c... [-- compiler flags]\n";
+  llvm::errs() << "usage: bc-check [--debug] [--profile] [--dump-ir] file.c... [-- compiler flags]\n";
 }
 
 int main(int argc, char **argv) {
@@ -58,6 +60,10 @@ int main(int argc, char **argv) {
       afterDashes = true;
     } else if (!strcmp(argv[i], "--debug")) {
       opts.debug = true;
+    } else if (!strcmp(argv[i], "--dump-ir")) {
+      opts.dumpIR = true;
+    } else if (!strcmp(argv[i], "--old-core")) {
+      opts.oldCore = true;
     } else if (!strcmp(argv[i], "--profile")) {
       opts.profile = true;
     } else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {

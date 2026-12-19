@@ -5,10 +5,10 @@ BUILD ?= build
 all: $(BUILD)/bc-check
 
 $(BUILD)/Makefile: CMakeLists.txt
-	cmake -S . -B $(BUILD) -DCMAKE_CXX_COMPILER=$(LLVM)/bin/clang++ \
+	cmake -S . -B $(BUILD) -DCMAKE_CXX_COMPILER=$(LLVM)/bin/clang++ -DCMAKE_C_COMPILER=$(LLVM)/bin/clang \
 	  -DClang_DIR=$(LLVM)/lib/cmake/clang -DLLVM_DIR=$(LLVM)/lib/cmake/llvm
 
-$(BUILD)/bc-check: $(BUILD)/Makefile $(wildcard tool/*.cpp tool/*.h)
+$(BUILD)/bc-check: $(BUILD)/Makefile $(wildcard tool/*.cpp tool/*.h core/*.c core/*.h include/*.h)
 	cmake --build $(BUILD) -j2
 
 test: all

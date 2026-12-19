@@ -1,0 +1,929 @@
+// bc-check frontend: lower the clang AST of a translation unit to the C IR
+// in include/bcir.h, run the C checker core on it, and turn the core's
+// diagnostics back into clang diagnostics.
+//
+// The frontend does everything that needs clang: pragmas, reading the
+// annotations out of types and declarations, building the CFG, and the
+// syntactic facts about an expression's parent (ParentMap). It makes no
+// borrow-checking decisions; those are all in core/.
+
+#include "Annotations.h"
+#include "Checker.h"
+
+#include "clang/AST/ASTContext.h"
+#include "clang/AST/ParentMap.h"
+#include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/Analysis/CFG.h"
+#include "clang/Basic/DiagnosticIDs.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/Support/Format.h"
+#include "llvm/Support/raw_ostream.h"
+
+#include <chrono>
+#include <deque>
+#include <map>
+#include <unordered_map>
+
+#include "bcir.h"
+// borrow.h's annotation macros mean nothing to C++; don't let them leak.
+#undef own
+#undef ref
+#undef mut
+#undef lifetimes
+#undef unchecked
+#undef LT
+#undef region_mark
+#undef region_release
+
+using namespace clang;
+
+namespace bc {
+
+// Diagnostic texts, indexed by enum bc_diag_kind.
+struct DiagSpec {
+  DiagnosticsEngine::Level level;
+  const char *text;
+};
+
+static const DiagSpec kDiags[BC_D_Count] = {
+    {DiagnosticsEngine::Error, "use of moved value '%0'"},
+    {DiagnosticsEngine::Error, "use of '%0' after it was freed"},
+    {DiagnosticsEngine::Error, "use of uninitialized owned pointer '%0'"},
+    {DiagnosticsEngine::Error, "double free of '%0'"},
+    {DiagnosticsEngine::Error, "'%0' leaks: owned pointer is not freed or moved before the end of its scope"},
+    {DiagnosticsEngine::Error, "'%0' may leak: owned pointer is freed or moved on some paths but not others"},
+    {DiagnosticsEngine::Error, "owned parameter '%0' leaks: it is not freed or moved before returning"},
+    {DiagnosticsEngine::Error, "assigning to '%0' leaks the owned pointer it held"},
+    {DiagnosticsEngine::Error, "freeing '%0' leaks '%1', which it owns"},
+    {DiagnosticsEngine::Error, "cannot move '%0' while '%1' is moved out or uninitialized"},
+    {DiagnosticsEngine::Error, "cannot move out of '%0', which is behind a shared reference"},
+    {DiagnosticsEngine::Error, "'%0' is moved out of a borrowed struct and not replaced before returning"},
+    {DiagnosticsEngine::Error, "cannot store a borrowed pointer in owned '%0'"},
+    {DiagnosticsEngine::Error, "cannot take ownership of a pointer returned by unannotated '%0'"},
+    {DiagnosticsEngine::Error, "owned pointer returned by '%0' is discarded (leak)"},
+    {DiagnosticsEngine::Error, "owned pointer returned by '%0' is only borrowed, so it is never freed (leak)"},
+    {DiagnosticsEngine::Error, "cannot use '%0' because it is mutably borrowed"},
+    {DiagnosticsEngine::Error, "cannot assign to '%0' because it is borrowed"},
+    {DiagnosticsEngine::Error, "cannot move out of '%0' because it is borrowed"},
+    {DiagnosticsEngine::Error, "cannot free '%0' because it is borrowed"},
+    {DiagnosticsEngine::Error, "cannot borrow '%0' as shared because it is also borrowed as mutable"},
+    {DiagnosticsEngine::Error, "cannot borrow '%0' as mutable because it is also borrowed as shared"},
+    {DiagnosticsEngine::Error, "cannot borrow '%0' as mutable more than once at a time"},
+    {DiagnosticsEngine::Error, "'%0' does not live long enough"},
+    {DiagnosticsEngine::Error, "cannot borrow '%0' as mutable more than once in the same call"},
+    {DiagnosticsEngine::Error, "cannot borrow '%0' as mutable because another argument of the same call borrows it"},
+    {DiagnosticsEngine::Error, "cannot borrow '%0' as mutable: it is a shared reference"},
+    {DiagnosticsEngine::Error, "cannot assign through shared reference '%0'"},
+    {DiagnosticsEngine::Error, "returning a reference to local variable '%0'"},
+    {DiagnosticsEngine::Error, "returning a reference to data owned by '%0', which is freed or moved by the caller's rules"},
+    {DiagnosticsEngine::Error, "returned borrow has lifetime '%0' but the signature promises '%1'"},
+    {DiagnosticsEngine::Error, "returning memory from a region opened in this function"},
+    {DiagnosticsEngine::Error, "storing a reference to local variable '%0' where the caller can see it"},
+    {DiagnosticsEngine::Error, "storing a reference to data owned by '%0' where the caller can see it"},
+    {DiagnosticsEngine::Error, "stored borrow has lifetime '%0' but the field needs '%1'"},
+    {DiagnosticsEngine::Error, "storing memory from a region opened in this function where the caller can see it"},
+    {DiagnosticsEngine::Error, "region released while '%0' still points into it"},
+    {DiagnosticsEngine::Error, "cannot tell which region '%0' releases: pass the value returned by a region_mark function"},
+    {DiagnosticsEngine::Error, "region released by '%0' is not open here (already released?)"},
+    {DiagnosticsEngine::Error, "open regions differ between the paths that meet here"},
+    {DiagnosticsEngine::Error, "region opened here is still open when the function returns"},
+    {DiagnosticsEngine::Error, "pointer '%0' needs an ownership annotation: own, ref(..) or mut(..)"},
+    {DiagnosticsEngine::Error, "return type of '%0' is a pointer without an ownership annotation"},
+    {DiagnosticsEngine::Error, "local pointer '%0' needs an ownership annotation: own, ref(..) or mut(..)"},
+    {DiagnosticsEngine::Error, "lifetime '%0' is not declared; add it to lifetimes(...)"},
+    {DiagnosticsEngine::Error, "cannot infer the lifetime of the borrow returned by '%0': name it with lifetimes(...)"},
+    {DiagnosticsEngine::Note, "moved here"},
+    {DiagnosticsEngine::Note, "freed here"},
+    {DiagnosticsEngine::Note, "borrow of '%0' created here"},
+    {DiagnosticsEngine::Note, "borrow later used here"},
+    {DiagnosticsEngine::Note, "'%0' declared here"},
+    {DiagnosticsEngine::Note, "allocated from the region here"},
+    {DiagnosticsEngine::Note, "region opened here"},
+    {DiagnosticsEngine::Note, "%0"},
+};
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+static double since(Clock::time_point t) {
+  return std::chrono::duration<double>(Clock::now() - t).count();
+}
+
+// Owns every array the bc_tu points into.
+struct TUBuilder {
+  ASTContext &C;
+  SourceManager &SM;
+
+  std::deque<std::string> strStore;
+  std::vector<const char *> strs;
+  std::unordered_map<std::string, bc_id> strIds;
+  std::deque<std::vector<bc_id>> lists;
+  std::deque<std::vector<bc_param>> paramLists;
+  std::deque<std::vector<bc_var>> varLists;
+  std::deque<std::vector<bc_node>> nodeLists;
+  std::deque<std::vector<bc_elem>> elemLists;
+  std::deque<std::vector<bc_block>> blockLists;
+
+  std::vector<bc_type> types;
+  llvm::DenseMap<void *, bc_id> typeIds;
+  std::vector<bc_record> records;
+  llvm::DenseMap<const RecordDecl *, bc_id> recIds;
+  std::vector<bc_field> fields;
+  llvm::DenseMap<const FieldDecl *, bc_id> fieldIds;
+  std::vector<bc_sig> sigs;
+  llvm::DenseMap<const FunctionDecl *, bc_id> sigIds;
+  std::vector<bc_decl> decls;
+  std::vector<bc_fn> fns;
+  std::vector<unsigned> locRaw{0};
+  llvm::DenseMap<unsigned, bc_loc> locIds;
+  std::vector<unsigned char> locUnchecked;
+  std::vector<std::pair<SourceLocation, SourceLocation>> uncheckedRanges;
+
+  bc_tu tu{};
+
+  TUBuilder(ASTContext &C) : C(C), SM(C.getSourceManager()) {}
+
+  bc_id str(llvm::StringRef s) {
+    auto it = strIds.find(s.str());
+    if (it != strIds.end())
+      return it->second;
+    strStore.push_back(s.str());
+    strs.push_back(strStore.back().c_str());
+    return strIds[s.str()] = (bc_id)strs.size() - 1;
+  }
+
+  bc_list list(std::vector<bc_id> v) {
+    if (v.empty())
+      return {nullptr, 0};
+    lists.push_back(std::move(v));
+    return {lists.back().data(), (uint32_t)lists.back().size()};
+  }
+
+  bc_list strList(const std::vector<std::string> &v) {
+    std::vector<bc_id> r;
+    for (auto &s : v)
+      r.push_back(str(s));
+    return list(std::move(r));
+  }
+
+  bc_loc loc(SourceLocation L) {
+    if (L.isInvalid())
+      return 0;
+    L = SM.getExpansionLoc(L);
+    auto r = locIds.try_emplace(L.getRawEncoding(), (bc_loc)locRaw.size());
+    if (r.second)
+      locRaw.push_back(L.getRawEncoding());
+    return r.first->second;
+  }
+
+  bc_id typeId(QualType T) {
+    if (T.isNull())
+      return -1;
+    auto it = typeIds.find(T.getAsOpaquePtr());
+    if (it != typeIds.end())
+      return it->second;
+    Ann a = readAnn(T);
+    bc_type t{};
+    t.is_ptr = a.isPtr;
+    t.is_array = a.isArray;
+    t.fn_ptr = a.fnPtr;
+    t.pointee_const = a.pointeeConst;
+    t.kind = (uint8_t)a.kind;
+    t.inner_kind = (uint8_t)a.innerKind;
+    t.lt = a.lt.empty() ? -1 : str(a.lt);
+    t.args = strList(a.args);
+    t.rec = -1;
+    t.pointee = -1;
+    bc_id id = (bc_id)types.size();
+    types.push_back(t);
+    typeIds[T.getAsOpaquePtr()] = id;
+    bc_id rec = a.rec ? recId(a.rec) : -1;
+    bc_id pe = typeId(pointeeOf(T));
+    types[id].rec = rec;
+    types[id].pointee = pe;
+    return id;
+  }
+
+  bc_id recId(const RecordDecl *RD) {
+    RD = cast<RecordDecl>(RD->getCanonicalDecl());
+    auto it = recIds.find(RD);
+    if (it != recIds.end())
+      return it->second;
+    bc_id id = (bc_id)records.size();
+    records.push_back(bc_record{});
+    recIds[RD] = id;
+    const RecordDecl *Def = RD->getDefinition();
+    bc_record r{};
+    r.name = str(RD->getName());
+    r.lts = strList(declLifetimes(RD));
+    r.has_def = Def != nullptr;
+    r.is_union = Def && Def->isUnion();
+    std::vector<bc_id> fs;
+    if (Def)
+      for (const FieldDecl *F : Def->fields())
+        fs.push_back(fieldId(F));
+    r.fields = list(std::move(fs));
+    records[id] = r;
+    return id;
+  }
+
+  bc_id fieldId(const FieldDecl *F) {
+    auto it = fieldIds.find(F);
+    if (it != fieldIds.end())
+      return it->second;
+    bc_id id = (bc_id)fields.size();
+    fields.push_back(bc_field{});
+    fieldIds[F] = id;
+    bc_field f{};
+    f.name = str(F->getName());
+    f.loc = loc(F->getLocation());
+    f.rec = recId(F->getParent());
+    f.type = typeId(F->getType());
+    fields[id] = f;
+    return id;
+  }
+
+  static bool sigHasAnn(const FunctionDecl *FD) {
+    Ann r = readAnn(FD->getReturnType());
+    if (r.kind != PK::None || !r.args.empty())
+      return true;
+    for (auto *P : FD->parameters()) {
+      Ann a = readAnn(P->getType());
+      if (a.kind != PK::None || !a.args.empty())
+        return true;
+    }
+    return false;
+  }
+
+  // The signature as the declaration FD sees it: the definition's
+  // annotations if it has any, else the first annotated redeclaration.
+  bc_id sigId(const FunctionDecl *FD) {
+    auto it = sigIds.find(FD);
+    if (it != sigIds.end())
+      return it->second;
+    const FunctionDecl *best = FD;
+    if (const FunctionDecl *Def = FD->getDefinition())
+      if (sigHasAnn(Def))
+        best = Def;
+    if (!sigHasAnn(best))
+      for (const FunctionDecl *R : FD->redecls())
+        if (sigHasAnn(R)) {
+          best = R;
+          break;
+        }
+    bc_sig s{};
+    s.name = str(FD->getNameAsString());
+    s.annotated = sigHasAnn(best);
+    s.variadic = FD->isVariadic();
+    s.mark = hasDeclAnnotation(FD, "bc.region_mark");
+    s.release = hasDeclAnnotation(FD, "bc.region_release");
+    s.ret = typeId(best->getReturnType());
+    std::vector<bc_id> ps;
+    for (auto *P : best->parameters())
+      ps.push_back(typeId(P->getType()));
+    s.params = list(std::move(ps));
+    bc_id id = (bc_id)sigs.size();
+    sigs.push_back(s);
+    sigIds[FD] = id;
+    return id;
+  }
+
+  bool inUnchecked(SourceLocation L) const {
+    if (L.isInvalid())
+      return false;
+    L = SM.getExpansionLoc(L);
+    for (auto &r : uncheckedRanges) {
+      if (SM.getFileID(r.first) != SM.getFileID(L))
+        continue;
+      unsigned o = SM.getFileOffset(L);
+      if (o >= SM.getFileOffset(r.first) && o <= SM.getFileOffset(r.second))
+        return true;
+    }
+    return false;
+  }
+
+  void finish() {
+    locUnchecked.assign(locRaw.size(), 0);
+    if (!uncheckedRanges.empty())
+      for (size_t i = 1; i < locRaw.size(); i++)
+        locUnchecked[i] = inUnchecked(SourceLocation::getFromRawEncoding(locRaw[i]));
+    tu.strs = strs.data();
+    tu.nstrs = strs.size();
+    tu.types = types.data();
+    tu.ntypes = types.size();
+    tu.records = records.data();
+    tu.nrecords = records.size();
+    tu.fields = fields.data();
+    tu.nfields = fields.size();
+    tu.sigs = sigs.data();
+    tu.nsigs = sigs.size();
+    tu.decls = decls.data();
+    tu.ndecls = decls.size();
+    tu.fns = fns.data();
+    tu.nfns = fns.size();
+    tu.loc_unchecked = reinterpret_cast<const bool *>(locUnchecked.data());
+    tu.nlocs = locRaw.size();
+  }
+};
+
+// Lowers one function body.
+class FnLowerer {
+  TUBuilder &T;
+  ASTContext &C;
+  const FunctionDecl *FD;
+  std::unique_ptr<CFG> cfg;
+  std::unique_ptr<ParentMap> PM;
+  llvm::DenseMap<const VarDecl *, bc_id> varIds;
+  std::vector<bc_var> vars;
+  llvm::DenseMap<const Stmt *, bc_id> nodeIds;
+  std::vector<bc_node> nodes;
+
+public:
+  FnLowerer(TUBuilder &T, const FunctionDecl *FD) : T(T), C(T.C), FD(FD) {}
+
+  // Builds the CFG and lowers it; false if clang couldn't build a CFG.
+  bool run(double &cfgTime) {
+    auto t0 = Clock::now();
+    CFG::BuildOptions BO;
+    BO.AddLifetime = true;
+    BO.AddScopes = false;
+    BO.setAllAlwaysAdd();
+    cfg = CFG::buildCFG(FD, FD->getBody(), &C, BO);
+    if (!cfg)
+      return false;
+    PM = std::make_unique<ParentMap>(FD->getBody());
+    cfgTime += since(t0);
+    collectVars();
+    lower();
+    return true;
+  }
+
+private:
+  // Variables are numbered in VarDecl address order: the original checker
+  // iterated std::set<const VarDecl *>, and that order decides which
+  // variable a diagnostic names when several hold the same loan.
+  void collectVars() {
+    struct V : RecursiveASTVisitor<V> {
+      std::vector<const VarDecl *> *out;
+      bool VisitVarDecl(VarDecl *D) {
+        out->push_back(D);
+        return true;
+      }
+      bool VisitDeclRefExpr(DeclRefExpr *E) {
+        if (auto *VD = dyn_cast<VarDecl>(E->getDecl()))
+          out->push_back(VD);
+        return true;
+      }
+    } vis;
+    std::vector<const VarDecl *> all;
+    vis.out = &all;
+    for (auto *P : FD->parameters())
+      all.push_back(P);
+    vis.TraverseStmt(FD->getBody());
+    for (const CFGBlock *B : *cfg)
+      for (const CFGElement &El : *B)
+        if (auto LE = El.getAs<CFGLifetimeEnds>())
+          all.push_back(LE->getVarDecl());
+    std::sort(all.begin(), all.end());
+    all.erase(std::unique(all.begin(), all.end()), all.end());
+    for (const VarDecl *VD : all)
+      addVar(VD);
+  }
+
+  bc_id addVar(const VarDecl *VD) {
+    auto it = varIds.find(VD);
+    if (it != varIds.end())
+      return it->second;
+    bc_var v{};
+    v.name = T.str(VD->getName());
+    v.type = T.typeId(VD->getType());
+    v.loc = T.loc(VD->getLocation());
+    v.param = -1;
+    for (unsigned i = 0; i < FD->getNumParams(); i++)
+      if (FD->getParamDecl(i) == VD)
+        v.param = (bc_id)i;
+    v.local = VD->hasLocalStorage();
+    bc_id id = (bc_id)vars.size();
+    vars.push_back(v);
+    varIds[VD] = id;
+    return id;
+  }
+
+  bc_id sigOf(const FunctionDecl *F) { return T.sigId(F->getFirstDecl()); }
+
+  static uint8_t castKind(CastKind k) {
+    switch (k) {
+    case CK_LValueToRValue: return BC_C_LTOR;
+    case CK_ArrayToPointerDecay: return BC_C_DECAY;
+    case CK_NullToPointer: return BC_C_NULL;
+    case CK_FunctionToPointerDecay: return BC_C_FUNC;
+    case CK_NoOp: return BC_C_NOOP;
+    case CK_LValueBitCast: return BC_C_LBITCAST;
+    case CK_BitCast: return BC_C_BITCAST;
+    case CK_PointerToIntegral: return BC_C_PTRTOINT;
+    case CK_PointerToBoolean: return BC_C_PTRTOBOOL;
+    default: return BC_C_OTHER;
+    }
+  }
+
+  bool isDerefBase(const Expr *E) {
+    const Stmt *P = PM->getParentIgnoreParens(const_cast<Expr *>(E));
+    if (auto *UO = dyn_cast_or_null<UnaryOperator>(P))
+      return UO->getOpcode() == UO_Deref;
+    if (auto *ME = dyn_cast_or_null<MemberExpr>(P))
+      return ME->isArrow();
+    if (auto *AS = dyn_cast_or_null<ArraySubscriptExpr>(P))
+      return AS->getBase()->IgnoreParens() == E;
+    return false;
+  }
+
+  // The call this value is an argument of (through casts and parens).
+  bc_id freeSig(const Expr *E) {
+    const Stmt *P = PM->getParent(E);
+    while (P && (isa<ImplicitCastExpr>(P) || isa<ParenExpr>(P) ||
+                 isa<CStyleCastExpr>(P)))
+      P = PM->getParent(P);
+    if (auto *CE = dyn_cast_or_null<CallExpr>(P))
+      if (auto *F = CE->getDirectCallee())
+        return sigOf(F);
+    return -1;
+  }
+
+  bool discarded(const CallExpr *CE) {
+    const Stmt *P = PM->getParentIgnoreParenImpCasts(const_cast<CallExpr *>(CE));
+    while (P && isa<CStyleCastExpr>(P))
+      P = PM->getParentIgnoreParenImpCasts(const_cast<Stmt *>(P));
+    return !P || isa<CompoundStmt>(P) || isa<IfStmt>(P) || isa<WhileStmt>(P) ||
+           isa<ForStmt>(P) || isa<DoStmt>(P) || isa<SwitchStmt>(P) ||
+           isa<CaseStmt>(P) || isa<DefaultStmt>(P) || isa<LabelStmt>(P) ||
+           (isa<CastExpr>(P) && cast<CastExpr>(P)->getType()->isVoidType());
+  }
+
+  bc_id newNode(const Stmt *S, uint8_t kind) {
+    bc_id id = (bc_id)nodes.size();
+    bc_node n{};
+    n.kind = kind;
+    n.type = -1;
+    n.a = n.b = n.var = n.field = n.sig = n.free_sig = -1;
+    n.loc = T.loc(S->getBeginLoc());
+    nodes.push_back(n);
+    nodeIds[S] = id;
+    return id;
+  }
+
+  bc_id node(const Expr *E) {
+    if (!E)
+      return -1;
+    E = E->IgnoreParens();
+    auto it = nodeIds.find(E);
+    if (it != nodeIds.end())
+      return it->second;
+    bc_id id = newNode(E, BC_N_OTHER);
+    uint8_t flags = 0;
+    if (E->isNullPointerConstant(C, Expr::NPC_ValueDependentIsNotNull))
+      flags |= BC_F_NPC;
+    if (E->getType()->isIntegerType())
+      flags |= BC_F_INT;
+    if (E->getType()->isPointerType())
+      flags |= BC_F_PTR;
+    bc_id type = T.typeId(E->getType());
+    uint8_t kind = BC_N_OTHER, op = 0;
+    bc_id a = -1, b = -1, var = -1, field = -1, sig = -1, fsig = -1;
+    bc_list lst{nullptr, 0};
+
+    if (auto *DRE = dyn_cast<DeclRefExpr>(E)) {
+      if (auto *VD = dyn_cast<VarDecl>(DRE->getDecl())) {
+        kind = BC_N_VAR;
+        var = addVar(VD);
+        const Stmt *P = PM->getParentIgnoreParens(const_cast<DeclRefExpr *>(DRE));
+        if (auto *BO = dyn_cast_or_null<BinaryOperator>(P))
+          if (BO->getOpcode() == BO_Assign && BO->getLHS()->IgnoreParens() == DRE)
+            flags |= BC_F_ASSIGN_LHS;
+      }
+    } else if (auto *ME = dyn_cast<MemberExpr>(E)) {
+      kind = BC_N_MEMBER;
+      op = ME->isArrow();
+      a = node(ME->getBase());
+      if (auto *F = dyn_cast<FieldDecl>(ME->getMemberDecl()))
+        field = T.fieldId(F);
+    } else if (auto *UO = dyn_cast<UnaryOperator>(E)) {
+      kind = BC_N_UNARY;
+      switch (UO->getOpcode()) {
+      case UO_AddrOf: op = BC_U_ADDR; break;
+      case UO_Deref: op = BC_U_DEREF; break;
+      case UO_PreInc: case UO_PreDec: case UO_PostInc: case UO_PostDec:
+        op = BC_U_INCDEC; break;
+      default: op = BC_U_OTHER;
+      }
+      a = node(UO->getSubExpr());
+    } else if (auto *AS = dyn_cast<ArraySubscriptExpr>(E)) {
+      kind = BC_N_INDEX;
+      a = node(AS->getBase());
+      node(AS->getIdx());
+    } else if (auto *CE = dyn_cast<CastExpr>(E)) {
+      kind = isa<ImplicitCastExpr>(CE) ? BC_N_ICAST : BC_N_ECAST;
+      op = castKind(CE->getCastKind());
+      a = node(CE->getSubExpr());
+      if (kind == BC_N_ICAST && op == BC_C_LTOR) {
+        if (isDerefBase(E))
+          flags |= BC_F_DEREF_BASE;
+        fsig = freeSig(E);
+      }
+    } else if (auto *BO = dyn_cast<BinaryOperator>(E)) {
+      kind = BC_N_BINARY;
+      if (BO->getOpcode() == BO_Assign)
+        op = BC_B_ASSIGN;
+      else if (BO->isCompoundAssignmentOp())
+        op = BC_B_COMPOUND;
+      else if (BO->getOpcode() == BO_Comma)
+        op = BC_B_COMMA;
+      else if (BO->isAdditiveOp())
+        op = BC_B_ADDITIVE;
+      else if (BO->getOpcode() == BO_EQ)
+        op = BC_B_EQ;
+      else if (BO->getOpcode() == BO_NE)
+        op = BC_B_NE;
+      a = node(BO->getLHS());
+      b = node(BO->getRHS());
+    } else if (auto *CO = dyn_cast<AbstractConditionalOperator>(E)) {
+      kind = BC_N_COND;
+      a = node(CO->getTrueExpr());
+      b = node(CO->getFalseExpr());
+    } else if (auto *CE = dyn_cast<CallExpr>(E)) {
+      kind = BC_N_CALL;
+      if (auto *F = CE->getDirectCallee())
+        sig = sigOf(F);
+      // (argument node, where the argument begins as written)
+      std::vector<bc_id> args;
+      for (unsigned i = 0; i < CE->getNumArgs(); i++) {
+        args.push_back(node(CE->getArg(i)));
+        args.push_back((bc_id)T.loc(CE->getArg(i)->getBeginLoc()));
+      }
+      lst = T.list(std::move(args));
+      if (discarded(CE))
+        flags |= BC_F_DISCARDED;
+    } else if (isa<StringLiteral>(E)) {
+      kind = BC_N_STRING;
+    } else if (auto *IL = dyn_cast<InitListExpr>(E)) {
+      kind = BC_N_INITLIST;
+      std::vector<bc_id> inits;
+      for (unsigned i = 0; i < IL->getNumInits(); i++)
+        inits.push_back(node(IL->getInit(i)));
+      lst = T.list(std::move(inits));
+    } else if (auto *CL = dyn_cast<CompoundLiteralExpr>(E)) {
+      kind = BC_N_COMPLIT;
+      a = node(CL->getInitializer());
+    } else if (isa<IntegerLiteral>(E) || isa<CharacterLiteral>(E) ||
+               isa<FloatingLiteral>(E) || isa<UnaryExprOrTypeTraitExpr>(E)) {
+      kind = BC_N_SCALAR;
+    } else if (isa<ImplicitValueInitExpr>(E)) {
+      kind = BC_N_IMPLICIT;
+    } else if (auto *FE = dyn_cast<FullExpr>(E)) {
+      kind = BC_N_FULL;
+      a = node(FE->getSubExpr());
+    }
+    bc_node &n = nodes[id];
+    n.kind = kind;
+    n.op = op;
+    n.flags = flags;
+    n.type = type;
+    n.a = a;
+    n.b = b;
+    n.var = var;
+    n.field = field;
+    n.sig = sig;
+    n.free_sig = fsig;
+    n.list = lst;
+    return id;
+  }
+
+  bc_id declNode(const DeclStmt *DS) {
+    auto it = nodeIds.find(DS);
+    if (it != nodeIds.end())
+      return it->second;
+    bc_id id = newNode(DS, BC_N_DECL);
+    std::vector<bc_id> l;
+    for (const Decl *Dl : DS->decls()) {
+      auto *VD = dyn_cast<VarDecl>(Dl);
+      if (!VD || !VD->hasLocalStorage())
+        continue;
+      l.push_back(addVar(VD));
+      l.push_back(node(VD->getInit()));
+    }
+    bc_id single = -1;
+    if (DS->isSingleDecl())
+      if (auto *VD = dyn_cast<VarDecl>(DS->getSingleDecl()))
+        single = addVar(VD);
+    nodes[id].list = T.list(std::move(l));
+    nodes[id].var = single;
+    return id;
+  }
+
+  bc_id returnNode(const ReturnStmt *RS) {
+    auto it = nodeIds.find(RS);
+    if (it != nodeIds.end())
+      return it->second;
+    bc_id id = newNode(RS, BC_N_RETURN);
+    bc_id v = node(RS->getRetValue());
+    nodes[id].a = v;
+    return id;
+  }
+
+  // A branch on `p`, `!p`, `p == NULL`, `NULL != p`, ...: which pointer,
+  // and whether it is null when the condition is true.
+  void nullTest(const CFGBlock *B, bc_block &out) {
+    out.null_node = -1;
+    if (B->succ_size() != 2)
+      return;
+    const Stmt *Tm = B->getTerminatorStmt();
+    if (!Tm || isa<SwitchStmt>(Tm))
+      return;
+    const Expr *Cd = dyn_cast_or_null<Expr>(B->getTerminatorCondition(false));
+    if (!Cd)
+      return;
+    Cd = Cd->IgnoreParenImpCasts();
+    bool neg = false;
+    while (auto *UO = dyn_cast<UnaryOperator>(Cd)) {
+      if (UO->getOpcode() != UO_LNot)
+        break;
+      neg = !neg;
+      Cd = UO->getSubExpr()->IgnoreParenImpCasts();
+    }
+    bool nullIfTrue = false;
+    const Expr *X = Cd;
+    if (auto *BO = dyn_cast<BinaryOperator>(Cd)) {
+      if (BO->getOpcode() != BO_EQ && BO->getOpcode() != BO_NE)
+        return;
+      const Expr *l = BO->getLHS(), *r = BO->getRHS();
+      if (r->isNullPointerConstant(C, Expr::NPC_ValueDependentIsNotNull))
+        X = l;
+      else if (l->isNullPointerConstant(C, Expr::NPC_ValueDependentIsNotNull))
+        X = r;
+      else
+        return;
+      nullIfTrue = BO->getOpcode() == BO_EQ;
+      X = X->IgnoreParenImpCasts();
+    }
+    if (!X->getType()->isPointerType())
+      return;
+    out.null_node = node(X);
+    out.null_when_true = nullIfTrue != neg;
+  }
+
+  void lower() {
+    unsigned nb = cfg->getNumBlockIDs();
+    std::vector<bc_block> blocks(nb);
+    for (const CFGBlock *B : *cfg) {
+      bc_block &bb = blocks[B->getBlockID()];
+      std::vector<bc_elem> elems;
+      bool sawStmt = false;
+      for (const CFGElement &El : *B) {
+        if (auto LE = El.getAs<CFGLifetimeEnds>()) {
+          const VarDecl *V = LE->getVarDecl();
+          const Stmt *trig = LE->getTriggerStmt();
+          SourceLocation L = trig ? trig->getBeginLoc() : V->getLocation();
+          if (auto *CS = dyn_cast_or_null<CompoundStmt>(trig))
+            L = CS->getRBracLoc();
+          bc_elem e{};
+          e.kind = BC_E_END;
+          e.triggered = trig != nullptr;
+          e.node = -1;
+          e.var = addVar(V);
+          e.loc = T.loc(L);
+          elems.push_back(e);
+          continue;
+        }
+        auto CS = El.getAs<CFGStmt>();
+        if (!CS)
+          continue;
+        const Stmt *S = CS->getStmt();
+        if (!sawStmt)
+          bb.first_loc = T.loc(S->getBeginLoc());
+        sawStmt = true;
+        bc_id n = -1;
+        if (auto *DS = dyn_cast<DeclStmt>(S))
+          n = declNode(DS);
+        else if (auto *RS = dyn_cast<ReturnStmt>(S))
+          n = returnNode(RS);
+        else if (auto *E = dyn_cast<Expr>(S)) {
+          if (E->IgnoreParens() != E)
+            continue; // a paren: nothing of its own
+          n = node(E);
+        } else
+          continue;
+        bc_elem e{};
+        e.kind = BC_E_STMT;
+        e.node = n;
+        e.var = -1;
+        e.loc = nodes[n].loc;
+        elems.push_back(e);
+      }
+      T.elemLists.push_back(std::move(elems));
+      bb.elems = T.elemLists.back().data();
+      bb.nelems = T.elemLists.back().size();
+      std::vector<bc_id> succs, preds;
+      for (const CFGBlock *S : B->succs())
+        succs.push_back(S ? (bc_id)S->getBlockID() : -1);
+      for (const CFGBlock *P : B->preds())
+        preds.push_back(P ? (bc_id)P->getBlockID() : -1);
+      bb.succs = T.list(std::move(succs));
+      bb.preds = T.list(std::move(preds));
+      if (const Stmt *Tm = B->getTerminatorStmt())
+        bb.term_loc = T.loc(Tm->getBeginLoc());
+      bb.no_return = B->hasNoReturnElement();
+      nullTest(B, bb);
+    }
+    bc_fn f{};
+    f.name = T.str(FD->getName());
+    f.sig = sigOf(FD);
+    if (auto *CS = dyn_cast<CompoundStmt>(FD->getBody()))
+      f.rbrace = T.loc(CS->getRBracLoc());
+    std::vector<bc_id> ps;
+    for (auto *P : FD->parameters())
+      ps.push_back(addVar(P));
+    f.params = T.list(std::move(ps));
+    T.varLists.push_back(std::move(vars));
+    f.vars = T.varLists.back().data();
+    f.nvars = T.varLists.back().size();
+    T.nodeLists.push_back(std::move(nodes));
+    f.nodes = T.nodeLists.back().data();
+    f.nnodes = T.nodeLists.back().size();
+    T.blockLists.push_back(std::move(blocks));
+    f.blocks = T.blockLists.back().data();
+    f.nblocks = T.blockLists.back().size();
+    f.entry = cfg->getEntry().getBlockID();
+    f.exit = cfg->getExit().getBlockID();
+    T.fns.push_back(f);
+  }
+};
+
+struct EmitCtx {
+  DiagnosticsEngine &DE;
+  TUBuilder &T;
+  unsigned ids[BC_D_Count];
+};
+
+extern "C" void emitDiag(void *ctx, int kind, bc_loc loc, int nargs,
+                         const char *a0, const char *a1) {
+  auto *E = static_cast<EmitCtx *>(ctx);
+  SourceLocation L = SourceLocation::getFromRawEncoding(E->T.locRaw[loc]);
+  auto DB = E->DE.Report(L, E->ids[kind]);
+  if (nargs > 0)
+    DB << std::string(a0);
+  if (nargs > 1)
+    DB << std::string(a1);
+}
+
+class Consumer : public ASTConsumer {
+  std::shared_ptr<PragmaInfo> PI;
+  Options opts;
+
+public:
+  Consumer(std::shared_ptr<PragmaInfo> PI, Options o) : PI(std::move(PI)), opts(o) {}
+
+  void HandleTranslationUnit(ASTContext &C) override {
+    SourceManager &SM = C.getSourceManager();
+    if (C.getDiagnostics().hasErrorOccurred())
+      return; // don't pile borrow errors on top of compile errors
+    if (PI->checkedFiles.empty()) {
+      unsigned id = C.getDiagnostics().getCustomDiagID(
+          DiagnosticsEngine::Warning,
+          "no '#pragma bc checked' in this translation unit; nothing checked");
+      C.getDiagnostics().Report(SM.getLocForStartOfFile(SM.getMainFileID()), id);
+      return;
+    }
+    auto t0 = Clock::now();
+    TUBuilder T(C);
+
+    auto isChecked = [&](SourceLocation L) {
+      if (L.isInvalid())
+        return false;
+      return PI->checkedFiles.count(SM.getFileID(SM.getExpansionLoc(L))) > 0;
+    };
+
+    struct V : RecursiveASTVisitor<V> {
+      std::function<void(Decl *)> onDecl;
+      std::function<void(CompoundStmt *)> onCompound;
+      bool VisitDecl(Decl *D) {
+        onDecl(D);
+        return true;
+      }
+      bool VisitCompoundStmt(CompoundStmt *CS) {
+        onCompound(CS);
+        return true;
+      }
+    } vis;
+
+    std::vector<const FunctionDecl *> fns;
+    vis.onCompound = [&](CompoundStmt *CS) {
+      SourceLocation lb = SM.getExpansionLoc(CS->getLBracLoc());
+      if (!isChecked(lb))
+        return;
+      for (SourceLocation U : PI->uncheckedLocs) {
+        if (SM.getFileID(U) != SM.getFileID(lb))
+          continue;
+        unsigned uo = SM.getFileOffset(U), lo = SM.getFileOffset(lb);
+        if (uo >= lo)
+          continue;
+        const char *p = SM.getCharacterData(U);
+        if (strncmp(p, "unchecked", 9) != 0)
+          continue;
+        bool ws = true;
+        for (unsigned k = uo + 9; k < lo; k++)
+          if (!isspace((unsigned char)p[k - uo]))
+            ws = false;
+        if (ws)
+          T.uncheckedRanges.push_back({lb, SM.getExpansionLoc(CS->getRBracLoc())});
+      }
+    };
+    vis.onDecl = [&](Decl *Dl) {
+      if (!isChecked(Dl->getLocation()))
+        return;
+      if (auto *F = dyn_cast<FunctionDecl>(Dl)) {
+        bc_decl d{};
+        d.kind = BC_DECL_FUNC;
+        d.name = T.str(F->getNameAsString());
+        d.loc = T.loc(F->getLocation());
+        d.type = T.typeId(F->getReturnType());
+        d.sig = T.sigId(F);
+        d.rec = -1;
+        d.is_main = F->isMain();
+        d.lts = T.strList(declLifetimes(F));
+        std::vector<bc_param> ps;
+        for (auto *P : F->parameters())
+          ps.push_back(bc_param{T.str(P->getNameAsString()), T.typeId(P->getType()),
+                                T.loc(P->getLocation())});
+        T.paramLists.push_back(std::move(ps));
+        d.params = T.paramLists.back().data();
+        d.nparams = T.paramLists.back().size();
+        T.decls.push_back(d);
+        if (F->doesThisDeclarationHaveABody())
+          fns.push_back(F);
+        return;
+      }
+      if (auto *RD = dyn_cast<RecordDecl>(Dl)) {
+        if (RD->isThisDeclarationADefinition()) {
+          bc_decl d{};
+          d.kind = BC_DECL_RECORD;
+          d.name = T.str(RD->getName());
+          d.loc = T.loc(RD->getLocation());
+          d.type = d.sig = -1;
+          d.rec = T.recId(RD);
+          T.decls.push_back(d);
+        }
+        return;
+      }
+      if (auto *VD = dyn_cast<VarDecl>(Dl)) {
+        if (isa<ParmVarDecl>(VD) || VD->hasLocalStorage())
+          return;
+        bc_decl d{};
+        d.kind = BC_DECL_GLOBAL;
+        d.name = T.str(VD->getNameAsString());
+        d.loc = T.loc(VD->getLocation());
+        d.type = T.typeId(VD->getType());
+        d.sig = d.rec = -1;
+        T.decls.push_back(d);
+      }
+    };
+    vis.TraverseDecl(C.getTranslationUnitDecl());
+
+    double cfgTime = 0;
+    for (const FunctionDecl *F : fns) {
+      FnLowerer L(T, F);
+      L.run(cfgTime);
+    }
+    T.finish();
+    double lowerTime = since(t0);
+
+    if (opts.dumpIR) {
+      fflush(stdout);
+      bc_dump_ir(&T.tu);
+      fflush(stdout);
+      return;
+    }
+
+    EmitCtx E{C.getDiagnostics(), T, {}};
+    for (int i = 0; i < BC_D_Count; i++)
+      E.ids[i] = C.getDiagnostics().getDiagnosticIDs()->getCustomDiagID(
+          (DiagnosticIDs::Level)kDiags[i].level, kDiags[i].text);
+    bc_options o{};
+    o.emit = emitDiag;
+    o.ctx = &E;
+    o.debug = opts.debug;
+    o.profile = opts.profile;
+    if (opts.profile)
+      llvm::errs() << llvm::format("bc-check frontend: cfg build %.3fs, lowering %.3fs\n",
+                                   cfgTime, lowerTime - cfgTime);
+    bc_check(&T.tu, &o);
+  }
+};
+
+} // namespace
+
+std::unique_ptr<ASTConsumer> makeLoweringConsumer(CompilerInstance &CI,
+                                                  std::shared_ptr<PragmaInfo> PI,
+                                                  Options opts) {
+  return std::make_unique<Consumer>(std::move(PI), opts);
+}
+
+} // namespace bc

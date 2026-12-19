@@ -1,0 +1,135 @@
+// Shared definitions of the checker core (C). See bcir.h for the IR.
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "arena.h"
+#include "bcir.h"
+#include "borrow.h"
+#ifdef __BORROWCK__
+#pragma bc checked
+#endif
+
+// ---------------------------------------------------------------------------
+// Sets of small integers (loan ids, region ids, variables): sorted and
+// immutable once built, so values and states can share them. NULL is the
+// empty set.
+
+struct iset {
+  uint32_t n;
+  int32_t v[];
+};
+
+bool iset_has(const struct iset *ref(_) s, int32_t x);
+bool iset_eq(const struct iset *ref(_) a, const struct iset *ref(_) b);
+uint32_t iset_size(const struct iset *ref(_) s);
+lifetimes(r) const struct iset *ref(r) iset_one(const struct arena *ref(r) A, int32_t x);
+lifetimes(r) const struct iset *ref(r) iset_add(const struct arena *ref(r) A,
+                                               const struct iset *ref(r) s, int32_t x);
+lifetimes(r) const struct iset *ref(r) iset_union(const struct arena *ref(r) A,
+                                                 const struct iset *ref(r) a,
+                                                 const struct iset *ref(r) b);
+
+// A growable array of ints.
+struct lifetimes(r) ivec {
+  int32_t *mut(r) v;
+  uint32_t n, cap;
+};
+
+lifetimes(r) void ivec_reserve(const struct arena *ref(r) A, struct LT(ivec, r) *mut(_) v,
+                               uint32_t need);
+lifetimes(r) void ivec_push(const struct arena *ref(r) A, struct LT(ivec, r) *mut(_) v,
+                            int32_t x);
+
+// ---------------------------------------------------------------------------
+// What the annotations say about a type (bc_type, unpacked).
+
+struct ann {
+  bool is_ptr, is_array, fn_ptr, pointee_const;
+  uint8_t kind, inner_kind;
+  bc_id lt;  // lifetime name; see the LT_ constants
+  bc_id rec; // struct, -1 if none
+  struct bc_list args;
+};
+
+// Lifetime names are string ids of the IR, or one of these.
+enum {
+  LT_NONE = -1,   // not a borrow
+  LT_FAILED = -2, // elision failed ("?")
+  // elided input lifetimes: LT_ELIDED - (param * 4096 + arg + 1); all print "_"
+  LT_ELIDED = -3,
+};
+
+static inline bool ann_borrow(const struct ann *ref(_) a) {
+  return a->is_ptr && (a->kind == BC_PK_REF || a->kind == BC_PK_MUT);
+}
+static inline bool ann_own(const struct ann *ref(_) a) {
+  return a->is_ptr && a->kind == BC_PK_OWN;
+}
+
+// ---------------------------------------------------------------------------
+// Function signatures, resolved: builtins and lifetime elision applied.
+
+enum builtin { B_NONE, B_ALLOC, B_OWNRET, B_FREE, B_REALLOC };
+
+// A list of lifetime names the core made up (resolved elisions).
+struct lifetimes(r) idlist {
+  const bc_id *ref(r) v;
+  uint32_t n;
+};
+
+struct lifetimes(r) sig {
+  bc_id name;
+  uint32_t np;
+  struct ann *mut(r) params;
+  bc_id *mut(r) plt;               // resolved lifetime of each borrowed parameter
+  struct LT(idlist, r) *mut(r) pargs; // resolved struct lifetime arguments
+  struct ann ret;
+  bc_id rlt;
+  struct LT(idlist, r) rargs;
+  bool variadic, mark, release, elision_failed;
+  uint8_t builtin;
+};
+
+// ---------------------------------------------------------------------------
+// Diagnostics: deduplicated by (location, kind), suppressed inside
+// unchecked blocks; notes attach to the last error.
+
+struct diags {
+  bc_emit_fn emit;
+  void *ref(static) ctx;
+  const bool *ref(static) quiet; // by location: inside unchecked { }
+  uint64_t *own seen;                // open addressing, 0 = empty
+  uint32_t nseen, cap;
+  bool last;
+  int errors;
+};
+
+bool diag_unchecked(const struct diags *ref(_) D, bc_loc loc);
+bool diag_error(struct diags *mut(_) D, bc_loc loc, int kind, int nargs,
+                const char *ref(_) a0, const char *ref(_) a1);
+void diag_note(struct diags *mut(_) D, bc_loc loc, int kind, int nargs,
+               const char *ref(_) a0, const char *ref(_) a1);
+
+// ---------------------------------------------------------------------------
+// The translation unit being checked.
+
+struct lifetimes(r) tuctx {
+  const struct bc_tu *ref(r) tu;
+  struct LT(sig, r) *mut(r) sigs; // by bc_sig id
+  bc_id s_static, s_region, s_under;    // string ids of "static", "region", "_"
+  bool debug, profile;
+};
+
+lifetimes(r) struct ann ann_of(const struct LT(tuctx, r) *ref(_) T, bc_id type);
+lifetimes(r) const char *ref(r) lt_name(const struct LT(tuctx, r) *ref(_) T, bc_id lt);
+
+// Analyse one function body (analyze.c).
+lifetimes(r) void analyze_fn(const struct arena *ref(_) A, const struct LT(tuctx, r) *ref(_) T,
+                             struct diags *mut(_) D, const struct bc_fn *ref(r) fn);
+
+// Profile counters (--profile).
+enum { P_LIVE, P_FIX, P_REPORT, P_JOIN, P_TRANSFER, P_SCOPE, P_DECLS, P_COUNT };
+void prof_add(int k, double seconds);
+double prof_now(void);
