@@ -585,6 +585,7 @@ class FunctionAnalyzer {
 
   // Per-element context during transfer.
   bool reporting = false;
+  bool reportedMismatch = false;
   const LiveSet *liveAfter = nullptr;
   const VarDecl *defVar = nullptr;
 
@@ -1349,7 +1350,7 @@ private:
       v.marks = S.marks[P.root];
       v.innerOwner = P.root;
     } else {
-      v.outer = S.inner[P.root];
+      v.outer = fieldLoans(S, P, a);
       v.inner = S.inner[P.root];
       v.innerOwner = P.root;
       // A mut pointer read through a borrow is a reborrow and can't outlive
@@ -1358,7 +1359,38 @@ private:
           isBorrowVar(P.root))
         unionInto(v.outer, S.outer[P.root]);
     }
+    if (!a.isPtr && !a.rec && !a.isArray) {
+      v.outer.clear(); // plain scalars carry no loans
+      v.inner.clear();
+    }
     return v;
+  }
+
+  // Loans a borrow field read out of a struct may carry. Parameter loans
+  // carry a lifetime name; keep only those that match the lifetime the
+  // struct instance gives this field.
+  LoanSet fieldLoans(const State &S, const Place &P, const Ann &a) {
+    LoanSet all;
+    auto it = S.inner.find(P.root);
+    if (it != S.inner.end())
+      all = it->second;
+    if (!a.isBorrow() || P.proj.back().k != Proj::Field)
+      return all;
+    const FieldDecl *F = P.proj.back().fd;
+    auto declared = declLifetimes(F->getParent());
+    auto k = std::find(declared.begin(), declared.end(), a.lt);
+    if (k == declared.end())
+      return all;
+    Ann inst = readAnn(typeAt(P, P.proj.size() - 1));
+    size_t idx = k - declared.begin();
+    if (idx >= inst.args.size() || inst.args[idx] == "_")
+      return all;
+    const std::string &want = inst.args[idx];
+    LoanSet r;
+    for (int l : all)
+      if (!loans[l].param || loans[l].lt == want)
+        r.insert(l);
+    return r;
   }
 
   // Store a value into place P (already checked).
@@ -1381,7 +1413,7 @@ private:
     LoanSet outer;
     if (a.isBorrow())
       outer = flowBorrow(S, v, a.kind == PK::Mut, site);
-    else if (!a.isOwn())
+    else if (!a.isOwn() && (a.isPtr || a.rec || a.isArray))
       outer = v.outer;
     if (P.proj.empty() && !a.isArray) {
       S.outer[P.root] = outer;
@@ -2072,7 +2104,8 @@ private:
       State S = inOf(B, &mismatch);
       if (!S.reached)
         continue;
-      if (mismatch && B != &cfg->getExit()) {
+      if (mismatch && B != &cfg->getExit() && !reportedMismatch) {
+        reportedMismatch = true;
         SourceLocation L;
         for (const CFGElement &El : *B)
           if (auto CS = El.getAs<CFGStmt>()) {
