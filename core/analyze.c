@@ -2608,6 +2608,10 @@ lifetimes(r) static void init_list(struct LT(fa, r) *F, struct LT(state, r) *S,
     } else {
       if (struct_owns(F, &fa))
         move_struct(F, S, &x, fp, fa.rec, loc);
+      // an unannotated pointer field (a system struct's) borrows what it
+      // is given, as when assigned (store)
+      if (fa.is_ptr && fa.kind == LENDLE_PK_NONE && !fa.fn_ptr && !fa.is_array && !x.own_temp)
+        lunion(F, &S->inner, root, flow_borrow(F, S, &x, false, site, loc, NULL));
       lunion(F, &S->inner, root, x.inner);
     }
   }
@@ -3094,9 +3098,20 @@ lifetimes(r) static void return_stmt(struct LT(fa, r) *F, struct LT(state, r) *S
   }
   if (struct_owns(F, &r))
     move_struct(F, S, &v, -1, r.rec, n->loc);
+  const struct iset *ls = iset_union(F->A, v.inner, v.outer);
   if (self->rargs.n) {
-    const struct iset *ls = iset_union(F->A, v.inner, v.outer);
     check_return_loans(F, ls, self->rargs.v, self->rargs.n, n->loc, true);
+  } else if (r.rec >= 0 && !r.is_ptr && !r.is_array) {
+    // a struct with no lifetimes (a system struct's unannotated pointers)
+    // can't take this function's locals out with it
+    const struct iset *locals = NULL;
+    for (uint32_t k = 0; k < iset_size(ls); k++) {
+      struct loan L = F->loans[ls->v[k]];
+      if (L.param < 0 && L.region < 0 && L.place >= 0 && !is_param(F, p_root(F, L.place)) &&
+          !p_has_deref(F, L.place))
+        locals = iset_add(F->A, locals, ls->v[k]);
+    }
+    check_return_loans(F, locals, NULL, 0, n->loc, true);
   }
 }
 
