@@ -580,6 +580,20 @@ private:
     return id;
   }
 
+  // The variable standing for a compound literal (after every VarDecl, so
+  // the numbering of real variables doesn't change).
+  lendle_id addTempVar(const CompoundLiteralExpr *CL) {
+    lendle_var v{};
+    v.name = T.str("compound literal");
+    v.type = T.typeId(CL->getType());
+    v.loc = T.loc(CL->getBeginLoc());
+    v.param = -1;
+    v.local = true;
+    lendle_id id = (lendle_id)vars.size();
+    vars.push_back(v);
+    return id;
+  }
+
   lendle_id sigOf(const FunctionDecl *F) { return T.sigId(F->getFirstDecl()); }
 
   static uint8_t castKind(CastKind k) {
@@ -744,6 +758,11 @@ private:
     } else if (auto *CL = dyn_cast<CompoundLiteralExpr>(E)) {
       kind = LENDLE_N_COMPLIT;
       a = node(CL->getInitializer());
+      // A block-scope compound literal is an unnamed local object: give it
+      // a variable of its own, so it is a place (it can be borrowed, and
+      // its owned fields move out of it).
+      if (!CL->isFileScope())
+        var = addTempVar(CL);
     } else if (isa<IntegerLiteral>(E) || isa<CharacterLiteral>(E) ||
                isa<FloatingLiteral>(E) || isa<UnaryExprOrTypeTraitExpr>(E)) {
       kind = LENDLE_N_SCALAR;

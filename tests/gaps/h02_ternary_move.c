@@ -10,8 +10,8 @@ void free_one(int c) {
   char *p = strdup("p");
   char *q = strdup("q");
   free(c ? p : q);
-  free(p); // double free when c // known-gap: double free of 'p'
-  free(q); // double free when !c // known-gap: double free of 'q'
+  free(p); // double free when c // expect-error: double free of 'p'
+  free(q); // double free when !c // expect-error: double free of 'q'
 }
 
 // (b) conditional transfer into a second owner
@@ -19,7 +19,7 @@ void maybe_transfer(int c) {
   char *p = strdup("p");
   char *own taken = c ? p : NULL;
   free(taken);
-  free(p); // double free when c // known-gap: double free of 'p'
+  free(p); // double free when c // expect-error: use of moved value 'p'
 }
 
 // (c) the same through an own parameter
@@ -27,6 +27,6 @@ void maybe_sink(int c) {
   char *p = strdup("p");
   char *q = strdup("q");
   sink(c ? p : q);
-  sink(p); // known-gap: use of moved value 'p'
-  sink(q); // known-gap: use of moved value 'q'
+  sink(p); // expect-error: use of moved value 'p'
+  sink(q); // expect-error: use of moved value 'q'
 }

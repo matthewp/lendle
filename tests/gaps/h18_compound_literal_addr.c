@@ -12,7 +12,7 @@ struct pt {
 // (a) returned (clang itself warns here; lendle is silent)
 const struct pt *origin(const struct pt *unused) {
   (void)unused;
-  return &(struct pt){0, 0}; // known-gap: returning a reference to local variable 'compound literal'
+  return &(struct pt){0, 0}; // expect-error: returning a reference to local variable 'compound literal'
 }
 
 // (b) kept after its block ends

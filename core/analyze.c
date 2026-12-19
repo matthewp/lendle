@@ -104,6 +104,7 @@ struct lifetimes(r) absval {
   bool derived;   // pointer arithmetic on the place's value
   bool own_temp;  // owned pointer from a call, not held anywhere
   bool fresh;     // ...from an allocator
+  bool own_struct; // struct value from a call: its owned fields hold values
   uint8_t bits;
   int32_t place, addr;
   struct ann ann;
@@ -112,6 +113,7 @@ struct lifetimes(r) absval {
   const struct iset *ref(r) marks;
   int32_t inner_owner;
   lendle_id callee;
+  int32_t arm_a, arm_b; // c ? a : b: the arms' nodes (each is moved/borrowed), else -1
 };
 
 enum { A_READ, A_READSHALLOW, A_WRITE, A_ASSIGN, A_MOVE, A_FREE, A_BORROWSHARED, A_BORROWMUT };
@@ -887,6 +889,7 @@ lifetimes(r) static struct LT(absval, r) av_unknown(void) {
   v.ann.rec = -1;
   v.inner_owner = -1;
   v.callee = CALLEE_NONE;
+  v.arm_a = v.arm_b = -1;
   return v;
 }
 
@@ -918,6 +921,8 @@ lifetimes(r) static int32_t place_of(struct LT(fa, r) *F, int32_t e) {
     const struct lendle_var *vars = F->vars;
     return vars[n->var].local ? n->var : -1;
   }
+  if (n->kind == LENDLE_N_COMPLIT)
+    return n->var; // its hidden variable (-1 at file scope)
   if (n->kind == LENDLE_N_MEMBER) {
     if (n->field < 0)
       return -1;
@@ -1429,10 +1434,24 @@ lifetimes(r) static void do_move(struct LT(fa, r) *F, struct LT(state, r) *S,
   set_own(F, S, p, nb, loc);
 }
 
+// The value of arm `e` of a ?: whose value is v.
+lifetimes(r) static struct LT(absval, r) arm_val(const struct LT(fa, r) *F,
+                                                 const struct LT(absval, r) *v, int32_t e) {
+  struct LT(absval, r) x = val(F, e);
+  x.derived = x.derived || v->derived;
+  return x;
+}
+
 // A value flows into an owned destination. Returns the new ownership bits.
 lifetimes(r) static uint8_t flow_own(struct LT(fa, r) *F, struct LT(state, r) *S,
                                      const struct LT(absval, r) *v, struct dest d,
                                      lendle_loc loc) {
+  if (v->arm_a >= 0) {
+    // c ? p : q moves both p and q
+    struct LT(absval, r) x = arm_val(F, v, v->arm_a);
+    struct LT(absval, r) y = arm_val(F, v, v->arm_b);
+    return (uint8_t)(flow_own(F, S, &x, d, loc) | flow_own(F, S, &y, d, loc));
+  }
   if (v->k == V_NULL)
     return NUL;
   if (v->has_place && ann_own(&v->ann) && !v->derived) {
@@ -1454,6 +1473,23 @@ lifetimes(r) static uint8_t flow_own(struct LT(fa, r) *F, struct LT(state, r) *S
     return INIT;
   }
   return UNKNOWN;
+}
+
+// free(v): frees the place v was read from (both arms of a ?:).
+lifetimes(r) static void free_value(struct LT(fa, r) *F, struct LT(state, r) *S,
+                                    const struct LT(absval, r) *v, struct dest d,
+                                    lendle_loc loc, lendle_loc aloc) {
+  if (v->arm_a >= 0 && !v->derived) {
+    struct LT(absval, r) x = arm_val(F, v, v->arm_a);
+    struct LT(absval, r) y = arm_val(F, v, v->arm_b);
+    free_value(F, S, &x, d, loc, aloc);
+    free_value(F, S, &y, d, loc, aloc);
+    return;
+  }
+  if (v->has_place && ann_own(&v->ann))
+    do_move(F, S, v->place, loc, true);
+  else if (v->k != V_NULL && !v->own_temp)
+    flow_own(F, S, v, d, aloc);
 }
 
 lifetimes(r) static void borrow_at(struct LT(fa, r) *F, struct LT(state, r) *S,
@@ -1480,6 +1516,13 @@ lifetimes(r) static const struct iset *ref(r) flow_borrow(struct LT(fa, r) *F,
                                                           bool mut_dest, int32_t site, lendle_loc loc,
                                                           struct LT(ivec, r) *created) {
   const struct iset *r = NULL;
+  if (v->arm_a >= 0) {
+    // c ? p : q borrows both p and q
+    struct LT(absval, r) x = arm_val(F, v, v->arm_a);
+    struct LT(absval, r) y = arm_val(F, v, v->arm_b);
+    r = flow_borrow(F, S, &x, mut_dest, site, loc, created);
+    return iset_union(F->A, r, flow_borrow(F, S, &y, mut_dest, site, loc, created));
+  }
   if (v->k == V_NULL)
     return r;
   if (v->own_temp) {
@@ -1964,10 +2007,7 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
     if (pa.is_ptr && pa.kind == LENDLE_PK_OWN) {
       struct dest d = {DEST_PARAM, sig->name};
       if (sig->builtin == B_FREE) {
-        if (v.has_place && ann_own(&v.ann))
-          do_move(F, S, v.place, n->loc, true);
-        else if (v.k != V_NULL && !v.own_temp)
-          flow_own(F, S, &v, d, aloc);
+        free_value(F, S, &v, d, n->loc, aloc);
       } else {
         flow_own(F, S, &v, d, aloc);
       }
@@ -2300,8 +2340,13 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
     v.outer = iset_union(A, v.outer, b.outer);
     v.inner = iset_union(A, v.inner, b.inner);
     v.marks = iset_union(A, v.marks, b.marks);
+    v.own_temp = a.own_temp || b.own_temp;
     if (a.k == V_NULL && b.k == V_NULL)
       v.k = V_NULL;
+    // Whatever the value flows into gets either arm: both are moved or
+    // borrowed (Rust: a conditional move of either).
+    v.arm_a = n->a;
+    v.arm_b = n->b;
     break;
   }
   case LENDLE_N_CALL:

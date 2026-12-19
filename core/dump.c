@@ -72,6 +72,10 @@ static void print_node(const struct lendle_tu *tu, const struct lendle_fn *fn, l
     break;
   case LENDLE_N_INDEX:
   case LENDLE_N_COMPLIT:
+    printf(" n%d", n->a);
+    if (n->var >= 0)
+      printf(" v%d", n->var);
+    break;
   case LENDLE_N_FULL:
     printf(" n%d", n->a);
     break;
