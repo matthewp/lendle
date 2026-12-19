@@ -1,4 +1,4 @@
-// h33 HOLE: within one call, only borrows *created by that call* are checked
+// h33 HOLE (fixed): within one call, only borrows *created by that call* are checked
 // against its other arguments. A borrow that already exists (a variable, or the
 // result of a nested call) is not: the owner can be moved, or mutated by a call
 // in a sibling argument.
@@ -46,15 +46,15 @@ int main(int argc, char **argv) {
   struct sb *own b = sb_new("hello");
   if (argc == 1) {
     // (a) the view borrows *b; b is moved (and freed) by the same call
-    show_and_free(sb_view(b), b); // use after free inside // known-gap: cannot move out of 'b' because it is borrowed
+    show_and_free(sb_view(b), b); // use after free inside // expect-error: cannot move out of 'b' because it is borrowed
     return 0;
   }
   // (b) the same with the borrow in a variable
   struct sb *own c = sb_new("other");
   const char *v = sb_view(c);
-  show_and_free(v, c); // known-gap: cannot move out of 'c' because it is borrowed
+  show_and_free(v, c); // expect-error: cannot move out of 'c' because it is borrowed
   // (c) a sibling argument's call mutates what the first argument borrows
-  show(sb_view(b), sb_append(b, " world, and then some more text")); // known-gap: cannot borrow '*b' as mutable
+  show(sb_view(b), sb_append(b, " world, and then some more text")); // expect-error: cannot borrow '*b' as mutable
   sb_free(b);
   return 0;
 }

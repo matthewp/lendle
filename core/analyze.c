@@ -171,6 +171,17 @@ struct lifetimes(r) fa {
 
   struct LT(absval, r) *mut(r) vals; // by node
   uint8_t *mut(r) has_val;
+  // by call node: the call it is an argument of (innermost), and which
+  // argument, else -1
+  int32_t *mut(r) call_parent;
+  uint32_t *mut(r) call_arg;
+  // loans held by argument values of the calls being made (not in any
+  // variable, but alive until the call they are passed to returns)
+  const struct iset *ref(r) held;
+  const struct iset *ref(r) held_own; // ...by the call's own arguments: they
+                                      // only stop moves (borrows are checked
+                                      // against the other arguments in call)
+  lendle_loc held_loc;
 
   // liveness
   uint32_t nwords;
@@ -1313,6 +1324,8 @@ lifetimes(r) static void compute_liveness(struct LT(fa, r) *F) {
 // over the CFG, successors in order, stopping at redefinitions (rustc's
 // rule for "borrow later used here"). Only computed for notes.
 lifetimes(r) static lendle_loc later_use(struct LT(fa, r) *F, int32_t v) {
+  if (v < 0)
+    return F->held_loc; // an argument of the call there
   if (F->cur_block < 0)
     return 0;
   const struct lendle_fn *fn = F->fn;
@@ -1368,7 +1381,7 @@ lifetimes(r) static uint32_t in_scope(struct LT(fa, r) *F,
                                       const struct LT(state, r) *S) {
   double t0 = F->T->profile ? prof_now() : 0;
   F->scope_loan.n = F->scope_var.n = 0;
-  if (!F->has_live_after)
+  if (!F->has_live_after && !iset_size(F->held))
     return 0;
   if (F->nstamp < F->nloans) {
     uint32_t n = F->nloans * 2;
@@ -1377,7 +1390,7 @@ lifetimes(r) static uint32_t in_scope(struct LT(fa, r) *F,
     F->stamp = 0;
   }
   F->stamp++;
-  for (uint32_t w = 0; w < F->nwords; w++) {
+  for (uint32_t w = 0; w < F->nwords && F->has_live_after; w++) {
     uint64_t bits = F->cur[w];
     while (bits) {
       int32_t v = (int32_t)(w * 64 + (uint32_t)__builtin_ctzll(bits));
@@ -1388,6 +1401,7 @@ lifetimes(r) static uint32_t in_scope(struct LT(fa, r) *F,
       scope_add(F, vm_get(&S->inner, v), v);
     }
   }
+  scope_add(F, F->held, -1);
   // sort by loan (insertion sort: these lists are short)
   uint32_t n = F->scope_loan.n;
   int32_t *L = F->scope_loan.v;
@@ -1441,7 +1455,11 @@ lifetimes(r) static void access(struct LT(fa, r) *F, const struct LT(state, r) *
                                 int32_t p, int acc, lendle_loc loc, int32_t self_loan) {
   if (!F->reporting || p < 0)
     return;
+  const struct iset *held = F->held;
+  if ((acc == A_MOVE || acc == A_FREE) && F->held_own)
+    F->held = iset_union(F->A, held, F->held_own);
   uint32_t n = in_scope(F, S);
+  F->held = held;
   for (uint32_t i = 0; i < n; i++) {
     int32_t id = F->scope_loan.v[i];
     if (id == self_loan)
@@ -2844,7 +2862,7 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
             for (uint32_t q = idx; q < S->regions.n; q++)
               if (S->regions.v[q] == L.region)
                 popped = true;
-            if (L.region >= 0 && popped) {
+            if (L.region >= 0 && popped && F->scope_var.v[k] >= 0) {
               int32_t holder = F->scope_var.v[k];
               if (err(F, n->loc, LENDLE_D_RegionReleased, 1, var_name(F, holder), NULL)) {
                 note(F, L.loc, LENDLE_N_AllocHere, 0, NULL);
@@ -3002,6 +3020,46 @@ lifetimes(r) static struct LT(absval, r) temp_storage(struct LT(fa, r) *F, int32
   return v;
 }
 
+
+// A call, with the loans its arguments hold counted as in scope while it
+// runs: in f(sb_view(b), b) the view lives until f returns, so b can't be
+// moved meanwhile, and in f(sb_view(b), sb_append(b, s)) nor mutated by a
+// later argument (Rust evaluates arguments left to right and holds each
+// until the call; C's order is unspecified, which is no safer).
+lifetimes(r) static struct LT(absval, r) call_held(struct LT(fa, r) *F,
+                                                   struct LT(state, r) *S, int32_t e) {
+  if (!F->reporting)
+    return call(F, S, e);
+  const struct lendle_node *nodes = F->nodes;
+  const struct iset *saved = F->held, *saved_own = F->held_own;
+  lendle_loc saved_loc = F->held_loc;
+  const struct iset *h = NULL, *mine = NULL;
+  lendle_loc at = nodes[e].loc;
+  // its own arguments
+  for (uint32_t i = 0; 2 * i < nodes[e].list.n; i++) {
+    struct LT(absval, r) w = val(F, nodes[e].list.v[2 * i]);
+    mine = iset_union(F->A, mine, w.outer);
+  }
+  // the arguments before it in the calls it is an argument of
+  for (int32_t x = e; F->call_parent[x] >= 0; x = F->call_parent[x]) {
+    int32_t c = F->call_parent[x];
+    for (uint32_t j = 0; j < F->call_arg[x]; j++) {
+      struct LT(absval, r) w = val(F, nodes[c].list.v[2 * j]);
+      if (iset_size(w.outer))
+        at = nodes[c].loc;
+      h = iset_union(F->A, h, w.outer);
+    }
+  }
+  F->held = h;
+  F->held_own = mine;
+  F->held_loc = at;
+  struct LT(absval, r) v = call(F, S, e);
+  F->held = saved;
+  F->held_own = saved_own;
+  F->held_loc = saved_loc;
+  return v;
+}
+
 lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
                               int32_t e) {
   const struct lendle_node *nodes = F->nodes;
@@ -3145,7 +3203,7 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
     break;
   }
   case LENDLE_N_CALL:
-    v = call(F, S, e);
+    v = call_held(F, S, e);
     break;
   case LENDLE_N_STRING:
     v.k = V_BORROW;
@@ -3918,6 +3976,35 @@ lifetimes(r) static void infer_vars(struct LT(fa, r) *F) {
   }
 }
 
+// call_parent/call_arg: for each call, the call whose argument it is part of
+// (the innermost), as f(g(x), h(y)) makes h's call inside f's argument 1.
+lifetimes(r) static void compute_call_parents(struct LT(fa, r) *F) {
+  const struct lendle_fn *fn = F->fn;
+  const struct lendle_node *nodes = F->nodes;
+  F->call_parent = arena_alloc(F->A, (fn->nnodes + 1) * sizeof(int32_t));
+  memset(F->call_parent, 0xff, (fn->nnodes + 1) * sizeof(int32_t));
+  F->call_arg = arena_zalloc(F->A, (fn->nnodes + 1) * sizeof(uint32_t));
+  struct LT(ivec, r) stk = {NULL, 0, 0};
+  for (uint32_t c = 0; c < fn->nnodes; c++) {
+    if (nodes[c].kind != LENDLE_N_CALL)
+      continue;
+    for (uint32_t k = 0; 2 * k < nodes[c].list.n; k++) {
+      stk.n = 0;
+      if (nodes[c].list.v[2 * k] >= 0)
+        ivec_push(F->A, &stk, nodes[c].list.v[2 * k]);
+      while (stk.n) {
+        int32_t x = stk.v[--stk.n];
+        if (nodes[x].kind == LENDLE_N_CALL) {
+          F->call_parent[x] = (int32_t)c;
+          F->call_arg[x] = k;
+          continue; // what's inside it belongs to it
+        }
+        push_children(F, &stk, x);
+      }
+    }
+  }
+}
+
 lifetimes(r) void analyze_fn(const struct arena *A, const struct LT(tuctx, r) *T,
                              struct diags *D, const struct lendle_fn *ref(r) fn) {
   size_t mark = arena_mark(A);
@@ -3961,6 +4048,7 @@ lifetimes(r) void analyze_fn(const struct arena *A, const struct LT(tuctx, r) *T
 
   double t0 = prof_now();
   compute_use_def(&F);
+  compute_call_parents(&F);
   compute_rpo(&F);
   compute_liveness(&F);
   if (T->profile)
