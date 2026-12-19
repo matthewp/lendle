@@ -30,7 +30,7 @@ static void list_free(struct node *own l) {
 static void trim(struct node *l) {
   struct node *n = l->next->next->next;
   free(n->name);
-} // known-gap: is moved out of a borrowed struct
+} // expect-error: 'n->name' is moved out of a borrowed struct and not replaced before 'n' changes
 
 int main(void) {
   struct node *own l = push(push(push(push(NULL, "d"), "c"), "b"), "a");

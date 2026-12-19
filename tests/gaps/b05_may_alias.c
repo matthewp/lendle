@@ -42,8 +42,10 @@ static void f(struct sb *own x, struct sb *own y, int c) {
   }
   a->data = strdup("new"); // repairs whichever a points to; lendle repairs both
   a->len = 3;
-  sb_free(x);              // c != 0: x->data was never replaced -> double free // known-gap: x->data
-  sb_free(y);
+  // (y->data may be freed too: a may point to x or y, so the repair can't be
+  // credited to either. Rust rejects the first free through a already.)
+  sb_free(x);              // c != 0: x->data was never replaced -> double free // expect-error: cannot move 'x' while 'x->data' is moved out
+  sb_free(y); // expect-error: cannot move 'y' while 'y->data' is moved out
 }
 
 int main(void) {

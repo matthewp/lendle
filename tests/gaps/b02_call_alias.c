@@ -39,7 +39,7 @@ static struct sb *pick(struct sb *b) { return b; }
 static void wipe(struct sb *p) {
   struct sb *a = pick(p);
   free(a->data);
-} // known-gap: is moved out of a borrowed struct
+} // expect-error: 'a->data' is moved out of a borrowed struct and not replaced before 'a' changes
 
 int main(int argc, char **argv) {
   (void)argv;
@@ -49,7 +49,7 @@ int main(int argc, char **argv) {
   else {
     struct sb *a = pick(b);
     free(a->data);
-  }
-  sb_free(b); // double free of b->data // known-gap: b->data
+  } // expect-error: 'a->data' is moved out of a borrowed struct and not replaced before 'a' changes
+  sb_free(b); // double free of b->data
   return 0;
 }

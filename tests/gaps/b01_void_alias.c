@@ -37,7 +37,7 @@ struct sb { char *own data; size_t len, cap; };
 static void on_done(void *ctx) {
   struct sb *b = ctx;
   free(b->data);
-} // known-gap: is moved out of a borrowed struct
+} // expect-error: 'b->data' is moved out of a borrowed struct and not replaced before 'b' changes
 static void run(void (*cb)(void *), void *ctx) { cb(ctx); }
 
 int main(int argc, char **argv) {
@@ -50,6 +50,6 @@ int main(int argc, char **argv) {
     free(a->data);
   } else
     run(on_done, b);
-  sb_free(b); // double free of b->data // known-gap: b->data
+  sb_free(b); // double free of b->data // expect-error: cannot move 'b' while 'b->data' is moved out
   return 0;
 }

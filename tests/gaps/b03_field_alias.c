@@ -42,10 +42,10 @@ int main(int argc, char **argv) {
     struct sb *arr[1];
     arr[0] = b;
     free(arr[0]->data); // (b) through an array element
-  } else { // known-gap: arr
+  } else { // expect-error: 'arr[]->data' is moved out of a borrowed struct and not replaced before 'arr' changes
     struct job j = {b};
     free(j.out->data);  // (a) through a struct field
-  } // known-gap: j.out->data
+  } // expect-error: 'j.out->data' is moved out of a borrowed struct and not replaced before 'j' changes
   sb_free(b); // double free of b->data
   return 0;
 }
