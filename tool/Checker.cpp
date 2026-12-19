@@ -2036,6 +2036,7 @@ private:
   void dataflow() {
     auto order = rpo();
     std::map<std::pair<unsigned, unsigned>, State> edge; // (pred, succ id)
+    std::set<int> diffRegions;
     auto inOf = [&](const CFGBlock *B, bool *mismatch) {
       State in;
       if (B == &cfg->getEntry())
@@ -2053,6 +2054,14 @@ private:
           first = false;
         } else if (stack != it->second.regions && mismatch) {
           *mismatch = true;
+          std::set<int> a(stack.begin(), stack.end()),
+              b(it->second.regions.begin(), it->second.regions.end());
+          for (int r : a)
+            if (!b.count(r))
+              diffRegions.insert(r);
+          for (int r : b)
+            if (!a.count(r))
+              diffRegions.insert(r);
         }
         joinInto(in, it->second);
       }
@@ -2122,7 +2131,9 @@ private:
               break;
             }
         reporting = true;
-        err(L, D_RegionMismatch);
+        if (err(L, D_RegionMismatch) && !diffRegions.empty())
+          note(regionLocs[*diffRegions.begin()], N_Info,
+               {"this region is open on one path but not the other"});
         reporting = false;
       }
       runBlock(B, S, true);
