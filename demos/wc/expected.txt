@@ -1,0 +1,3 @@
+3 lines, 36 words, 171 bytes
+longest word: foolishness (11 letters)
+shouted: FOOLISHNESS
