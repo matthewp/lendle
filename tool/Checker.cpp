@@ -588,7 +588,13 @@ static FnSig buildSig(const FunctionDecl *FD) {
 // ---------------------------------------------------------------------------
 // Per-function analysis
 
-using LiveSet = std::map<const VarDecl *, const Stmt *>;
+using LiveSet = std::set<const VarDecl *>;
+
+// What one CFG element reads (gen) and overwrites or ends (def).
+struct UseDef {
+  llvm::SmallVector<std::pair<const VarDecl *, const Stmt *>, 1> gen;
+  const VarDecl *def = nullptr;
+};
 
 enum Acc { A_Read, A_ReadShallow, A_Write, A_Move, A_Free, A_Dead, A_BorrowShared, A_BorrowMut };
 
@@ -610,11 +616,14 @@ class FunctionAnalyzer {
   std::unordered_map<const Expr *, AbsVal> vals;
 
   std::vector<LiveSet> liveIn, liveOut; // by block id
+  std::vector<std::vector<UseDef>> ud;  // by block id, element
 
   // Per-element context during transfer.
   bool reporting = false;
   bool reportedMismatch = false;
   const LiveSet *liveAfter = nullptr;
+  const CFGBlock *curBlock = nullptr;
+  size_t curIdx = 0;
   const VarDecl *defVar = nullptr;
 
 public:
@@ -646,6 +655,7 @@ public:
     }
     {
       Timer t(P_LIVE);
+      computeUseDef();
       computeLiveness();
     }
     dataflow();
@@ -799,7 +809,8 @@ private:
   }
 
   // ---- liveness ----
-  void useDef(const CFGElement &El, std::vector<std::pair<const VarDecl *, const Stmt *>> &gen,
+  void useDef(const CFGElement &El,
+              llvm::SmallVectorImpl<std::pair<const VarDecl *, const Stmt *>> &gen,
               const VarDecl *&def) {
     def = nullptr;
     if (auto LE = El.getAs<CFGLifetimeEnds>()) {
@@ -834,46 +845,108 @@ private:
         def = dyn_cast<VarDecl>(DS->getSingleDecl());
   }
 
-  void liveStep(const CFGElement &El, LiveSet &L) {
-    std::vector<std::pair<const VarDecl *, const Stmt *>> gen;
-    const VarDecl *def;
-    useDef(El, gen, def);
-    if (def)
-      L.erase(def);
-    for (auto &g : gen)
-      L[g.first] = g.second;
+  static void liveStep(const UseDef &u, LiveSet &L) {
+    if (u.def)
+      L.erase(u.def);
+    for (auto &g : u.gen)
+      L.insert(g.first);
   }
 
+  void computeUseDef() {
+    ud.assign(cfg->getNumBlockIDs(), {});
+    for (const CFGBlock *B : *cfg) {
+      auto &v = ud[B->getBlockID()];
+      v.resize(B->size());
+      size_t i = 0;
+      for (const CFGElement &El : *B) {
+        useDef(El, v[i].gen, v[i].def);
+        i++;
+      }
+    }
+  }
+
+  // The nearest later use of V after the current element: breadth-first
+  // over the CFG, successors in order, stopping at redefinitions (the same
+  // rule rustc uses for "borrow later used here"). Only computed for notes.
+  const Stmt *laterUse(const VarDecl *V) {
+    if (!curBlock)
+      return nullptr;
+    std::vector<const CFGBlock *> queue;
+    std::set<const CFGBlock *> seen;
+    auto scan = [&](const CFGBlock *B, size_t from,
+                    bool &killed) -> const Stmt * {
+      const auto &u = ud[B->getBlockID()];
+      for (size_t i = from; i < u.size(); i++) {
+        for (auto &g : u[i].gen)
+          if (g.first == V)
+            return g.second;
+        if (u[i].def == V) {
+          killed = true;
+          return nullptr;
+        }
+      }
+      return nullptr;
+    };
+    auto pushSuccs = [&](const CFGBlock *B) {
+      for (const CFGBlock *S : B->succs())
+        if (S && seen.insert(S).second)
+          queue.push_back(S);
+    };
+    bool killed = false;
+    if (const Stmt *u = scan(curBlock, curIdx + 1, killed))
+      return u;
+    if (killed)
+      return nullptr;
+    pushSuccs(curBlock);
+    for (size_t q = 0; q < queue.size(); q++) {
+      killed = false;
+      if (const Stmt *u = scan(queue[q], 0, killed))
+        return u;
+      if (!killed)
+        pushSuccs(queue[q]);
+    }
+    return nullptr;
+  }
+
+  // Backward liveness to a fixpoint: a worklist seeded in post-order (each
+  // block after its successors), revisiting a block's predecessors only
+  // when its live-in set changes. (An earlier version swept the blocks in
+  // a fixed order with a cap of 100 sweeps; information crossed one block
+  // per sweep against that order, so long loop bodies were cut short.)
   void computeLiveness() {
     unsigned n = cfg->getNumBlockIDs();
     liveIn.assign(n, {});
     liveOut.assign(n, {});
-    bool changed = true;
-    int iter = 0;
-    while (changed && iter++ < 100) {
-      changed = false;
-      for (auto it = cfg->rbegin(); it != cfg->rend(); ++it) { // roughly backward
-        const CFGBlock *B = *it;
-        LiveSet out;
-        for (const CFGBlock *S : B->succs())
-          if (S)
-            for (auto &kv : liveIn[S->getBlockID()])
-              out.insert(kv);
-        LiveSet in = out;
-        for (auto e = B->rbegin(); e != B->rend(); ++e)
-          liveStep(*e, in);
-        auto keys = [](const LiveSet &s) {
-          std::set<const VarDecl *> k;
-          for (auto &kv : s)
-            k.insert(kv.first);
-          return k;
-        };
-        if (keys(in) != keys(liveIn[B->getBlockID()]) ||
-            keys(out) != keys(liveOut[B->getBlockID()])) {
-          changed = true;
-          liveIn[B->getBlockID()] = in;
-          liveOut[B->getBlockID()] = out;
-        }
+    auto order = rpo();
+    std::vector<const CFGBlock *> work(order.rbegin(), order.rend());
+    std::vector<char> queued(n, 0);
+    for (const CFGBlock *B : work)
+      queued[B->getBlockID()] = 1;
+    std::reverse(work.begin(), work.end()); // pop_back takes post-order first
+    while (!work.empty()) {
+      const CFGBlock *B = work.back();
+      work.pop_back();
+      queued[B->getBlockID()] = 0;
+      LiveSet out;
+      for (const CFGBlock *S : B->succs())
+        if (S)
+          out.insert(liveIn[S->getBlockID()].begin(),
+                     liveIn[S->getBlockID()].end());
+      LiveSet in = out;
+      const auto &u = ud[B->getBlockID()];
+      for (size_t e = u.size(); e-- > 0;)
+        liveStep(u[e], in);
+      unsigned id = B->getBlockID();
+      if (in != liveIn[id] || out != liveOut[id]) {
+        bool inChanged = in != liveIn[id];
+        liveIn[id] = std::move(in);
+        liveOut[id] = std::move(out);
+        if (inChanged)
+          for (const CFGBlock *P : B->preds())
+            if (P && !queued[P->getBlockID()]) {
+              queued[P->getBlockID()] = 1;
+              work.insert(work.begin(), P);
+            }
       }
     }
   }
@@ -885,8 +958,7 @@ private:
     std::map<int, const VarDecl *> r;
     if (!liveAfter)
       return r;
-    for (auto &kv : *liveAfter) {
-      const VarDecl *V = kv.first;
+    for (const VarDecl *V : *liveAfter) {
       if (V == defVar)
         continue;
       auto add = [&](const std::map<const VarDecl *, LoanSet> &m) {
@@ -967,9 +1039,8 @@ private:
         loc = site->getEndLoc();
       if (err(loc, k, {P.name()})) {
         note(L.loc, N_BorrowHere, {L.place.name()});
-        auto lu = liveAfter->find(kv.second);
-        if (lu != liveAfter->end() && lu->second)
-          note(lu->second->getBeginLoc(), N_UsedLater);
+        if (const Stmt *u = laterUse(kv.second))
+          note(u->getBeginLoc(), N_UsedLater);
       }
       return; // one error per access
     }
@@ -1709,9 +1780,8 @@ private:
                 if (err(CE->getBeginLoc(), D_RegionReleased,
                         {kv.second->getNameAsString()})) {
                   note(L.loc, N_AllocHere);
-                  auto lu = liveAfter->find(kv.second);
-                  if (lu != liveAfter->end() && lu->second)
-                    note(lu->second->getBeginLoc(), N_UsedLater);
+                  if (const Stmt *u = laterUse(kv.second))
+                    note(u->getBeginLoc(), N_UsedLater);
                 }
                 break;
               }
@@ -1936,9 +2006,8 @@ private:
         continue;
       if (err(L, D_NotLongEnough, {P.name()})) {
         note(Ln.loc, N_BorrowHere, {Ln.place.name()});
-        auto lu = liveAfter->find(kv.second);
-        if (lu != liveAfter->end() && lu->second)
-          note(lu->second->getBeginLoc(), N_UsedLater);
+        if (const Stmt *u = laterUse(kv.second))
+          note(u->getBeginLoc(), N_UsedLater);
       }
       return;
     }
@@ -2118,25 +2187,28 @@ private:
   void runBlock(const CFGBlock *B, State &S, bool rep) {
     prune(S, B);
     reporting = rep;
+    const auto &u = ud[B->getBlockID()];
     std::vector<LiveSet> after;
     if (rep) {
       after.resize(B->size());
       LiveSet L = liveOut[B->getBlockID()];
       for (size_t i = B->size(); i-- > 0;) {
         after[i] = L;
-        liveStep((*B)[i], L);
+        liveStep(u[i], L);
       }
     }
+    curBlock = B;
     size_t i = 0;
     for (const CFGElement &El : *B) {
       if (rep)
         liveAfter = &after[i];
-      std::vector<std::pair<const VarDecl *, const Stmt *>> gen;
-      useDef(El, gen, defVar);
+      curIdx = i;
+      defVar = u[i].def;
       transfer(El, S);
       i++;
     }
     liveAfter = nullptr;
+    curBlock = nullptr;
     defVar = nullptr;
     reporting = false;
   }

@@ -9,7 +9,7 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BC = os.path.join(ROOT, "build", "bc-check")
+BC = os.environ.get("BCCHECK", os.path.join(ROOT, "build", "bc-check"))
 CLANG = os.path.join(os.path.expanduser("~/.local/opt/llvm-20.1.8"), "bin", "clang")
 OUT = os.path.join(ROOT, "build", "bench")
 DEFAULT = ["many:500", "straight:100", "straight:400", "straight:1600", "straight:6400",
