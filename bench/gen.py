@@ -4,6 +4,7 @@
     gen.py straight N   one function with N blocks in a row
     gen.py loop N       the same N blocks inside a loop
     gen.py switch N     one switch with N cases, one block per case
+    gen.py wide N       N owned buffers all alive at once, then used and freed
     gen.py many N       N copies of a small string-builder module (7 functions each)
 """
 import sys
@@ -84,6 +85,13 @@ def main():
             out.append("  for (int k = 0; k < x; k++) {\n")
             out += [BLOCK.format(i=i) for i in range(n)]
             out.append("  }\n")
+        elif kind == "wide":
+            for i in range(n):
+                out.append(f"  char *own p{i} = malloc(8); if (!p{i}) exit(1); p{i}[0] = 0;\n")
+            for i in range(n):
+                out.append(f"  if (x > {i}) t += len(p{i});\n")
+            for i in range(n):
+                out.append(f"  free(p{i});\n")
         elif kind == "switch":
             out.append("  switch (x) {\n")
             for i in range(n):

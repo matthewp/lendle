@@ -32,10 +32,13 @@
 #include "clang/Basic/DiagnosticIDs.h"
 #include "clang/Lex/Pragma.h"
 #include "clang/Lex/Preprocessor.h"
+#include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <chrono>
+#include <deque>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -353,16 +356,107 @@ enum OwnBits : uint8_t {
 };
 static const uint8_t VALID = INIT | NUL | UNKNOWN;
 
+// Places are numbered densely per function, so the ownership state can be a
+// flat sorted vector of small records (cheap to copy and to merge).
+struct PlaceTable {
+  std::unordered_map<std::string, int> ids;
+  std::vector<Place> places;
+  // Local variables, numbered in pointer order (so bit order = the order
+  // std::set<const VarDecl *> used to iterate in).
+  std::vector<const VarDecl *> vars;
+  llvm::DenseMap<const VarDecl *, unsigned> varIds;
+  int varId(const VarDecl *V) const {
+    auto it = varIds.find(V);
+    return it == varIds.end() ? -1 : (int)it->second;
+  }
+  int id(const Place &P) {
+    auto r = ids.emplace(P.key(), (int)places.size());
+    if (r.second)
+      places.push_back(P);
+    return r.first->second;
+  }
+};
+static PlaceTable *gPlaces = nullptr; // the function being analyzed
+
 struct OwnInfo {
   uint8_t bits = 0;
   SourceLocation where; // last move / free
-  Place place;
+  int pid = -1;
+  const Place &place() const { return gPlaces->places[pid]; }
+};
+
+// Sorted by place id.
+struct OwnMap {
+  using value_type = std::pair<int, OwnInfo>;
+  std::vector<value_type> v;
+  using iterator = std::vector<value_type>::iterator;
+  using const_iterator = std::vector<value_type>::const_iterator;
+  iterator begin() { return v.begin(); }
+  iterator end() { return v.end(); }
+  const_iterator begin() const { return v.begin(); }
+  const_iterator end() const { return v.end(); }
+  size_t size() const { return v.size(); }
+  static bool less(const value_type &a, int k) { return a.first < k; }
+  iterator find(int k) {
+    auto it = std::lower_bound(v.begin(), v.end(), k, less);
+    return it != v.end() && it->first == k ? it : v.end();
+  }
+  const_iterator find(int k) const {
+    auto it = std::lower_bound(v.begin(), v.end(), k, less);
+    return it != v.end() && it->first == k ? it : v.end();
+  }
+  OwnInfo &operator[](int k) {
+    auto it = std::lower_bound(v.begin(), v.end(), k, less);
+    if (it == v.end() || it->first != k)
+      it = v.insert(it, {k, OwnInfo{}});
+    return it->second;
+  }
+  iterator erase(iterator it) { return v.erase(it); }
+  void erase(int k) {
+    auto it = find(k);
+    if (it != v.end())
+      v.erase(it);
+  }
+};
+
+// A sorted vector of variables: std::set's interface, one allocation.
+struct VarSet {
+  std::vector<const VarDecl *> v;
+  using iterator = std::vector<const VarDecl *>::iterator;
+  using const_iterator = std::vector<const VarDecl *>::const_iterator;
+  iterator begin() { return v.begin(); }
+  iterator end() { return v.end(); }
+  const_iterator begin() const { return v.begin(); }
+  const_iterator end() const { return v.end(); }
+  size_t size() const { return v.size(); }
+  size_t count(const VarDecl *x) const {
+    return std::binary_search(v.begin(), v.end(), x);
+  }
+  void insert(const VarDecl *x) {
+    auto it = std::lower_bound(v.begin(), v.end(), x);
+    if (it == v.end() || *it != x)
+      v.insert(it, x);
+  }
+  void insert(const_iterator b, const_iterator e) {
+    std::vector<const VarDecl *> r;
+    r.reserve(v.size() + (e - b));
+    std::set_union(v.begin(), v.end(), b, e, std::back_inserter(r));
+    v.swap(r);
+  }
+  void erase(const VarDecl *x) {
+    auto it = std::lower_bound(v.begin(), v.end(), x);
+    if (it != v.end() && *it == x)
+      v.erase(it);
+  }
+  iterator erase(iterator it) { return v.erase(it); }
+  bool operator==(const VarSet &o) const { return v == o.v; }
+  bool operator!=(const VarSet &o) const { return v != o.v; }
 };
 
 struct State {
   bool reached = false;
-  std::map<std::string, OwnInfo> own;
-  std::set<const VarDecl *> fresh; // pointee fields uninitialized (malloc'd)
+  OwnMap own;
+  VarSet fresh; // pointee fields uninitialized (malloc'd)
   std::map<const VarDecl *, LoanSet> outer, inner;
   std::map<const VarDecl *, std::set<int>> marks;
   std::vector<int> regions;
@@ -383,12 +477,21 @@ struct State {
 
 static void unionInto(LoanSet &a, const LoanSet &b) { a.insert(b.begin(), b.end()); }
 
+// Read a per-variable entry without inserting an empty one.
+template <class M>
+static const typename M::mapped_type &get(const M &m, const VarDecl *V) {
+  static const typename M::mapped_type empty{};
+  auto it = m.find(V);
+  return it == m.end() ? empty : it->second;
+}
+
 static OwnInfo lookupOwn(const State &S, const Place &P) {
-  auto it = S.own.find(P.key());
+  int pid = gPlaces->id(P);
+  auto it = S.own.find(pid);
   if (it != S.own.end())
     return it->second;
   OwnInfo o;
-  o.place = P;
+  o.pid = pid;
   if (P.proj.empty())
     o.bits = UNKNOWN;
   else if (P.proj.size() == 2 && P.proj[0].k == Proj::Deref &&
@@ -402,15 +505,16 @@ static OwnInfo lookupOwn(const State &S, const Place &P) {
 }
 
 static void setOwn(State &S, const Place &P, uint8_t bits, SourceLocation w = {}) {
-  OwnInfo &o = S.own[P.key()];
+  int pid = gPlaces->id(P);
+  OwnInfo &o = S.own[pid];
   o.bits = bits;
   o.where = w;
-  o.place = P;
+  o.pid = pid;
 }
 
 static void eraseSub(State &S, const Place &P) {
   for (auto it = S.own.begin(); it != S.own.end();) {
-    const Place &Q = it->second.place;
+    const Place &Q = it->second.place();
     if (Q.proj.size() > P.proj.size() && isPrefix(P, Q))
       it = S.own.erase(it);
     else
@@ -418,37 +522,69 @@ static void eraseSub(State &S, const Place &P) {
   }
 }
 
-static void joinInto(State &into, const State &from) {
+// Join `from` into `into`; returns whether `into` changed (ignoring the
+// move/free locations, like State::operator==). Both own maps are sorted by
+// key, so they are walked side by side; a key on one side only is joined
+// with the other side's default for that place.
+static bool joinInto(State &into, const State &from) {
   if (!from.reached)
-    return;
+    return false;
   if (!into.reached) {
     into = from;
-    return;
+    return true;
   }
-  std::map<std::string, OwnInfo> merged;
-  auto add = [&](const OwnInfo &x) {
-    std::string k = x.place.key();
-    if (merged.count(k))
-      return;
-    OwnInfo a = lookupOwn(into, x.place), b = lookupOwn(from, x.place);
-    OwnInfo m;
-    m.place = x.place;
-    m.bits = a.bits | b.bits;
-    m.where = a.where.isValid() ? a.where : b.where;
-    merged[k] = m;
-  };
-  for (auto &kv : into.own)
-    add(kv.second);
-  for (auto &kv : from.own)
-    add(kv.second);
-  into.own = std::move(merged);
+  bool changed = false;
+  std::vector<OwnInfo> added; // keys only in `from`
+  auto a = into.own.begin();
+  auto b = from.own.begin();
+  while (a != into.own.end() || b != from.own.end()) {
+    if (b == from.own.end() || (a != into.own.end() && a->first < b->first)) {
+      uint8_t nb = a->second.bits | lookupOwn(from, a->second.place()).bits;
+      if (nb != a->second.bits) {
+        a->second.bits = nb;
+        changed = true;
+      }
+      ++a;
+    } else if (a == into.own.end() || b->first < a->first) {
+      OwnInfo d = lookupOwn(into, b->second.place());
+      OwnInfo m;
+      m.pid = b->second.pid;
+      m.bits = d.bits | b->second.bits;
+      m.where = d.where.isValid() ? d.where : b->second.where;
+      added.push_back(m);
+      changed = true;
+      ++b;
+    } else {
+      uint8_t nb = a->second.bits | b->second.bits;
+      if (nb != a->second.bits) {
+        a->second.bits = nb;
+        changed = true;
+      }
+      if (!a->second.where.isValid())
+        a->second.where = b->second.where;
+      ++a;
+      ++b;
+    }
+  }
+  for (auto &m : added)
+    into.own[m.pid] = m;
+  size_t nf = into.fresh.size();
   into.fresh.insert(from.fresh.begin(), from.fresh.end());
-  for (auto &kv : from.outer)
-    unionInto(into.outer[kv.first], kv.second);
-  for (auto &kv : from.inner)
-    unionInto(into.inner[kv.first], kv.second);
-  for (auto &kv : from.marks)
-    into.marks[kv.first].insert(kv.second.begin(), kv.second.end());
+  changed |= into.fresh.size() != nf;
+  auto unionMap = [&](auto &dst, const auto &src) {
+    for (auto &kv : src) {
+      if (kv.second.empty())
+        continue;
+      auto &d = dst[kv.first];
+      size_t n = d.size();
+      d.insert(kv.second.begin(), kv.second.end());
+      changed |= d.size() != n;
+    }
+  };
+  unionMap(into.outer, from.outer);
+  unionMap(into.inner, from.inner);
+  unionMap(into.marks, from.marks);
+  return changed;
 }
 
 // ---------------------------------------------------------------------------
@@ -588,12 +724,23 @@ static FnSig buildSig(const FunctionDecl *FD) {
 // ---------------------------------------------------------------------------
 // Per-function analysis
 
-using LiveSet = std::set<const VarDecl *>;
+// A set of local variables as a bit vector over PlaceTable::vars.
+struct LiveSet {
+  llvm::BitVector b;
+  bool count(const VarDecl *V) const {
+    int i = gPlaces->varId(V);
+    return i >= 0 && (unsigned)i < b.size() && b.test(i);
+  }
+  bool operator==(const LiveSet &o) const { return b == o.b; }
+  bool operator!=(const LiveSet &o) const { return b != o.b; }
+};
 
 // What one CFG element reads (gen) and overwrites or ends (def).
 struct UseDef {
   llvm::SmallVector<std::pair<const VarDecl *, const Stmt *>, 1> gen;
   const VarDecl *def = nullptr;
+  llvm::SmallVector<unsigned, 1> genIds;
+  int defId = -1;
 };
 
 enum Acc { A_Read, A_ReadShallow, A_Write, A_Move, A_Free, A_Dead, A_BorrowShared, A_BorrowMut };
@@ -640,7 +787,10 @@ public:
     return sigs[F] = buildSig(F);
   }
 
+  PlaceTable placeTable;
+
   void run() {
+    gPlaces = &placeTable;
     self = sigOf(FD);
     CFG::BuildOptions BO;
     BO.AddLifetime = true;
@@ -846,10 +996,10 @@ private:
   }
 
   static void liveStep(const UseDef &u, LiveSet &L) {
-    if (u.def)
-      L.erase(u.def);
-    for (auto &g : u.gen)
-      L.insert(g.first);
+    if (u.defId >= 0)
+      L.b.reset(u.defId);
+    for (unsigned g : u.genIds)
+      L.b.set(g);
   }
 
   void computeUseDef() {
@@ -863,6 +1013,26 @@ private:
         i++;
       }
     }
+    // number the variables, in pointer order
+    std::vector<const VarDecl *> all;
+    for (auto &blk : ud)
+      for (auto &e : blk) {
+        if (e.def)
+          all.push_back(e.def);
+        for (auto &g : e.gen)
+          all.push_back(g.first);
+      }
+    std::sort(all.begin(), all.end());
+    all.erase(std::unique(all.begin(), all.end()), all.end());
+    gPlaces->vars = all;
+    for (unsigned k = 0; k < all.size(); k++)
+      gPlaces->varIds[all[k]] = k;
+    for (auto &blk : ud)
+      for (auto &e : blk) {
+        e.defId = e.def ? (int)gPlaces->varIds[e.def] : -1;
+        for (auto &g : e.gen)
+          e.genIds.push_back(gPlaces->varIds[g.first]);
+      }
   }
 
   // The nearest later use of V after the current element: breadth-first
@@ -915,37 +1085,40 @@ private:
   // per sweep against that order, so long loop bodies were cut short.)
   void computeLiveness() {
     unsigned n = cfg->getNumBlockIDs();
-    liveIn.assign(n, {});
-    liveOut.assign(n, {});
+    unsigned nv = gPlaces->vars.size();
+    LiveSet empty;
+    empty.b.resize(nv);
+    liveIn.assign(n, empty);
+    liveOut.assign(n, empty);
     auto order = rpo();
-    std::vector<const CFGBlock *> work(order.rbegin(), order.rend());
+    std::deque<const CFGBlock *> work(order.begin(), order.end());
     std::vector<char> queued(n, 0);
     for (const CFGBlock *B : work)
       queued[B->getBlockID()] = 1;
-    std::reverse(work.begin(), work.end()); // pop_back takes post-order first
+    bool first = true;
     while (!work.empty()) {
-      const CFGBlock *B = work.back();
+      const CFGBlock *B = work.back(); // post-order first
       work.pop_back();
       queued[B->getBlockID()] = 0;
-      LiveSet out;
+      LiveSet out = empty;
       for (const CFGBlock *S : B->succs())
         if (S)
-          out.insert(liveIn[S->getBlockID()].begin(),
-                     liveIn[S->getBlockID()].end());
+          out.b |= liveIn[S->getBlockID()].b;
       LiveSet in = out;
       const auto &u = ud[B->getBlockID()];
       for (size_t e = u.size(); e-- > 0;)
         liveStep(u[e], in);
       unsigned id = B->getBlockID();
-      if (in != liveIn[id] || out != liveOut[id]) {
-        bool inChanged = in != liveIn[id];
+      if (first || in != liveIn[id] || out != liveOut[id]) {
+        bool inChanged = first || in != liveIn[id];
+        first = false;
         liveIn[id] = std::move(in);
         liveOut[id] = std::move(out);
         if (inChanged)
           for (const CFGBlock *P : B->preds())
             if (P && !queued[P->getBlockID()]) {
               queued[P->getBlockID()] = 1;
-              work.insert(work.begin(), P);
+              work.push_front(P);
             }
       }
     }
@@ -958,7 +1131,8 @@ private:
     std::map<int, const VarDecl *> r;
     if (!liveAfter)
       return r;
-    for (const VarDecl *V : *liveAfter) {
+    for (unsigned vi : liveAfter->b.set_bits()) {
+      const VarDecl *V = gPlaces->vars[vi];
       if (V == defVar)
         continue;
       auto add = [&](const std::map<const VarDecl *, LoanSet> &m) {
@@ -1270,7 +1444,7 @@ private:
           v.k = AbsVal::Borrow;
           v.hasAddr = true;
           v.addr = P;
-          v.inner = S.inner[P.root];
+          v.inner = get(S.inner, P.root);
           v.innerOwner = P.root;
         } else {
           v = val(IC->getSubExpr());
@@ -1304,9 +1478,9 @@ private:
           v.k = AbsVal::Borrow;
           v.hasAddr = true;
           v.addr = P;
-          v.inner = S.inner[P.root];
+          v.inner = get(S.inner, P.root);
           if (P.proj.empty())
-            unionInto(v.inner, S.outer[P.root]);
+            unionInto(v.inner, get(S.outer, P.root));
           v.innerOwner = P.root;
         }
         break;
@@ -1323,7 +1497,7 @@ private:
           access(S, P, A_Write, UO);
           if (P.proj.empty()) {
             // p++ on a borrow keeps its loans
-            v.outer = S.outer[P.root];
+            v.outer = get(S.outer, P.root);
           }
         }
         v.k = AbsVal::Scalar;
@@ -1454,19 +1628,19 @@ private:
       v.k = AbsVal::Scalar;
     }
     if (P.proj.empty()) {
-      v.outer = S.outer[P.root];
-      v.inner = S.inner[P.root];
-      v.marks = S.marks[P.root];
+      v.outer = get(S.outer, P.root);
+      v.inner = get(S.inner, P.root);
+      v.marks = get(S.marks, P.root);
       v.innerOwner = P.root;
     } else {
       v.outer = fieldLoans(S, P, a);
-      v.inner = S.inner[P.root];
+      v.inner = get(S.inner, P.root);
       v.innerOwner = P.root;
       // A mut pointer read through a borrow is a reborrow and can't outlive
       // it. A shared one is copied out with its own lifetime.
       if (a.isPtr && a.kind == PK::Mut && P.proj[0].k == Proj::Deref &&
           isBorrowVar(P.root))
-        unionInto(v.outer, S.outer[P.root]);
+        unionInto(v.outer, get(S.outer, P.root));
     }
     if (!a.isPtr && !a.rec && !a.isArray) {
       v.outer.clear(); // plain scalars carry no loans
@@ -1974,10 +2148,11 @@ private:
     // owned fields of a local struct value
     for (auto &kv : S.own) {
       const OwnInfo &o = kv.second;
-      if (o.place.root != V || o.place.proj.empty() || o.place.hasDeref())
+      const Place &OP = o.place();
+      if (OP.root != V || OP.proj.empty() || OP.hasDeref())
         continue;
       if (o.bits & INIT) {
-        if (err(L, D_Leak, {o.place.name()}))
+        if (err(L, D_Leak, {OP.name()}))
           note(V->getLocation(), N_DeclaredHere, {V->getNameAsString()});
         break;
       }
@@ -1990,7 +2165,7 @@ private:
     S.marks.erase(V);
     S.fresh.erase(V);
     eraseSub(S, P);
-    S.own.erase(P.key());
+    S.own.erase(gPlaces->id(P));
   }
 
   void accessDead(State &S, const Place &P, SourceLocation L) {
@@ -2040,13 +2215,14 @@ private:
     }
     for (auto &kv : S.own) {
       const OwnInfo &o = kv.second;
-      auto *PV = dyn_cast_or_null<ParmVarDecl>(o.place.root);
-      if (!PV || o.place.proj.empty() || !(o.bits & (MOVED | FREED)))
+      const Place &OP = o.place();
+      auto *PV = dyn_cast_or_null<ParmVarDecl>(OP.root);
+      if (!PV || OP.proj.empty() || !(o.bits & (MOVED | FREED)))
         continue;
       Ann ra = readAnn(PV->getType());
       if (!ra.isBorrow())
         continue;
-      if (err(L, D_MovedOutOfBorrow, {o.place.name()}))
+      if (err(L, D_MovedOutOfBorrow, {OP.name()}))
         note(o.where, o.bits & FREED ? N_FreedHere : N_MovedHere);
     }
     if (!S.regions.empty())
@@ -2168,12 +2344,12 @@ private:
     erase(S.marks);
     std::set<const VarDecl *> keep;
     for (auto &kv : S.own) {
-      const VarDecl *V = kv.second.place.root;
+      const VarDecl *V = kv.second.place().root;
       if (isa<ParmVarDecl>(V) || L.count(V) || (kv.second.bits & INIT))
         keep.insert(V);
     }
     for (auto it = S.own.begin(); it != S.own.end();)
-      if (!keep.count(it->second.place.root))
+      if (!keep.count(it->second.place().root))
         it = S.own.erase(it);
       else
         ++it;
@@ -2188,20 +2364,40 @@ private:
     prune(S, B);
     reporting = rep;
     const auto &u = ud[B->getBlockID()];
-    std::vector<LiveSet> after;
+    // Live-after sets for each element: one backward walk records what each
+    // step changed, then the forward walk undoes those changes in turn, so
+    // only one set is kept.
+    LiveSet cur;
+    struct Undo {
+      int def = -1; // re-add this after removing the gens
+      llvm::SmallVector<unsigned, 2> added;
+    };
+    std::vector<Undo> undo;
     if (rep) {
-      after.resize(B->size());
-      LiveSet L = liveOut[B->getBlockID()];
+      cur = liveOut[B->getBlockID()];
+      undo.resize(B->size());
       for (size_t i = B->size(); i-- > 0;) {
-        after[i] = L;
-        liveStep(u[i], L);
+        if (u[i].defId >= 0 && cur.b.test(u[i].defId)) {
+          undo[i].def = u[i].defId;
+          cur.b.reset(u[i].defId);
+        }
+        for (unsigned g : u[i].genIds)
+          if (!cur.b.test(g)) {
+            undo[i].added.push_back(g);
+            cur.b.set(g);
+          }
       }
     }
     curBlock = B;
     size_t i = 0;
     for (const CFGElement &El : *B) {
-      if (rep)
-        liveAfter = &after[i];
+      if (rep) {
+        for (unsigned g : undo[i].added)
+          cur.b.reset(g);
+        if (undo[i].def >= 0)
+          cur.b.set(undo[i].def);
+        liveAfter = &cur;
+      }
       curIdx = i;
       defVar = u[i].def;
       transfer(El, S);
@@ -2209,6 +2405,18 @@ private:
     }
     liveAfter = nullptr;
     curBlock = nullptr;
+    // An empty loan set means the same as none; drop them so states stay
+    // small to copy and compare.
+    auto dropEmpty = [](auto &m) {
+      for (auto it = m.begin(); it != m.end();)
+        if (it->second.empty())
+          it = m.erase(it);
+        else
+          ++it;
+    };
+    dropEmpty(S.outer);
+    dropEmpty(S.inner);
+    dropEmpty(S.marks);
     defVar = nullptr;
     reporting = false;
   }
@@ -2263,9 +2471,8 @@ private:
             changed = true;
           } else {
             State j = it->second;
-            joinInto(j, es);
-            if (!(j == it->second)) {
-              it->second = j;
+            if (joinInto(j, es) && !(j == it->second)) {
+              it->second = std::move(j);
               changed = true;
             }
           }
@@ -2339,7 +2546,7 @@ private:
   void dumpState(const CFGBlock *B, const State &S) {
     llvm::errs() << "  [B" << B->getBlockID() << "] out:";
     for (auto &kv : S.own)
-      llvm::errs() << " " << kv.second.place.name() << "="
+      llvm::errs() << " " << kv.second.place().name() << "="
                    << (int)kv.second.bits;
     for (auto &kv : S.outer) {
       llvm::errs() << " " << kv.first->getName() << ":{";

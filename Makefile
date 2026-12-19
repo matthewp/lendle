@@ -14,7 +14,10 @@ $(BUILD)/bc-check: $(BUILD)/Makefile $(wildcard tool/*.cpp tool/*.h)
 test: all
 	python3 tests/run_tests.py
 
+bench: all
+	python3 bench/run.py --timeout $${BENCH_TIMEOUT:-60}
+
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all test clean
+.PHONY: all test bench clean
