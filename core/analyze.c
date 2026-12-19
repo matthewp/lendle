@@ -2434,6 +2434,20 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
       lunion(F, top ? &S->outer : &S->inner, p_root(F, t), outer);
       lunion(F, &S->inner, p_root(F, t), v->inner);
     }
+    // ...and through a borrow from somewhere else (a call's result), in
+    // the locals it mutably borrows: h = slot(&r, 0); h->p = tmp; puts
+    // tmp's loan in r, as the lifetime the two share would in Rust
+    if (alias_one(as) < 0 && p_depth(F, p) > 0 && p_proj(F, p, 0) == PK_DEREF &&
+        is_borrow_var(F, root) && (iset_size(outer) || iset_size(v->inner))) {
+      const struct iset *ls = vm_get(&S->outer, root);
+      for (uint32_t i = 0; i < iset_size(ls); i++) {
+        struct loan L = F->loans[ls->v[i]];
+        if (L.mut && L.place >= 0 && L.param < 0 && L.region < 0 && p_root(F, L.place) != root) {
+          lunion(F, &S->inner, p_root(F, L.place), outer);
+          lunion(F, &S->inner, p_root(F, L.place), v->inner);
+        }
+      }
+    }
   }
 }
 

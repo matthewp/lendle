@@ -1,4 +1,4 @@
-// h38 HOLE: a borrow stored through a pointer that a call returned is recorded on
+// h38 HOLE (fixed): a borrow stored through a pointer that a call returned is recorded on
 // that local pointer only, not on the object it points into.
 #include <stdio.h>
 #include <string.h>
@@ -19,7 +19,7 @@ int main(void) {
     char tmp[16] = "temporary";
     struct holder *h = slot(&r, 0);
     h->p = tmp;          // r.slots[0].p now points at tmp
-  } // known-gap: 'tmp' does not live long enough
+  } // expect-error: 'tmp' does not live long enough
   puts(r.slots[0].p);    // tmp is gone
   return 0;
 }
