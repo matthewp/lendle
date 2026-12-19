@@ -13,6 +13,17 @@ is a variant, and the checker is run once per variant. Each expected error
 must be reported on that line with that text in it, and nothing else may be
 reported. Notes are ignored.
 
+Known gaps and false positives (tests/gaps/) are marked so they flip:
+
+    free(p);   // known-gap: double free of 'p'
+    free(q);   // known-fp: cannot store a borrowed pointer
+
+`known-gap` is an error Rust gives that lendle doesn't yet: the test passes
+while lendle stays silent there and fails once it reports it (then change
+the marker to expect-error). `known-fp` is an error lendle reports but
+shouldn't: the test passes while it is reported and fails once it isn't
+(then delete the marker). Both take (NAME) like expect-error.
+
 Demos also have to build with gcc and clang (-O2, no __LENDLE__), run, and
 print what demos/<name>/expected.txt says (stdin from input.txt, arguments
 from args.txt, if present).
@@ -30,7 +41,7 @@ CLANG = os.environ.get("CLANG", os.path.join(LLVM, "bin", "clang"))
 GCC = os.environ.get("GCC", "gcc")
 OUT = os.path.join(ROOT, "build", "test-out")
 
-EXPECT_RE = re.compile(r"//\s*expect-error(?:\((\w+)\))?:\s*(.*?)\s*(?=//\s*expect-error|$)")
+EXPECT_RE = re.compile(r"//\s*(expect-error|known-gap|known-fp)(?:\((\w+)\))?:\s*(.*?)\s*(?=//\s*(?:expect-error|known-gap|known-fp)|$)")
 DIAG_RE = re.compile(r"^(.*?):(\d+):(\d+): error: (.*)$")
 
 results = []  # (name, ok, detail)
@@ -56,8 +67,9 @@ def local_headers(path):
 
 
 def expectations(path):
-    """{variant or None: [(file, line, text)]}, from path and its local
-    headers (a header's errors are expected in the header)."""
+    """{variant or None: [(file, line, text, kind)]}, from path and its local
+    headers (a header's errors are expected in the header). kind is
+    expect-error, known-gap or known-fp."""
     exp = {None: []}
     for src in [path] + local_headers(path):
         real = os.path.realpath(src)
@@ -65,8 +77,8 @@ def expectations(path):
             text = f.read()
         for n, line in enumerate(text.splitlines(), 1):
             for m in EXPECT_RE.finditer(line):
-                var, msg = m.group(1), m.group(2)
-                exp.setdefault(var, []).append((real, n, msg))
+                kind, var, msg = m.group(1), m.group(2), m.group(3)
+                exp.setdefault(var, []).append((real, n, msg, kind))
         for m in re.finditer(r"#\s*if(?:def)?\s+(?:defined\()?\s*(BUG_\w+)", text):
             exp.setdefault(m.group(1), [])
     return exp
@@ -92,14 +104,27 @@ def verify(path, variant, expected):
     here = os.path.realpath(path)
     def where(f, line):
         return f"line {line}" if f == here else f"{os.path.basename(f)}:{line}"
-    for f, line, text in expected:
+    gaps = fps = 0
+    for f, line, text, kind in expected:
         hit = next((g for g in unmatched if g[0] == f and g[1] == line and text in g[2]), None)
         if hit:
             unmatched.remove(hit)
-        else:
+        if kind == "expect-error" and not hit:
             missing.append(f"{where(f, line)}: expected '{text}'")
+        elif kind == "known-gap":
+            gaps += 1
+            if hit:
+                missing.append(f"{where(f, line)}: known gap '{text}' is now reported: "
+                               "change known-gap to expect-error")
+        elif kind == "known-fp":
+            fps += 1
+            if not hit:
+                missing.append(f"{where(f, line)}: known false positive '{text}' is gone: "
+                               "delete the known-fp marker")
     problems = missing + [f"{where(f, l)}: unexpected '{t}'" for f, l, t in unmatched]
-    return problems, raw, len(got)
+    real = len(got) - sum(1 for e in expected if e[3] == "known-fp" and
+                          any(g[0] == e[0] and g[1] == e[1] and e[2] in g[2] for g in got))
+    return problems, raw, real, gaps, fps
 
 
 def check_file(path, label):
@@ -110,14 +135,20 @@ def check_file(path, label):
         # the default build's expectations apply to every variant too
         if variant:
             expected = exp[None] + expected
-        problems, raw, n = verify(path, variant, expected)
+        problems, raw, n, gaps, fps = verify(path, variant, expected)
         name = f"{label} check" + (f" -D{variant}" if variant else " (clean)" if not expected else "")
         if problems:
             ok_all = False
             record(name, False, "; ".join(problems))
             print("\n".join("        " + l for l in raw.splitlines()))
         else:
-            record(name + (f" [{n} error{'s' if n != 1 else ''} as expected]" if n else " [no errors]"), True)
+            extra = ""
+            if gaps:
+                extra += f", {gaps} known gap{'s' if gaps != 1 else ''}"
+            if fps:
+                extra += f", {fps} known false positive{'s' if fps != 1 else ''}"
+            record(name + (f" [{n} error{'s' if n != 1 else ''} as expected{extra}]" if n
+                           else f" [no errors{extra}]"), True)
     return ok_all
 
 
@@ -254,6 +285,14 @@ def main():
             check_file(os.path.join(unit, f), "unit/" + f)
             if f in NORMAL_BUILD:
                 normal_build(os.path.join(unit, f))
+    # The cases from the soundness-gap hunt against rustc (tests/gaps/README.md)
+    gapdir = os.path.join(ROOT, "tests", "gaps")
+    gapfiles = sorted(f for f in os.listdir(gapdir) if f.endswith(".c")
+                      and (not only or "gaps" in only or any(o in f for o in only)))
+    if gapfiles:
+        print("gap cases (tests/gaps)")
+    for f in gapfiles:
+        check_file(os.path.join(gapdir, f), "gaps/" + f)
     demos = os.path.join(ROOT, "demos")
     for name in sorted(os.listdir(demos)):
         d = os.path.join(demos, name)
