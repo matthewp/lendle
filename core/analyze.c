@@ -773,8 +773,9 @@ lifetimes(r) static void state_clear(struct LT(state, r) *s) {
   s->outer.n = s->inner.n = s->marks.n = s->alias.n = s->same.n = 0;
 }
 
-static void state_swap(struct LT(state, _) *a, struct LT(state, _) *b) {
-  struct LT(state, _) t = *a;
+// (one lifetime for both: each gets what the other borrowed)
+lifetimes(r) static void state_swap(struct LT(state, r) *a, struct LT(state, r) *b) {
+  struct LT(state, r) t = *a;
   *a = *b;
   *b = t;
 }
@@ -2306,6 +2307,12 @@ lifetimes(r) static void check_store_escape(struct LT(fa, r) *F, int32_t p,
     return;
   const struct iset *ls = iset_union(F->A, outer, v->inner);
   if (n == 1) {
+    // *out = a struct value (struct LT(view, a) *out): what it borrows
+    // must have the lifetimes the caller's struct has
+    if (a->rec >= 0 && !a->is_ptr && !a->is_array && self->pargs[i].n) {
+      check_return_loans(F, ls, self->pargs[i].v, self->pargs[i].n, loc, false);
+      return;
+    }
     if (!a->is_ptr || a->kind != LENDLE_PK_NONE || a->fn_ptr)
       return;
     const struct iset *locals = NULL;
@@ -2436,6 +2443,15 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
     outer = v->outer;
   }
   check_store_escape(F, p, a, outer, v, loc);
+  {
+    // ...and through a local alias of the parameter (w = out; w->p = x,
+    // or pp = &out->p; *pp = x)
+    int32_t t = alias_one(aliases(F, S, p));
+    if (t >= 0 && t != p) {
+      struct ann ta = place_ann(F, t);
+      check_store_escape(F, t, &ta, outer, v, loc);
+    }
+  }
   if (ann_borrow(a) && a->lt == F->T->s_static && F->reporting)
     check_static(F, iset_union(F->A, outer, v->inner), loc);
   if (p_depth(F, p) == 0 && !a->is_array) {

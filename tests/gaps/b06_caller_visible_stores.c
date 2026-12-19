@@ -1,4 +1,4 @@
-// b06 BYPASS (k02): "a borrow stored where the caller can see it" is only checked
+// b06 BYPASS (k02, fixed): "a borrow stored where the caller can see it" is only checked
 // for a direct `param->field = ptr` or `*param = ptr`. A local alias of the
 // parameter, a whole-struct assignment or a pointer to the field gets around it.
 #include <stdio.h>
@@ -21,23 +21,23 @@ static void fill_direct(struct view *out) {
 static void fill_a(struct view *out) {
   char tmp[16] = "temp";
   struct view *w = out;
-  w->p = tmp; // known-gap: storing a reference to local variable 'tmp'
+  w->p = tmp; // expect-error: storing a reference to local variable 'tmp'
 }
 // (b) a whole struct value that borrows the local
 static void fill_b(struct view *out) {
   char tmp[16] = "temp";
-  *out = mkview(tmp); // known-gap: storing a reference to local variable 'tmp'
+  *out = mkview(tmp); // expect-error: storing a reference to local variable 'tmp'
 }
 // (c) a compound literal
 static void fill_c(struct view *out) {
   char tmp[16] = "temp";
-  out[0] = (struct view){tmp, 4}; // known-gap: storing a reference to local variable 'tmp'
+  out[0] = (struct view){tmp, 4}; // expect-error: storing a reference to local variable 'tmp'
 }
 // (d) a pointer to the field
 static void fill_d(struct view *out) {
   char tmp[16] = "temp";
   const char **pp = &out->p;
-  *pp = tmp; // known-gap: storing a reference to local variable 'tmp'
+  *pp = tmp; // expect-error: storing a reference to local variable 'tmp'
 }
 
 int main(int argc, char **argv) {
