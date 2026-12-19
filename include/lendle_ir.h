@@ -239,7 +239,7 @@ enum lendle_diag_kind {
   LENDLE_D_BorrowPartial, LENDLE_D_OwnArith,
   LENDLE_D_MoveOutOfRef, LENDLE_D_MovedOutOfBorrow, LENDLE_D_MovedOutOfBorrowLocal,
   LENDLE_D_UninitAtReturn, LENDLE_D_InitLeaks, LENDLE_D_FnPtrMismatch,
-  LENDLE_D_OwnFromBorrow, LENDLE_D_OwnFromRaw,
+  LENDLE_D_OwnFromBorrow, LENDLE_D_OwnFromRaw, LENDLE_D_OwnerAsPlainPP,
   LENDLE_D_OwnTempDiscarded, LENDLE_D_OwnTempBorrowed,
   // borrows
   LENDLE_D_UseWhileMut, LENDLE_D_AssignBorrowed, LENDLE_D_MoveBorrowed, LENDLE_D_FreeBorrowed,

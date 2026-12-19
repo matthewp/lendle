@@ -1,4 +1,4 @@
-// h37 HOLE: &owner can be passed for an unannotated `T **` parameter. The callee may
+// h37 HOLE (fixed): &owner can be passed for an unannotated `T **` parameter. The callee may
 // overwrite it with a borrowed pointer; the caller still believes it owns the old value.
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,7 +40,7 @@ int main(void) {
   if (!name)
     return 1;
   char fallback[8] = "none";
-  use_default(&name, fallback); // leaks the strdup; name now points at the stack // known-gap: name
+  use_default(&name, fallback); // leaks the strdup; name now points at the stack // expect-error: 'name' is an owned pointer, but 'use_default' may store a borrowed one
   puts(name);
   free(name);                   // frees stack memory
   return 0;

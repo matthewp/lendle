@@ -2775,6 +2775,17 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
       bool mutDest = pa.kind == LENDLE_PK_MUT || (pa.kind == LENDLE_PK_NONE && !pa.pointee_const);
       argLoans[i] = flow_borrow(F, S, &v, mutDest, arg, aloc, &created[i]);
       createdMut[i] = mutDest;
+      // &owner for a checked T ** parameter: the callee may put a borrowed
+      // pointer where the caller keeps an owner (Rust: &mut Box<T> isn't
+      // &mut &T)
+      if (known && v.has_addr && mutDest && !pa.pointee_const && pa.inner_kind != LENDLE_PK_OWN &&
+          F->reporting && !F->tu->sigs[n->sig].system && !F->tu->sigs[n->sig].unsafe_file) {
+        struct ann oa = place_ann(F, v.addr);
+        lendle_id pt = nodes[arg].type >= 0 ? F->tu->types[nodes[arg].type].pointee : -1;
+        if (ann_own(&oa) && !oa.is_array && pt >= 0 && F->tu->types[pt].is_ptr)
+          err(F, aloc, LENDLE_D_OwnerAsPlainPP, 2, place_name(F, v.addr),
+              callee_name(F, sig->name, "the callee"));
+      }
       if (known && ann_borrow(&pa) && sig->plt[i] == F->T->s_static && F->reporting)
         check_static(F, iset_union(A, argLoans[i], v.inner), aloc);
       // &p for a T ** (strtok_r's saveptr, strtol's end): the result may

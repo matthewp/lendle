@@ -114,6 +114,7 @@ static const DiagSpec kDiags[] = {
     {DiagnosticsEngine::Error, "'%0' doesn't match the function pointer type it is converted to: %1"},
     {DiagnosticsEngine::Error, "cannot store a borrowed pointer in owned '%0'"},
     {DiagnosticsEngine::Error, "cannot take ownership of a pointer returned by unannotated '%0'"},
+    {DiagnosticsEngine::Error, "'%0' is an owned pointer, but '%1' may store a borrowed one in it: declare the parameter 'T *own *'"},
     {DiagnosticsEngine::Error, "owned pointer returned by '%0' is discarded (leak)"},
     {DiagnosticsEngine::Error, "owned pointer returned by '%0' is only borrowed, so it is never freed (leak)"},
     {DiagnosticsEngine::Error, "cannot use '%0' because it is mutably borrowed"},
