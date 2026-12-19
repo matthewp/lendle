@@ -137,6 +137,6 @@ int chain(int n) {
     v2 = v1;
     v1 = v0;
   }
-  x = 2; // x is still borrowed through v64 // known-gap: cannot assign to 'x' because it is borrowed
+  x = 2; // x is still borrowed through v64 // expect-error: cannot assign to 'x' because it is borrowed
   return v64 ? *v64 : 0;
 }

@@ -38,15 +38,16 @@ void sb_append(struct sb *b, const char *s) {
 void mut_after_field_free(void) {
   struct sb *b = sb_new("x");
   free(b->data);
-  sb_append(b, "y"); // callee uses freed b->data // known-gap: cannot borrow '*b' while 'b->data' is moved out or freed
-  sb_free(b);
+  sb_append(b, "y"); // callee uses freed b->data // expect-error: cannot borrow '*b' while 'b->data' is moved out or freed
+  // the rejected borrow doesn't repair b->data, as in Rust
+  sb_free(b); // expect-error: cannot move 'b' while 'b->data' is moved out or uninitialized
 }
 
 // (b) field freed, then the struct is lent shared
 void ref_after_field_free(void) {
   struct sb *b = sb_new("x");
   free(b->data);
-  printf("%zu\n", sb_len(b)); // callee reads freed b->data // known-gap: cannot borrow '*b' while 'b->data' is moved out or freed
+  printf("%zu\n", sb_len(b)); // callee reads freed b->data // expect-error: cannot borrow '*b' while 'b->data' is moved out or freed
   b->data = NULL;
   sb_free(b);
 }
@@ -55,6 +56,6 @@ void ref_after_field_free(void) {
 void local_struct(void) {
   struct sb s = {strdup("x"), 1};
   free(s.data);
-  sb_append(&s, "y"); // known-gap: cannot borrow 's' while 's.data' is moved out or freed
-  free(s.data);
+  sb_append(&s, "y"); // expect-error: cannot borrow 's' while 's.data' is moved out or freed
+  free(s.data); // expect-error: double free of 's.data'
 }

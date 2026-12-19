@@ -231,6 +231,7 @@ enum lendle_diag_kind {
   // ownership
   LENDLE_D_UseMoved, LENDLE_D_UseFreed, LENDLE_D_UseUninit, LENDLE_D_DoubleFree, LENDLE_D_Leak, LENDLE_D_LeakMaybe,
   LENDLE_D_LeakParam, LENDLE_D_Overwrite, LENDLE_D_FreeLeaksField, LENDLE_D_MovePartial,
+  LENDLE_D_BorrowPartial, LENDLE_D_OwnArith,
   LENDLE_D_MoveOutOfRef, LENDLE_D_MovedOutOfBorrow, LENDLE_D_OwnFromBorrow, LENDLE_D_OwnFromRaw,
   LENDLE_D_OwnTempDiscarded, LENDLE_D_OwnTempBorrowed,
   // borrows
@@ -245,6 +246,8 @@ enum lendle_diag_kind {
   // declarations
   LENDLE_D_NeedAnn, LENDLE_D_UndeclaredLt, LENDLE_D_ElideFail, LENDLE_D_ElideNoInput,
   LENDLE_D_ElideSeveral, LENDLE_D_ReturnOwnNeedsOwn,
+  // limits
+  LENDLE_D_GaveUp,
   // notes
   LENDLE_N_MovedHere, LENDLE_N_FreedHere, LENDLE_N_BorrowHere, LENDLE_N_UsedLater, LENDLE_N_DeclaredHere,
   LENDLE_N_AllocHere, LENDLE_N_RegionOpened, LENDLE_N_Info,

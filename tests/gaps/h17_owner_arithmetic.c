@@ -12,7 +12,7 @@ void trim_and_free(void) {
   if (!p)
     return;
   while (*p == ' ')
-    p++; // known-gap: cannot advance owned pointer 'p'
+    p++; // expect-error: cannot advance owned pointer 'p'
   puts(p);
   free(p); // not the pointer malloc returned
 }
@@ -22,6 +22,6 @@ void advance_and_free(void) {
   char *p = malloc(16);
   if (!p)
     return;
-  p += 4; // known-gap: cannot advance owned pointer 'p'
+  p += 4; // expect-error: cannot advance owned pointer 'p'
   free(p);
 }

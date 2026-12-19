@@ -831,9 +831,30 @@ lifetimes(r) static bool struct_owns(struct LT(fa, r) *F, const struct ann *a) {
 }
 
 // Set every owned field of struct storage P (nested members included).
+// Whether owned place P is moved out or freed on some path.
+lifetimes(r) static bool own_dead(struct LT(fa, r) *F, const struct LT(state, r) *S, int32_t p) {
+  bool found;
+  uint32_t i = own_find(&S->owned, place_ord(F, p), &found);
+  return found && (S->owned.v[i].bits & (MOVED | FREED));
+}
+
+// erase_sub, but owned places that are moved out or freed stay that way:
+// lending a struct with a dead field is an error (BorrowPartial), and the
+// callee isn't taken to have repaired it.
+lifetimes(r) static void erase_live(struct LT(fa, r) *F, struct LT(state, r) *S, int32_t p) {
+  uint32_t k = 0, dp = p_depth(F, p);
+  for (uint32_t i = 0; i < S->owned.n; i++) {
+    int32_t q = ord_place(F, S->owned.v[i].ord);
+    if (p_depth(F, q) > dp && is_prefix(F, p, q) && !(S->owned.v[i].bits & (MOVED | FREED)))
+      continue;
+    S->owned.v[k++] = S->owned.v[i];
+  }
+  S->owned.n = k;
+}
+
 lifetimes(r) static void set_fields(struct LT(fa, r) *F, struct LT(state, r) *S,
                                     int32_t p, lendle_id rec, uint8_t bits, lendle_loc loc,
-                                    uint32_t depth) {
+                                    uint32_t depth, bool keep_dead) {
   const struct lendle_record *R = &F->tu->records[rec];
   if (!R->has_def || R->is_union || depth > 8)
     return;
@@ -841,20 +862,23 @@ lifetimes(r) static void set_fields(struct LT(fa, r) *F, struct LT(state, r) *S,
     int32_t f = R->fields.v[i];
     struct ann fa = type_ann(F, F->tu->fields[f].type);
     if (ann_own(&fa) && !fa.is_array) {
+      if (keep_dead && own_dead(F, S, p_field(F, p, f)))
+        continue;
       erase_sub(F, S, p_field(F, p, f));
       set_own(F, S, p_field(F, p, f), bits, loc);
     } else if (struct_owns(F, &fa))
-      set_fields(F, S, p_field(F, p, f), fa.rec, bits, loc, depth + 1);
+      set_fields(F, S, p_field(F, p, f), fa.rec, bits, loc, depth + 1, keep_dead);
   }
 }
 
 // The callee may have replaced them, but the owned fields of struct
 // storage P are still valid and owned (it can't leave them freed).
-lifetimes(r) static void own_fields_init(struct LT(fa, r) *F,
-                                         struct LT(state, r) *S, int32_t p, lendle_loc loc) {
+// keep_dead: fields already moved out or freed stay so (see erase_live).
+lifetimes(r) static void own_fields_init(struct LT(fa, r) *F, struct LT(state, r) *S, int32_t p,
+                                         lendle_loc loc, bool keep_dead) {
   struct ann a = place_ann(F, p);
   if (struct_owns(F, &a))
-    set_fields(F, S, p, a.rec, INIT, loc, 0);
+    set_fields(F, S, p, a.rec, INIT, loc, 0, keep_dead);
 }
 
 // Join `from` into `into`; whether `into` changed (ignoring move/free
@@ -1542,6 +1566,28 @@ lifetimes(r) static const struct iset *ref(r) targets(struct LT(fa, r) *F,
   return iset_add(F->A, aliases(F, S, q), q);
 }
 
+// What variable `self` points to after it is given v. Places through
+// self's old value are gone with it, and paths are kept short so a cursor
+// walking a list (n = n->next) doesn't grow a new place per iteration.
+enum { ALIAS_DEPTH = 6 };
+lifetimes(r) static const struct iset *ref(r) alias_targets(struct LT(fa, r) *F,
+                                                            const struct LT(state, r) *S,
+                                                            const struct LT(absval, r) *v,
+                                                            int32_t self) {
+  const struct iset *ts = targets(F, S, v);
+  uint32_t n = iset_size(ts), keep = 0;
+  for (uint32_t i = 0; i < n; i++)
+    if (p_root(F, ts->v[i]) != self && p_depth(F, ts->v[i]) <= ALIAS_DEPTH)
+      keep++;
+  if (keep == n)
+    return ts;
+  const struct iset *r = NULL;
+  for (uint32_t i = 0; i < n; i++)
+    if (p_root(F, ts->v[i]) != self && p_depth(F, ts->v[i]) <= ALIAS_DEPTH)
+      r = iset_add(F->A, r, ts->v[i]);
+  return r;
+}
+
 // The ownership state of P changed to bits: the same in what P aliases.
 lifetimes(r) static void set_own_aliases(struct LT(fa, r) *F, struct LT(state, r) *S,
                                          int32_t p, uint8_t bits, lendle_loc where) {
@@ -1687,10 +1733,36 @@ lifetimes(r) static void free_value(struct LT(fa, r) *F, struct LT(state, r) *S,
     flow_own(F, S, v, d, aloc);
 }
 
+// Borrowing struct storage Q whole while an owned field in it is moved
+// out or freed (Rust: borrow of a partially moved value). Fields that are
+// merely uninitialized are fine (a fresh malloc passed to an init
+// function).
+lifetimes(r) static void borrow_partial(struct LT(fa, r) *F, const struct LT(state, r) *S,
+                                        int32_t q, int32_t shown, lendle_loc loc) {
+  for (uint32_t i = 0; i < S->owned.n; i++) {
+    int32_t op = ord_place(F, S->owned.v[i].ord);
+    uint8_t b = S->owned.v[i].bits;
+    if (op == q || !(b & (MOVED | FREED)) || !is_prefix(F, q, op))
+      continue;
+    if (err(F, loc, LENDLE_D_BorrowPartial, 2, place_name(F, shown), place_name(F, op)))
+      note(F, S->owned.v[i].where, (b & FREED) ? LENDLE_N_FreedHere : LENDLE_N_MovedHere, 0, NULL);
+    return;
+  }
+}
+
 lifetimes(r) static void borrow_at(struct LT(fa, r) *F, struct LT(state, r) *S,
                                    int32_t q, bool mut_dest, int32_t site, lendle_loc loc,
                                    const struct iset *ref(r) *mut(_) out,
                                    struct LT(ivec, r) *created) {
+  if (F->reporting) {
+    struct ann qa = place_ann(F, q);
+    if (!qa.is_ptr && !qa.is_array && qa.rec >= 0 && rec_has_own(F, qa.rec, 0)) {
+      borrow_partial(F, S, q, q, loc);
+      const struct iset *as = aliases(F, S, q);
+      for (uint32_t i = 0; i < iset_size(as); i++)
+        borrow_partial(F, S, as->v[i], q, loc);
+    }
+  }
   int32_t id = mk_loan(F, site, loc, q, mut_dest);
   if (through_ref(F, q, p_depth(F, q)) && mut_dest) {
     if (F->reporting)
@@ -1984,7 +2056,7 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
       // reached is about the old target (a cursor moving along a list)
       erase_sub(F, S, root);
       if (tracks_alias(F, root))
-        vm_set(F->A, &S->alias, root, targets(F, S, v));
+        vm_set(F->A, &S->alias, root, alias_targets(F, S, v, root));
     }
   } else {
     vm_union(F->A, &S->inner, root, outer);
@@ -2175,7 +2247,7 @@ lifetimes(r) static void decl_stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
     if (init < 0) {
       // struct box b; -- its owned fields hold nothing yet
       if (struct_owns(F, &a))
-        set_fields(F, S, var, a.rec, UNINIT, 0, 0);
+        set_fields(F, S, var, a.rec, UNINIT, 0, 0, false);
       continue;
     }
     if (nodes[init].kind == LENDLE_N_INITLIST) {
@@ -2309,17 +2381,17 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
         else if (v.has_place && (ann_own(&v.ann) || v.ann.kind == LENDLE_PK_MUT))
           q = p_deref(F, v.place);
         if (q >= 0) {
-          erase_sub(F, S, q);
+          erase_live(F, S, q);
           if (p_depth(F, q) == 1)
             ivec_erase_sorted(&S->fresh, p_root(F, q));
           // a local struct's owned fields are still owned afterwards
           if (!p_has_deref(F, q))
-            own_fields_init(F, S, q, aloc);
+            own_fields_init(F, S, q, aloc, true);
           const struct iset *as = aliases(F, S, q);
           for (uint32_t k = 0; k < iset_size(as); k++) {
-            erase_sub(F, S, as->v[k]);
+            erase_live(F, S, as->v[k]);
             if (!p_has_deref(F, as->v[k]))
-              own_fields_init(F, S, as->v[k], aloc);
+              own_fields_init(F, S, as->v[k], aloc, true);
           }
         }
       }
@@ -2535,6 +2607,14 @@ lifetimes(r) static void return_stmt(struct LT(fa, r) *F, struct LT(state, r) *S
   }
 }
 
+// p++ / p += n on an owner: it would no longer be what malloc returned
+// (Rust can't advance a Box at all).
+lifetimes(r) static void own_arith(struct LT(fa, r) *F, int32_t p, lendle_loc loc) {
+  struct ann a = place_ann(F, p);
+  if (ann_own(&a) && !a.is_array)
+    err(F, loc, LENDLE_D_OwnArith, 1, place_name(F, p), NULL);
+}
+
 lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
                               int32_t e) {
   const struct lendle_node *nodes = F->nodes;
@@ -2604,6 +2684,7 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
     } else if (n->op == LENDLE_U_INCDEC) {
       int32_t p = place_of(F, n->a);
       if (p >= 0) {
+        own_arith(F, p, n->loc);
         own_use(F, S, p, n->loc, false, false);
         if (through_ref(F, p, p_depth(F, p)))
           err(F, n->loc, LENDLE_D_AssignThroughRef, 1, place_name(F, p), NULL);
@@ -2622,6 +2703,7 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
     } else if (n->op == LENDLE_B_COMPOUND) {
       int32_t p = place_of(F, n->a);
       if (p >= 0) {
+        own_arith(F, p, n->loc);
         own_use(F, S, p, n->loc, false, false);
         if (through_ref(F, p, p_depth(F, p)))
           err(F, n->loc, LENDLE_D_AssignThroughRef, 1, place_name(F, p), NULL);
@@ -2865,7 +2947,7 @@ lifetimes(r) static void entry_state(struct LT(fa, r) *F, struct LT(state, r) *S
     if (ann_own(&a))
       set_own(F, S, p, INIT, 0);
     if (struct_owns(F, &a))
-      set_fields(F, S, p, a.rec, INIT, 0, 0);
+      set_fields(F, S, p, a.rec, INIT, 0, 0, false);
     if (ann_borrow(&a) && i < self->np)
       vm_union(F->A, &S->outer, p, iset_one(F->A, mk_param_loan(F, p, self->plt[i])));
     if (i < self->np)
@@ -3102,8 +3184,10 @@ lifetimes(r) static void dataflow(struct LT(fa, r) *F) {
 
   double t0 = prof_now();
   bool changed = true;
-  int iter = 0;
-  while (changed && iter++ < 60) {
+  // The transfer functions only add (bits, loans), so this settles; the
+  // limit is a guard, and hitting it is reported, not silently ignored.
+  uint32_t iter = 0, limit = 1000 + 4 * fn->nvars;
+  while (changed && iter++ < limit) {
     changed = false;
     for (uint32_t i = 0; i < F->order.n; i++) {
       int32_t b = F->order.v[i];
@@ -3118,6 +3202,8 @@ lifetimes(r) static void dataflow(struct LT(fa, r) *F) {
   double t1 = prof_now();
   if (F->T->profile)
     prof_add(P_FIX, t1 - t0);
+  if (changed)
+    diag_error(F->D, fn->rbrace, LENDLE_D_GaveUp, 1, F->tu->strs[fn->name], NULL);
 
   // reporting pass
   int32_t diffMin = -1;

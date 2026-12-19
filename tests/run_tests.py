@@ -30,6 +30,7 @@ from args.txt, if present).
 """
 import os
 import re
+import resource
 import subprocess
 import sys
 
@@ -84,11 +85,18 @@ def expectations(path):
     return exp
 
 
+def limit_memory():
+    # homelab2 has 3 GB of RAM: a checker bug that blows up must not take
+    # the machine down with it (the same cap as make bench)
+    mb = int(os.environ.get("TEST_MEM_MB", "1500"))
+    resource.setrlimit(resource.RLIMIT_AS, (mb << 20, mb << 20))
+
+
 def run_checker(path, variant):
     args = [LENDLE, path, "--", "-I" + INCLUDE]
     if variant:
         args.append("-D" + variant)
-    p = subprocess.run(args, capture_output=True, text=True)
+    p = subprocess.run(args, capture_output=True, text=True, preexec_fn=limit_memory, timeout=120)
     errs = []
     for line in (p.stdout + p.stderr).splitlines():
         m = DIAG_RE.match(line)
@@ -265,7 +273,7 @@ def self_check():
             record("self/" + f, True)
             continue
         p = subprocess.run([LENDLE, path, "--", "-I" + INCLUDE, "-I" + core],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, preexec_fn=limit_memory, timeout=120)
         out = p.stdout + p.stderr
         diags = [l for l in out.splitlines() if re.search(r": (error|warning): ", l)]
         record("self/" + f, p.returncode == 0 and not diags,

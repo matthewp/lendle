@@ -90,7 +90,7 @@ struct DiagSpec {
   const char *text;
 };
 
-static const DiagSpec kDiags[LENDLE_D_Count] = {
+static const DiagSpec kDiags[] = {
     {DiagnosticsEngine::Error, "use of moved value '%0'"},
     {DiagnosticsEngine::Error, "use of '%0' after it was freed"},
     {DiagnosticsEngine::Error, "use of uninitialized owned pointer '%0'"},
@@ -101,6 +101,8 @@ static const DiagSpec kDiags[LENDLE_D_Count] = {
     {DiagnosticsEngine::Error, "assigning to '%0' leaks the owned pointer it held"},
     {DiagnosticsEngine::Error, "freeing '%0' leaks '%1', which it owns"},
     {DiagnosticsEngine::Error, "cannot move '%0' while '%1' is moved out or uninitialized"},
+    {DiagnosticsEngine::Error, "cannot borrow '%0' while '%1' is moved out or freed"},
+    {DiagnosticsEngine::Error, "cannot advance owned pointer '%0': free() needs the pointer the allocation returned; advance a borrow of it instead (char *q = %0;)"},
     {DiagnosticsEngine::Error, "cannot move out of '%0', which is behind a shared reference"},
     {DiagnosticsEngine::Error, "'%0' is moved out of a borrowed struct and not replaced before returning"},
     {DiagnosticsEngine::Error, "cannot store a borrowed pointer in owned '%0'"},
@@ -138,6 +140,7 @@ static const DiagSpec kDiags[LENDLE_D_Count] = {
     {DiagnosticsEngine::Error, "cannot infer what the pointer returned by '%0' points to: it has no pointer parameter to borrow from; write 'own' if the caller must free it, or 'ref(static)'"},
     {DiagnosticsEngine::Error, "cannot infer which parameter the pointer returned by '%0' borrows from: it has several; annotate the return type (own, or ref(a)/mut(a) with lifetimes(a)) or mark the function unsafe"},
     {DiagnosticsEngine::Error, "'%0' returns owned memory, but its return type has no 'own' (an unannotated pointer result is a borrow of its pointer parameter); write 'own' after the '*'"},
+    {DiagnosticsEngine::Error, "lendle gave up on '%0': its dataflow did not settle within the iteration limit, so it is not fully checked"},
     {DiagnosticsEngine::Note, "moved here"},
     {DiagnosticsEngine::Note, "freed here"},
     {DiagnosticsEngine::Note, "borrow of '%0' created here"},
@@ -147,6 +150,8 @@ static const DiagSpec kDiags[LENDLE_D_Count] = {
     {DiagnosticsEngine::Note, "region opened here"},
     {DiagnosticsEngine::Note, "%0"},
 };
+static_assert(sizeof kDiags / sizeof kDiags[0] == LENDLE_D_Count,
+              "one text per enum lendle_diag_kind");
 
 namespace {
 
