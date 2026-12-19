@@ -124,3 +124,30 @@ int no_ann(void) {
 
 const char *ref(_) two_inputs(const char *ref(_) a, const char *ref(_) b); // expect-error: cannot infer the lifetime
 const int *ref(_) no_inputs(void);  // expect-error: cannot infer the lifetime
+
+// elision: one input lifetime flows to an '_' output
+const char *ref(_) trim(const char *ref(_) s) {
+  while (*s == ' ')
+    s++;
+  return s;
+}
+
+void sink(char *own p) { free(p); }
+void move_while_borrowed(void) {
+  char *own buf = malloc(8);
+  if (!buf) return;
+  buf[0] = 0;
+  const char *ref(_) t = trim(buf);
+  sink(buf);                   // expect-error: cannot move out of 'buf' because it is borrowed
+  printf("%s\n", t);
+}
+
+void elided_result_borrows(void) {
+  char *own buf = malloc(8);
+  if (!buf) return;
+  buf[0] = 0;
+  const char *ref(_) t = trim(buf);
+  buf[0] = 'x';                // expect-error: cannot assign to '*buf' because it is borrowed
+  printf("%s\n", t);
+  free(buf);
+}
