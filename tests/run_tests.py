@@ -43,16 +43,31 @@ def record(name, ok, detail=""):
     sys.stdout.flush()
 
 
+def local_headers(path):
+    """Headers next to path that it includes with #include "x.h"."""
+    d = os.path.dirname(path)
+    out = []
+    with open(path) as f:
+        for m in re.finditer(r'#\s*include\s+"([^"/]+\.h)"', f.read()):
+            h = os.path.join(d, m.group(1))
+            if os.path.exists(h):
+                out.append(h)
+    return out
+
+
 def expectations(path):
-    """{variant or None: [(line, text)]}"""
+    """{variant or None: [(file, line, text)]}, from path and its local
+    headers (a header's errors are expected in the header)."""
     exp = {None: []}
-    with open(path) as f:
-        for n, line in enumerate(f, 1):
+    for src in [path] + local_headers(path):
+        real = os.path.realpath(src)
+        with open(src) as f:
+            text = f.read()
+        for n, line in enumerate(text.splitlines(), 1):
             for m in EXPECT_RE.finditer(line):
-                var, text = m.group(1), m.group(2)
-                exp.setdefault(var, []).append((n, text))
-    with open(path) as f:
-        for m in re.finditer(r"#\s*if(?:def)?\s+(?:defined\()?\s*(BUG_\w+)", f.read()):
+                var, msg = m.group(1), m.group(2)
+                exp.setdefault(var, []).append((real, n, msg))
+        for m in re.finditer(r"#\s*if(?:def)?\s+(?:defined\()?\s*(BUG_\w+)", text):
             exp.setdefault(m.group(1), [])
     return exp
 
@@ -65,10 +80,8 @@ def run_checker(path, variant):
     errs = []
     for line in (p.stdout + p.stderr).splitlines():
         m = DIAG_RE.match(line)
-        if m and os.path.samefile(m.group(1), path):
-            errs.append((int(m.group(2)), m.group(4)))
-        elif m:
-            errs.append((int(m.group(2)), m.group(1) + ": " + m.group(4)))
+        if m:
+            errs.append((os.path.realpath(m.group(1)), int(m.group(2)), m.group(4)))
     return errs, p.stdout + p.stderr
 
 
@@ -76,13 +89,16 @@ def verify(path, variant, expected):
     got, raw = run_checker(path, variant)
     missing = []
     unmatched = list(got)
-    for line, text in expected:
-        hit = next((g for g in unmatched if g[0] == line and text in g[1]), None)
+    here = os.path.realpath(path)
+    def where(f, line):
+        return f"line {line}" if f == here else f"{os.path.basename(f)}:{line}"
+    for f, line, text in expected:
+        hit = next((g for g in unmatched if g[0] == f and g[1] == line and text in g[2]), None)
         if hit:
             unmatched.remove(hit)
         else:
-            missing.append(f"line {line}: expected '{text}'")
-    problems = missing + [f"line {l}: unexpected '{t}'" for l, t in unmatched]
+            missing.append(f"{where(f, line)}: expected '{text}'")
+    problems = missing + [f"{where(f, l)}: unexpected '{t}'" for f, l, t in unmatched]
     return problems, raw, len(got)
 
 
@@ -133,14 +149,14 @@ def build_and_run(demo_dir, name, cc, ccname):
 
 STRIP = [
     (r'#include\s+"lendle\.h"\s*\n', ""),
-    (r"#pragma\s+lendle\s+checked\s*\n", ""),
+    (r"#pragma\s+lendle\s+\w+(\s*\(\s*\w+\s*\))?\s*\n", ""),
     (r"\bLT\(\s*(\w+)\s*,[^)]*\)", r"\1"),
     (r"\blifetimes\([^)]*\)\s*", ""),
     (r"\b(ref|mut)\(\s*\w+\s*\)\s?", ""),
     (r"\bown\b\s?", ""),
     (r"\bregion_mark\b\s*", ""),
     (r"\bregion_release\b\s*", ""),
-    (r"\bunchecked\b\s*", ""),
+    (r"\b(unsafe|unchecked)\b\s*", ""),
 ]
 
 
@@ -170,10 +186,11 @@ def same_code(demo_dir, name):
     return ok
 
 
-# The C checker core checks itself: every file must carry `#pragma lendle
-# checked` and pass with no diagnostics at all. The unchecked blocks are
-# counted so a new one can't slip in without README's justification.
-UNCHECKED_BUDGET = 2  # both in core/arena.c; see README "Self-check"
+# The C checker core checks itself: every file (checked by default, with
+# its headers) must pass with no diagnostics at all, and none may opt out
+# with `#pragma lendle unsafe(file)` or unsafe functions. The unsafe blocks
+# are counted so a new one can't slip in without README's justification.
+UNSAFE_BUDGET = 2  # both in core/arena.c; see README "Self-check"
 
 
 def self_check():
@@ -185,9 +202,12 @@ def self_check():
         with open(path) as fh:
             src = fh.read()
         code = re.sub(r"//[^\n]*|/\*.*?\*/", "", src, flags=re.S)
-        blocks += len(re.findall(r"\bunchecked\s*\{", code))
-        if "#pragma lendle checked" not in src:
-            record("self/" + f, False, "missing #pragma lendle checked")
+        blocks += len(re.findall(r"\b(?:unsafe|unchecked)\s*\{", code))
+        if re.search(r"#\s*pragma\s+lendle\s+unsafe", code):
+            record("self/" + f, False, "opts out with #pragma lendle unsafe(file)")
+            continue
+        if re.search(r"\b(?:unsafe|unchecked)\b(?!\s*\{)", code):
+            record("self/" + f, False, "has an unsafe function")
             continue
         if not f.endswith(".c"):
             record("self/" + f, True)
@@ -198,8 +218,8 @@ def self_check():
         diags = [l for l in out.splitlines() if re.search(r": (error|warning): ", l)]
         record("self/" + f, p.returncode == 0 and not diags,
                "; ".join(diags[:3]) or out.strip()[:300])
-    record(f"self: {blocks} unchecked blocks (budget {UNCHECKED_BUDGET})",
-           blocks <= UNCHECKED_BUDGET)
+    record(f"self: {blocks} unsafe blocks (budget {UNSAFE_BUDGET})",
+           blocks <= UNSAFE_BUDGET)
 
 
 def main():

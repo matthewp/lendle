@@ -30,8 +30,6 @@
 
 #include "core.h"
 
-#pragma lendle checked
-
 // ---------------------------------------------------------------------------
 // Ownership bits, places, loans, values, states
 
@@ -137,6 +135,7 @@ struct lifetimes(r) fa {
   const struct LT(sig, r) *ref(r) sigs;
   const struct LT(sig, r) *ref(r) self;
   struct diags *mut(r) D;
+  struct ann *mut(r) vann; // by var: its annotation, defaults applied
 
   struct place *mut(r) places;
   uint32_t nplaces, cplaces;
@@ -195,8 +194,7 @@ lifetimes(r) static struct ann type_ann(const struct LT(fa, r) *ref(_) F, lendle
 }
 
 lifetimes(r) static struct ann var_ann(const struct LT(fa, r) *ref(_) F, int32_t v) {
-  const struct lendle_var *ref(_) vars = F->vars;
-  return ann_of(F->T, vars[v].type);
+  return F->vann[v];
 }
 
 lifetimes(r) static const char *ref(r) var_name(const struct LT(fa, r) *ref(_) F, int32_t v) {
@@ -337,7 +335,18 @@ lifetimes(r) static bool overlap(const struct LT(fa, r) *ref(_) F, int32_t a, in
 }
 
 lifetimes(r) static struct ann place_ann(const struct LT(fa, r) *ref(_) F, int32_t p) {
+  if (F->places[p].pk == PK_ROOT)
+    return var_ann(F, p); // root places have the variable's id
   return type_ann(F, F->places[p].type);
+}
+
+// The annotation of the value an lvalue node names: a variable's own
+// (defaults applied), else its type's.
+lifetimes(r) static struct ann node_ann(const struct LT(fa, r) *ref(_) F, int32_t e) {
+  const struct lendle_node *ref(r) n = &F->nodes[e];
+  if (n->kind == LENDLE_N_VAR && n->var >= 0)
+    return var_ann(F, n->var);
+  return type_ann(F, n->type);
 }
 
 // Ownership entries are ordered by when the original checker would have
@@ -1733,7 +1742,7 @@ lifetimes(r) static struct LT(absval, r) read_place(struct LT(fa, r) *mut(_) F,
   struct LT(absval, r) v = av_unknown();
   int32_t sub = n->a;
   int32_t p = place_of(F, sub);
-  struct ann a = type_ann(F, nodes[sub].type);
+  struct ann a = node_ann(F, sub);
   v.ann = a;
   if (p < 0) {
     struct LT(absval, r) b = val(F, sub);
@@ -1788,7 +1797,7 @@ lifetimes(r) static struct LT(absval, r) assign(struct LT(fa, r) *mut(_) F,
   int32_t p = place_of(F, n->a);
   if (p < 0)
     return v;
-  struct ann a = type_ann(F, nodes[n->a].type);
+  struct ann a = node_ann(F, n->a);
   if (through_ref(F, p, p_depth(F, p)))
     err(F, n->loc, LENDLE_D_AssignThroughRef, 1, place_name(F, p), NULL);
   own_use(F, S, p, n->loc, false, false);
@@ -1850,12 +1859,9 @@ lifetimes(r) static void decl_stmt(struct LT(fa, r) *mut(_) F, struct LT(state, 
                                    int32_t e) {
   const struct lendle_node *ref(r) nodes = F->nodes;
   const struct lendle_node *ref(r) n = &nodes[e];
-  const struct lendle_var *ref(r) vars = F->vars;
   for (uint32_t i = 0; i + 1 < n->list.n; i += 2) {
     int32_t var = n->list.v[i], init = n->list.v[i + 1];
     struct ann a = var_ann(F, var);
-    if (a.is_ptr && a.kind == LENDLE_PK_NONE && !a.fn_ptr)
-      err(F, vars[var].loc, LENDLE_D_NeedAnnLocal, 1, var_name(F, var), NULL);
     vm_erase(&S->outer, var);
     vm_erase(&S->inner, var);
     vm_erase(&S->marks, var);
@@ -1922,7 +1928,7 @@ lifetimes(r) static const struct iset *ref(r) lt_get(const struct arena *ref(r) 
 }
 
 static const struct sig no_sig = {CALLEE_FNPTR, 0, NULL, NULL, NULL, {false, false, false, false, 0, 0, LT_NONE, -1, {NULL, 0}},
-                                  LT_NONE, {NULL, 0}, false, false, false, false, B_NONE};
+                                  LT_NONE, {NULL, 0}, false, false, false, false, B_NONE, false, RET_OK};
 
 lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *mut(_) F,
                                               struct LT(state, r) *mut(_) S, int32_t e) {
@@ -2151,6 +2157,18 @@ lifetimes(r) static void return_stmt(struct LT(fa, r) *mut(_) F, struct LT(state
   struct LT(absval, r) v = val(F, n->a);
   const struct LT(sig, r) *ref(r) self = F->self;
   struct ann r = self->ret;
+  // Owned memory returned through an unannotated result (a borrow by
+  // default): say to write own, and count it as moved, not leaked. When
+  // the result couldn't be inferred at all, the declaration's error
+  // already says so.
+  if ((self->ret_inferred || self->ret_fail) &&
+      (v.own_temp || (v.has_place && ann_own(&v.ann) && !v.derived))) {
+    if (!self->ret_fail)
+      err(F, n->loc, LENDLE_D_ReturnOwnNeedsOwn, 1, F->tu->strs[F->fn->name], NULL);
+    struct dest d = {DEST_RETURN, -1};
+    flow_own(F, S, &v, d, n->loc);
+    return;
+  }
   if (ann_own(&r)) {
     struct dest d = {DEST_RETURN, -1};
     flow_own(F, S, &v, d, n->loc);
@@ -2780,6 +2798,133 @@ lifetimes(r) static void dataflow(struct LT(fa, r) *mut(_) F) {
     prof_add(P_REPORT, prof_now() - t1);
 }
 
+// An expression whose value is a fresh owned pointer: a call to a
+// function returning own (malloc, strdup, ...), through casts and ?:.
+lifetimes(r) static bool owned_source(const struct LT(fa, r) *ref(_) F, int32_t e) {
+  while (e >= 0) {
+    const struct lendle_node *ref(r) n = &F->nodes[e];
+    if (n->kind == LENDLE_N_CALL)
+      return n->sig >= 0 && ann_own(&F->sigs[n->sig].ret);
+    if (n->kind == LENDLE_N_COND)
+      return owned_source(F, n->a) || owned_source(F, n->b);
+    bool cast = (n->kind == LENDLE_N_ICAST || n->kind == LENDLE_N_ECAST) &&
+                (n->op == LENDLE_C_NOOP || n->op == LENDLE_C_BITCAST || n->op == LENDLE_C_OTHER);
+    if (!cast && n->kind != LENDLE_N_FULL)
+      return false;
+    e = n->a;
+  }
+  return false;
+}
+
+// An expression whose value is a shared borrow: a ref variable, field or
+// call result, a string literal, or arithmetic on one of those.
+lifetimes(r) static bool shared_source(const struct LT(fa, r) *ref(_) F, int32_t e) {
+  while (e >= 0) {
+    const struct lendle_node *ref(r) n = &F->nodes[e];
+    switch (n->kind) {
+    case LENDLE_N_ICAST:
+    case LENDLE_N_ECAST:
+    case LENDLE_N_FULL:
+      e = n->a;
+      continue;
+    case LENDLE_N_STRING:
+      return true;
+    case LENDLE_N_COND:
+      return shared_source(F, n->a) || shared_source(F, n->b);
+    case LENDLE_N_BINARY:
+      if (n->op == LENDLE_B_ADDITIVE)
+        return shared_source(F, n->a) || shared_source(F, n->b);
+      if (n->op == LENDLE_B_COMMA || n->op == LENDLE_B_ASSIGN)
+        return shared_source(F, n->b);
+      return false;
+    case LENDLE_N_CALL: {
+      if (n->sig < 0)
+        return false;
+      struct ann r = F->sigs[n->sig].ret;
+      return r.is_ptr && r.kind == LENDLE_PK_REF;
+    }
+    default: {
+      struct ann a = node_ann(F, e);
+      return a.is_ptr && !a.is_array && a.kind == LENDLE_PK_REF;
+    }
+    }
+  }
+  return false;
+}
+
+// Each variable's annotation with the defaults applied. An unannotated
+// pointer parameter takes the signature's (a borrow, see build_sig). An
+// unannotated pointer local is own if it is initialized or assigned from
+// a call that returns own (`char *p = malloc(n)`), and otherwise a borrow,
+// whose loans come from its initializer and later assignments like every
+// local's: shared if it points to const or is given a shared borrow,
+// mutable otherwise.
+lifetimes(r) static void infer_vars(struct LT(fa, r) *mut(_) F) {
+  const struct lendle_fn *ref(r) fn = F->fn;
+  const struct lendle_var *ref(r) vars = F->vars;
+  const struct lendle_node *ref(r) nodes = F->nodes;
+  bool *mut(r) owned = arena_zalloc(F->A, fn->nvars + 1);
+  for (uint32_t i = 0; i < fn->nnodes; i++) {
+    const struct lendle_node *ref(r) n = &nodes[i];
+    if (n->kind == LENDLE_N_DECL) {
+      for (uint32_t k = 0; k + 1 < n->list.n; k += 2)
+        if (owned_source(F, n->list.v[k + 1]))
+          owned[n->list.v[k]] = true;
+    } else if (n->kind == LENDLE_N_BINARY && n->op == LENDLE_B_ASSIGN &&
+               nodes[n->a].kind == LENDLE_N_VAR && nodes[n->a].var >= 0) {
+      if (owned_source(F, n->b))
+        owned[nodes[n->a].var] = true;
+    }
+  }
+  bool *mut(r) inferred = arena_zalloc(F->A, fn->nvars + 1);
+  for (uint32_t v = 0; v < fn->nvars; v++) {
+    struct ann a = ann_of(F->T, vars[v].type);
+    if (a.is_ptr && a.kind == LENDLE_PK_NONE && !a.fn_ptr && vars[v].local) {
+      lendle_id pi = vars[v].param;
+      if (pi >= 0) {
+        if ((uint32_t)pi < F->self->np) {
+          a.kind = F->self->params[pi].kind;
+          a.lt = F->self->params[pi].lt;
+        }
+      } else if (owned[v] && !a.is_array) {
+        a.kind = LENDLE_PK_OWN;
+      } else {
+        a.kind = a.pointee_const ? LENDLE_PK_REF : LENDLE_PK_MUT;
+        a.lt = F->T->s_under;
+        inferred[v] = a.kind == LENDLE_PK_MUT;
+      }
+    }
+    F->vann[v] = a;
+  }
+  // Mutable borrows given a shared one become shared; that can make more
+  // locals shared, so repeat until nothing changes.
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (uint32_t i = 0; i < fn->nnodes; i++) {
+      const struct lendle_node *ref(r) n = &nodes[i];
+      if (n->kind == LENDLE_N_DECL) {
+        for (uint32_t k = 0; k + 1 < n->list.n; k += 2) {
+          int32_t v = n->list.v[k];
+          if (inferred[v] && shared_source(F, n->list.v[k + 1])) {
+            F->vann[v].kind = LENDLE_PK_REF;
+            inferred[v] = false;
+            changed = true;
+          }
+        }
+      } else if (n->kind == LENDLE_N_BINARY && n->op == LENDLE_B_ASSIGN &&
+                 nodes[n->a].kind == LENDLE_N_VAR && nodes[n->a].var >= 0) {
+        int32_t v = nodes[n->a].var;
+        if (inferred[v] && shared_source(F, n->b)) {
+          F->vann[v].kind = LENDLE_PK_REF;
+          inferred[v] = false;
+          changed = true;
+        }
+      }
+    }
+  }
+}
+
 lifetimes(r) void analyze_fn(const struct arena *ref(_) A, const struct LT(tuctx, r) *ref(_) T,
                              struct diags *mut(_) D, const struct lendle_fn *ref(r) fn) {
   size_t mark = arena_mark(A);
@@ -2797,6 +2942,8 @@ lifetimes(r) void analyze_fn(const struct arena *ref(_) A, const struct LT(tuctx
   F.D = D;
   F.cur_block = -1;
   F.def_cur = -1;
+  F.vann = arena_alloc(A, (fn->nvars + 1) * sizeof(struct ann));
+  infer_vars(&F);
 
   // root places: one per variable, with the variable's id
   F.cplaces = fn->nvars + 64;

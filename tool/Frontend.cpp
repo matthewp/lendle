@@ -33,6 +33,7 @@
 #undef mut
 #undef lifetimes
 #undef unchecked
+#undef unsafe
 #undef LT
 #undef region_mark
 #undef region_release
@@ -42,33 +43,44 @@ using namespace clang;
 namespace lendle {
 
 // ---------------------------------------------------------------------------
-// Pragmas: #pragma lendle checked marks a file; unchecked expands to
-// _Pragma("lendle unchecked"), and the block after it is found by position.
+// Pragmas. Every file is checked by default. `#pragma lendle unsafe(file)`
+// opts a whole file out. The unsafe macro expands to _Pragma("lendle
+// unsafe"); whether it marks a block or a function is decided later, from
+// what follows it in the source. `#pragma lendle checked` is accepted and
+// ignored (it was the old opt-in), and `unchecked` is an old name for
+// unsafe.
 
 namespace {
 class LendlePragma : public PragmaHandler {
   std::shared_ptr<PragmaInfo> PI;
-  bool unchecked;
+  bool unsafe;
 
 public:
   LendlePragma(llvm::StringRef name, std::shared_ptr<PragmaInfo> PI, bool u)
-      : PragmaHandler(name), PI(std::move(PI)), unchecked(u) {}
+      : PragmaHandler(name), PI(std::move(PI)), unsafe(u) {}
   void HandlePragma(Preprocessor &PP, PragmaIntroducer Intro, Token &Tok) override {
     SourceManager &SM = PP.getSourceManager();
     SourceLocation L = SM.getExpansionLoc(Intro.Loc);
-    if (unchecked)
-      PI->uncheckedLocs.push_back(L);
-    else
-      PI->checkedFiles.insert(SM.getFileID(L));
+    std::vector<std::string> rest; // the tokens after the pragma's name
     Token T = Tok;
-    while (T.isNot(tok::eod))
+    PP.Lex(T);
+    while (T.isNot(tok::eod)) {
+      rest.push_back(PP.getSpelling(T));
       PP.Lex(T);
+    }
+    if (!unsafe)
+      return;
+    if (rest.size() >= 3 && rest[0] == "(" && rest[1] == "file" && rest[2] == ")")
+      PI->unsafeFiles.insert(SM.getFileID(L));
+    else
+      PI->unsafeLocs.push_back(L);
   }
 };
 } // namespace
 
 void registerPragmas(Preprocessor &PP, std::shared_ptr<PragmaInfo> PI) {
   PP.AddPragmaHandler("lendle", new LendlePragma("checked", PI, false));
+  PP.AddPragmaHandler("lendle", new LendlePragma("unsafe", PI, true));
   PP.AddPragmaHandler("lendle", new LendlePragma("unchecked", PI, true));
 }
 
@@ -121,10 +133,11 @@ static const DiagSpec kDiags[LENDLE_D_Count] = {
     {DiagnosticsEngine::Error, "open regions differ between the paths that meet here"},
     {DiagnosticsEngine::Error, "region opened here is still open when the function returns"},
     {DiagnosticsEngine::Error, "pointer '%0' needs an ownership annotation: own, ref(..) or mut(..)"},
-    {DiagnosticsEngine::Error, "return type of '%0' is a pointer without an ownership annotation"},
-    {DiagnosticsEngine::Error, "local pointer '%0' needs an ownership annotation: own, ref(..) or mut(..)"},
     {DiagnosticsEngine::Error, "lifetime '%0' is not declared; add it to lifetimes(...)"},
     {DiagnosticsEngine::Error, "cannot infer the lifetime of the borrow returned by '%0': name it with lifetimes(...)"},
+    {DiagnosticsEngine::Error, "cannot infer what the pointer returned by '%0' points to: it has no pointer parameter to borrow from; write 'own' if the caller must free it, or 'ref(static)'"},
+    {DiagnosticsEngine::Error, "cannot infer which parameter the pointer returned by '%0' borrows from: it has several; annotate the return type (own, or ref(a)/mut(a) with lifetimes(a)) or mark the function unsafe"},
+    {DiagnosticsEngine::Error, "'%0' returns owned memory, but its return type has no 'own' (an unannotated pointer result is a borrow of its pointer parameter); write 'own' after the '*'"},
     {DiagnosticsEngine::Note, "moved here"},
     {DiagnosticsEngine::Note, "freed here"},
     {DiagnosticsEngine::Note, "borrow of '%0' created here"},
@@ -173,8 +186,125 @@ struct TUBuilder {
   std::vector<std::pair<SourceLocation, SourceLocation>> uncheckedRanges;
 
   lendle_tu tu{};
+  const PragmaInfo &PI;
+  llvm::DenseMap<const FunctionDecl *, bool> unsafeFnCache;
 
-  TUBuilder(ASTContext &C) : C(C), SM(C.getSourceManager()) {}
+  TUBuilder(ASTContext &C, const PragmaInfo &PI) : C(C), SM(C.getSourceManager()), PI(PI) {
+    // The core compares lifetimes with these, so they always exist.
+    str("_");
+    str("static");
+    str("region");
+  }
+
+  // Where a declaration comes from: system headers are trusted, and so are
+  // files marked unsafe(file); everything else is checked.
+  bool inSystem(SourceLocation L) const {
+    return L.isValid() && SM.isInSystemHeader(SM.getExpansionLoc(L));
+  }
+  bool inUnsafeFile(SourceLocation L) const {
+    return L.isValid() && PI.unsafeFiles.count(SM.getFileID(SM.getExpansionLoc(L))) > 0;
+  }
+  bool isChecked(SourceLocation L) const {
+    if (L.isInvalid())
+      return false;
+    L = SM.getExpansionLoc(L);
+    if (SM.isWrittenInBuiltinFile(L) || SM.isWrittenInCommandLineFile(L))
+      return false;
+    return !inSystem(L) && !inUnsafeFile(L);
+  }
+
+  // Length of the unsafe / unchecked macro name written at U, else 0.
+  unsigned unsafeWord(SourceLocation U) const {
+    bool bad = false;
+    const char *p = SM.getCharacterData(U, &bad);
+    if (bad || !p)
+      return 0;
+    auto word = [&](const char *w, unsigned n) {
+      return !strncmp(p, w, n) && !isalnum((unsigned char)p[n]) && p[n] != '_';
+    };
+    if (word("unsafe", 6))
+      return 6;
+    if (word("unchecked", 9))
+      return 9;
+    return 0;
+  }
+
+  // Offset of the first character after the macro name at U that isn't
+  // whitespace or a comment, looking no further than `end`.
+  unsigned skipBlank(SourceLocation U, unsigned end) const {
+    unsigned uo = SM.getFileOffset(U);
+    const char *p = SM.getCharacterData(U);
+    auto at = [&](unsigned k) { return p[k - uo]; };
+    unsigned k = uo + unsafeWord(U);
+    while (k < end) {
+      if (isspace((unsigned char)at(k))) {
+        k++;
+      } else if (at(k) == '/' && k + 1 < end && at(k + 1) == '/') {
+        while (k < end && at(k) != '\n')
+          k++;
+      } else if (at(k) == '/' && k + 1 < end && at(k + 1) == '*') {
+        k += 2;
+        while (k + 1 < end && !(at(k) == '*' && at(k + 1) == '/'))
+          k++;
+        k += 2;
+      } else {
+        break;
+      }
+    }
+    return k;
+  }
+
+  // `unsafe { ... }`: the unsafe macro right before this block.
+  bool unsafeBlock(SourceLocation lbrace) const {
+    lbrace = SM.getExpansionLoc(lbrace);
+    unsigned lo = SM.getFileOffset(lbrace);
+    for (SourceLocation U : PI.unsafeLocs) {
+      if (SM.getFileID(U) != SM.getFileID(lbrace) || SM.getFileOffset(U) >= lo)
+        continue;
+      if (unsafeWord(U) && skipBlank(U, lo) == lo)
+        return true;
+    }
+    return false;
+  }
+
+  // `unsafe T f(...)`: the closest unsafe macro before the function's name
+  // (in any of its declarations), with nothing in between that ends a
+  // declaration or opens a block.
+  bool markedUnsafe(const FunctionDecl *FD) {
+    FD = FD->getCanonicalDecl();
+    auto it = unsafeFnCache.find(FD);
+    if (it != unsafeFnCache.end())
+      return it->second;
+    bool r = false;
+    for (const FunctionDecl *R : FD->redecls()) {
+      SourceLocation N = SM.getExpansionLoc(R->getLocation());
+      if (N.isInvalid() || PI.unsafeLocs.empty())
+        continue;
+      unsigned no = SM.getFileOffset(N);
+      SourceLocation best;
+      for (SourceLocation U : PI.unsafeLocs)
+        if (SM.getFileID(U) == SM.getFileID(N) && SM.getFileOffset(U) < no &&
+            (best.isInvalid() || SM.getFileOffset(U) > SM.getFileOffset(best)))
+          best = U;
+      if (best.isInvalid() || !unsafeWord(best))
+        continue;
+      unsigned bo = SM.getFileOffset(best);
+      const char *p = SM.getCharacterData(best);
+      unsigned k = skipBlank(best, no);
+      if (k < no && p[k - bo] == '{')
+        continue; // an unsafe block
+      bool clean = true;
+      for (unsigned j = k; j < no && clean; j++)
+        if (p[j - bo] == ';' || p[j - bo] == '{' || p[j - bo] == '}')
+          clean = false;
+      if (clean) {
+        r = true;
+        break;
+      }
+    }
+    unsafeFnCache[FD] = r;
+    return r;
+  }
 
   lendle_id str(llvm::StringRef s) {
     auto it = strIds.find(s.str());
@@ -310,6 +440,10 @@ struct TUBuilder {
     s.variadic = FD->isVariadic();
     s.mark = hasDeclAnnotation(FD, "lendle.region_mark");
     s.release = hasDeclAnnotation(FD, "lendle.region_release");
+    s.system = inSystem(best->getLocation());
+    s.unsafe_file = inUnsafeFile(best->getLocation());
+    s.unsafe_fn = markedUnsafe(FD);
+    s.is_main = FD->isMain();
     s.ret = typeId(best->getReturnType());
     std::vector<lendle_id> ps;
     for (auto *P : best->parameters())
@@ -818,21 +952,9 @@ public:
     SourceManager &SM = C.getSourceManager();
     if (C.getDiagnostics().hasErrorOccurred())
       return; // don't pile borrow errors on top of compile errors
-    if (PI->checkedFiles.empty()) {
-      unsigned id = C.getDiagnostics().getCustomDiagID(
-          DiagnosticsEngine::Warning,
-          "no '#pragma lendle checked' in this translation unit; nothing checked");
-      C.getDiagnostics().Report(SM.getLocForStartOfFile(SM.getMainFileID()), id);
-      return;
-    }
     auto t0 = Clock::now();
-    TUBuilder T(C);
-
-    auto isChecked = [&](SourceLocation L) {
-      if (L.isInvalid())
-        return false;
-      return PI->checkedFiles.count(SM.getFileID(SM.getExpansionLoc(L))) > 0;
-    };
+    TUBuilder T(C, *PI);
+    auto isChecked = [&](SourceLocation L) { return T.isChecked(L); };
 
     struct V : RecursiveASTVisitor<V> {
       std::function<void(Decl *)> onDecl;
@@ -850,24 +972,8 @@ public:
     std::vector<const FunctionDecl *> fns;
     vis.onCompound = [&](CompoundStmt *CS) {
       SourceLocation lb = SM.getExpansionLoc(CS->getLBracLoc());
-      if (!isChecked(lb))
-        return;
-      for (SourceLocation U : PI->uncheckedLocs) {
-        if (SM.getFileID(U) != SM.getFileID(lb))
-          continue;
-        unsigned uo = SM.getFileOffset(U), lo = SM.getFileOffset(lb);
-        if (uo >= lo)
-          continue;
-        const char *p = SM.getCharacterData(U);
-        if (strncmp(p, "unchecked", 9) != 0)
-          continue;
-        bool ws = true;
-        for (unsigned k = uo + 9; k < lo; k++)
-          if (!isspace((unsigned char)p[k - uo]))
-            ws = false;
-        if (ws)
-          T.uncheckedRanges.push_back({lb, SM.getExpansionLoc(CS->getRBracLoc())});
-      }
+      if (isChecked(lb) && T.unsafeBlock(lb))
+        T.uncheckedRanges.push_back({lb, SM.getExpansionLoc(CS->getRBracLoc())});
     };
     vis.onDecl = [&](Decl *Dl) {
       if (!isChecked(Dl->getLocation()))
@@ -890,7 +996,7 @@ public:
         d.params = T.paramLists.back().data();
         d.nparams = T.paramLists.back().size();
         T.decls.push_back(d);
-        if (F->doesThisDeclarationHaveABody())
+        if (F->doesThisDeclarationHaveABody() && !T.markedUnsafe(F))
           fns.push_back(F);
         return;
       }

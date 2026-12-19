@@ -116,9 +116,12 @@ void mut_from_ref(const char *ref(_) s) {
   (void)m;
 }
 
+// an unannotated local borrows from its initializer (was: an error asking
+// for an annotation)
 int no_ann(void) {
   int x = 0;
-  int *p = &x;                 // expect-error: local pointer 'p' needs an ownership annotation
+  int *p = &x;
+  x = 1;                       // expect-error: cannot assign to 'x' because it is borrowed
   return *p;
 }
 

@@ -7,9 +7,6 @@
 #include "arena.h"
 #include "lendle_ir.h"
 #include "lendle.h"
-#ifdef __LENDLE__
-#pragma lendle checked
-#endif
 
 // ---------------------------------------------------------------------------
 // Sets of small integers (loan ids, region ids, variables): sorted and
@@ -90,16 +87,20 @@ struct lifetimes(r) sig {
   struct LT(idlist, r) rargs;
   bool variadic, mark, release, elision_failed;
   uint8_t builtin;
+  bool ret_inferred; // the result is an unannotated pointer, read as a borrow
+  uint8_t ret_fail;  // ...whose lifetime couldn't be inferred: RET_NO_INPUT, RET_SEVERAL
 };
+
+enum { RET_OK, RET_NO_INPUT, RET_SEVERAL };
 
 // ---------------------------------------------------------------------------
 // Diagnostics: deduplicated by (location, kind), suppressed inside
-// unchecked blocks; notes attach to the last error.
+// unsafe blocks; notes attach to the last error.
 
 struct diags {
   lendle_emit_fn emit;
   void *ref(static) ctx;
-  const bool *ref(static) quiet; // by location: inside unchecked { }
+  const bool *ref(static) quiet; // by location: inside unsafe { }
   uint64_t *own seen;                // open addressing, 0 = empty
   uint32_t nseen, cap;
   bool last;

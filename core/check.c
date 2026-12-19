@@ -8,8 +8,6 @@
 
 #include "core.h"
 
-#pragma lendle checked
-
 // ---------------------------------------------------------------------------
 // --profile
 
@@ -183,6 +181,8 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
   s->release = b->release;
   s->builtin = B_NONE;
   s->elision_failed = false;
+  s->ret_inferred = false;
+  s->ret_fail = RET_OK;
   s->ret = ann_of(T, b->ret);
   s->np = b->params.n;
   s->params = arena_alloc(A, (b->params.n + 1) * sizeof(struct ann));
@@ -191,7 +191,8 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
   for (uint32_t i = 0; i < b->params.n; i++)
     s->params[i] = ann_of(T, b->params.v[i]);
 
-  if (!b->annotated) {
+  // libc: functions from system headers that nobody annotated.
+  if (!b->annotated && b->system) {
     lendle_id n = b->name;
     if (name_is(tu, n, "malloc") || name_is(tu, n, "calloc") || name_is(tu, n, "aligned_alloc"))
       s->builtin = B_ALLOC;
@@ -207,6 +208,26 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
       s->ret.kind = LENDLE_PK_OWN;
     if ((s->builtin == B_FREE || s->builtin == B_REALLOC) && s->np > 0)
       s->params[0].kind = LENDLE_PK_OWN;
+  }
+
+  // Defaults for checked code: an unannotated pointer parameter is a
+  // borrow with a fresh lifetime, shared if it points to const and mutable
+  // otherwise; an unannotated pointer result is a borrow of the one input,
+  // as in Rust's elision. Trusted declarations (system headers, unsafe
+  // files) keep unannotated pointers as they are, and so does main.
+  if (!b->system && !b->unsafe_file && !b->is_main) {
+    for (uint32_t i = 0; i < s->np; i++) {
+      struct ann *mut(r) a = &s->params[i];
+      if (a->is_ptr && a->kind == LENDLE_PK_NONE && !a->fn_ptr) {
+        a->kind = a->pointee_const ? LENDLE_PK_REF : LENDLE_PK_MUT;
+        a->lt = T->s_under;
+      }
+    }
+    if (s->ret.is_ptr && s->ret.kind == LENDLE_PK_NONE && !s->ret.fn_ptr) {
+      s->ret_inferred = true;
+      s->ret.kind = s->ret.pointee_const ? LENDLE_PK_REF : LENDLE_PK_MUT;
+      s->ret.lt = T->s_under;
+    }
   }
 
   // Each '_' input lifetime is distinct; an '_' output takes the single
@@ -232,6 +253,24 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
     }
     s->pargs[i].v = args;
     s->pargs[i].n = a.args.n;
+  }
+  if (s->ret_inferred) {
+    if (inputs.n == 1) {
+      // A borrow of a shared borrow is shared, whatever the result's type.
+      for (uint32_t i = 0; i < s->np; i++)
+        if (s->plt[i] == inputs.v[0] && s->params[i].kind == LENDLE_PK_REF)
+          s->ret.kind = LENDLE_PK_REF;
+    } else {
+      // Nothing to elide from: an error, unless the signature is trusted
+      // (unsafe). Either way callers see a plain pointer that may borrow
+      // from any argument, like an unannotated libc function.
+      if (!b->unsafe_fn)
+        s->ret_fail = inputs.n == 0 ? RET_NO_INPUT : RET_SEVERAL;
+      else
+        s->ret_inferred = false;
+      s->ret.kind = LENDLE_PK_NONE;
+      s->ret.lt = LT_NONE;
+    }
   }
   bool failed = false;
   s->rlt = ann_borrow(&s->ret) ? resolve_out(T, &inputs, &failed, s->ret.lt) : LT_NONE;
@@ -269,7 +308,7 @@ lifetimes(r) static void check_lts(const struct LT(tuctx, r) *ref(_) T, struct d
     check_lt(T, D, declared, a->args.v[i], loc);
 }
 
-static bool needs_ann(const struct ann *ref(_) a) {
+static bool needs_ann(const struct ann *a) {
   return a->is_ptr && a->kind == LENDLE_PK_NONE && !a->fn_ptr;
 }
 
@@ -277,19 +316,21 @@ lifetimes(r) static void check_decl(const struct LT(tuctx, r) *ref(_) T, struct 
                                     const struct lendle_decl *ref(_) d) {
   const struct lendle_tu *ref(_) tu = T->tu;
   if (d->kind == LENDLE_DECL_FUNC) {
+    // Unannotated parameters and results take the defaults (build_sig).
     for (uint32_t i = 0; i < d->nparams; i++) {
-      const struct lendle_param *ref(_) p = &d->params[i];
+      const struct lendle_param *p = &d->params[i];
       struct ann a = ann_of(T, p->type);
-      if (needs_ann(&a) && !d->is_main)
-        diag_error(D, p->loc, LENDLE_D_NeedAnn, 1, tu->strs[p->name], NULL);
       check_lts(T, D, d->lts, &a, p->loc);
     }
     struct ann r = ann_of(T, d->type);
-    if (needs_ann(&r))
-      diag_error(D, d->loc, LENDLE_D_NeedAnnRet, 1, tu->strs[d->name], NULL);
     check_lts(T, D, d->lts, &r, d->loc);
-    if (T->sigs[d->sig].elision_failed)
+    const struct LT(sig, r) *s = &T->sigs[d->sig];
+    if (s->elision_failed)
       diag_error(D, d->loc, LENDLE_D_ElideFail, 1, tu->strs[d->name], NULL);
+    if (s->ret_fail == RET_NO_INPUT)
+      diag_error(D, d->loc, LENDLE_D_ElideNoInput, 1, tu->strs[d->name], NULL);
+    else if (s->ret_fail == RET_SEVERAL)
+      diag_error(D, d->loc, LENDLE_D_ElideSeveral, 1, tu->strs[d->name], NULL);
   } else if (d->kind == LENDLE_DECL_RECORD) {
     const struct lendle_record *ref(_) rec = &tu->records[d->rec];
     for (uint32_t i = 0; i < rec->fields.n; i++) {
@@ -301,11 +342,8 @@ lifetimes(r) static void check_decl(const struct LT(tuctx, r) *ref(_) T, struct 
         diag_error(D, f->loc, LENDLE_D_UndeclaredLt, 1, "_", NULL);
       check_lts(T, D, rec->lts, &a, f->loc);
     }
-  } else {
-    struct ann a = ann_of(T, d->type);
-    if (needs_ann(&a))
-      diag_error(D, d->loc, LENDLE_D_NeedAnn, 1, tu->strs[d->name], NULL);
   }
+  // Globals aren't tracked, so they need no annotations.
 }
 
 // ---------------------------------------------------------------------------

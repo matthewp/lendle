@@ -15,9 +15,10 @@
 namespace lendle {
 
 // What the #pragma handlers saw while preprocessing.
+// Every file is checked except system headers and files marked unsafe.
 struct PragmaInfo {
-  std::set<clang::FileID> checkedFiles;            // #pragma lendle checked
-  std::vector<clang::SourceLocation> uncheckedLocs; // unchecked { ... }
+  std::set<clang::FileID> unsafeFiles;            // #pragma lendle unsafe(file)
+  std::vector<clang::SourceLocation> unsafeLocs;  // the unsafe / unchecked macros
 };
 
 struct Options {

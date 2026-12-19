@@ -63,4 +63,4 @@ void overwrite(void) {
   free(p);
 }
 
-char *bad_ret(void) { return 0; } // expect-error: return type of 'bad_ret'
+char *bad_ret(void) { return 0; } // expect-error: cannot infer what the pointer returned by 'bad_ret' points to

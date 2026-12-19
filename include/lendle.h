@@ -1,14 +1,24 @@
+// Lendle annotations. Under the checker (__LENDLE__) they become clang
+// attributes and pragmas that lendle reads; in a normal build they are
+// empty, so annotated code compiles to the same machine code.
+//
+// Every file is checked by default (system headers are trusted). Opt out:
+//   #pragma lendle unsafe(file)   the whole file: not checked, trusted
+//   unsafe int f(...) { ... }      one function: body not checked, signature trusted
+//   unsafe { ... }                 one block: no diagnostics inside
 #ifdef __LENDLE__
   #define own        [[clang::annotate_type("lendle.own")]]
   #define ref(a)     [[clang::annotate_type("lendle.ref", #a)]]
   #define mut(a)     [[clang::annotate_type("lendle.mut", #a)]]
   #define lifetimes(...) [[clang::annotate("lendle.lt", #__VA_ARGS__)]]
-  #define unchecked  _Pragma("lendle unchecked")
+  #define unsafe     _Pragma("lendle unsafe")
+  #define unchecked  _Pragma("lendle unchecked") // deprecated: use unsafe
 #else
   #define own
   #define ref(a)
   #define mut(a)
   #define lifetimes(...)
+  #define unsafe
   #define unchecked
 #endif
 #ifdef __LENDLE__

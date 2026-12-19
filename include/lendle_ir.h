@@ -21,9 +21,6 @@
 #include <stdint.h>
 
 #include "lendle.h"
-#ifdef __LENDLE__
-#pragma lendle checked
-#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -79,6 +76,12 @@ struct lendle_sig {
   bool variadic;
   bool mark;    // region_mark
   bool release; // region_release
+  // Where the declaration comes from, which decides how unannotated
+  // pointers in it are read (see README, "Defaults"):
+  bool system;      // a system header: trusted, libc builtins apply
+  bool unsafe_file; // a file marked #pragma lendle unsafe(file): trusted
+  bool unsafe_fn;   // marked unsafe: trusted, body not checked
+  bool is_main;     // main: its parameters stay unannotated
 };
 
 struct lendle_param {
@@ -219,7 +222,7 @@ struct lendle_tu {
   uint32_t ndecls;
   const struct lendle_fn *ref(static) fns;
   uint32_t nfns;
-  const bool *ref(static) loc_unchecked; // by location id: inside unchecked { }
+  const bool *ref(static) loc_unchecked; // by location id: inside unsafe { }
   uint32_t nlocs;
 };
 
@@ -240,7 +243,8 @@ enum lendle_diag_kind {
   LENDLE_D_RegionReleased, LENDLE_D_RegionUnknown, LENDLE_D_RegionAlreadyReleased,
   LENDLE_D_RegionMismatch, LENDLE_D_RegionOpenAtReturn,
   // declarations
-  LENDLE_D_NeedAnn, LENDLE_D_NeedAnnRet, LENDLE_D_NeedAnnLocal, LENDLE_D_UndeclaredLt, LENDLE_D_ElideFail,
+  LENDLE_D_NeedAnn, LENDLE_D_UndeclaredLt, LENDLE_D_ElideFail, LENDLE_D_ElideNoInput,
+  LENDLE_D_ElideSeveral, LENDLE_D_ReturnOwnNeedsOwn,
   // notes
   LENDLE_N_MovedHere, LENDLE_N_FreedHere, LENDLE_N_BorrowHere, LENDLE_N_UsedLater, LENDLE_N_DeclaredHere,
   LENDLE_N_AllocHere, LENDLE_N_RegionOpened, LENDLE_N_Info,
