@@ -16,7 +16,7 @@ void dangling_assign(void) {
   {
     char tmp[8] = "abc";
     v = (struct LT(view, _)){tmp, 3};
-  } // known-gap: 'tmp' does not live long enough
+  } // expect-error: 'tmp' does not live long enough
   fwrite(v.p, 1, v.n, stdout); // tmp is gone
 }
 
@@ -27,7 +27,7 @@ void freed_owner(void) {
     return;
   struct LT(view, _) v = {NULL, 0};
   v = (struct LT(view, _)){buf, 5};
-  free(buf); // known-gap: cannot free 'buf' because it is borrowed
+  free(buf); // expect-error: cannot free 'buf' because it is borrowed
   fwrite(v.p, 1, v.n, stdout); // use after free
 }
 
@@ -35,7 +35,7 @@ void freed_owner(void) {
 lifetimes(a) struct LT(view, a) make_local(const char *ref(a) s) {
   char tmp[8] = "abc";
   (void)s;
-  return (struct LT(view, a)){tmp, 3}; // known-gap: returning a reference to local variable 'tmp'
+  return (struct LT(view, a)){tmp, 3}; // expect-error: returning a reference to local variable 'tmp'
 }
 
 // (d) the same in an initializer of an array of structs
@@ -44,6 +44,6 @@ void array_of_views(void) {
   if (!buf)
     return;
   struct LT(view, _) vs[1] = {{buf, 5}};
-  free(buf); // known-gap: cannot free 'buf' because it is borrowed
+  free(buf); // expect-error: cannot free 'buf' because it is borrowed
   fwrite(vs[0].p, 1, vs[0].n, stdout); // use after free
 }

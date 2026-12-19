@@ -12,5 +12,5 @@ struct str {
 
 struct str str_new(const char *s) {
   struct str r = {strdup(s), strlen(s)};
-  return r; // error: 'r.p' leaks // known-fp: 'r.p' leaks
+  return r; // error: 'r.p' leaks
 }

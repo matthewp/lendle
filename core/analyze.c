@@ -155,6 +155,7 @@ struct lifetimes(r) fa {
   struct LT(ivec, r) region_locs;
 
   uint8_t *mut(r) deref_loans; // by var: a loan's place derefs through it
+  uint8_t *mut(r) rec_owns;    // by record: 0 not known yet, 1 no owned fields, 2 some
 
   struct LT(absval, r) *mut(r) vals; // by node
   uint8_t *mut(r) has_val;
@@ -787,22 +788,57 @@ lifetimes(r) static void erase_sub(struct LT(fa, r) *F, struct LT(state, r) *S,
   S->owned.n = k;
 }
 
+// Whether a struct held by value has owned pointer fields, directly or
+// in struct members (not through pointers).
+lifetimes(r) static bool rec_has_own(struct LT(fa, r) *F, lendle_id rec, uint32_t depth) {
+  if (rec < 0 || depth > 8)
+    return false;
+  if (F->rec_owns[rec])
+    return F->rec_owns[rec] == 2;
+  const struct lendle_record *R = &F->tu->records[rec];
+  bool r = false;
+  if (R->has_def && !R->is_union)
+    for (uint32_t i = 0; i < R->fields.n && !r; i++) {
+      struct ann fa = type_ann(F, F->tu->fields[R->fields.v[i]].type);
+      if (ann_own(&fa) && !fa.is_array)
+        r = true;
+      else if (!fa.is_ptr && !fa.is_array && fa.rec >= 0)
+        r = rec_has_own(F, fa.rec, depth + 1);
+    }
+  F->rec_owns[rec] = r ? 2 : 1;
+  return r;
+}
+
+// A struct value (not a pointer to one) with owned fields.
+lifetimes(r) static bool struct_owns(struct LT(fa, r) *F, const struct ann *a) {
+  return !a->is_ptr && !a->is_array && a->rec >= 0 && rec_has_own(F, a->rec, 0);
+}
+
+// Set every owned field of struct storage P (nested members included).
+lifetimes(r) static void set_fields(struct LT(fa, r) *F, struct LT(state, r) *S,
+                                    int32_t p, lendle_id rec, uint8_t bits, lendle_loc loc,
+                                    uint32_t depth) {
+  const struct lendle_record *R = &F->tu->records[rec];
+  if (!R->has_def || R->is_union || depth > 8)
+    return;
+  for (uint32_t i = 0; i < R->fields.n; i++) {
+    int32_t f = R->fields.v[i];
+    struct ann fa = type_ann(F, F->tu->fields[f].type);
+    if (ann_own(&fa) && !fa.is_array) {
+      erase_sub(F, S, p_field(F, p, f));
+      set_own(F, S, p_field(F, p, f), bits, loc);
+    } else if (struct_owns(F, &fa))
+      set_fields(F, S, p_field(F, p, f), fa.rec, bits, loc, depth + 1);
+  }
+}
+
 // The callee may have replaced them, but the owned fields of struct
 // storage P are still valid and owned (it can't leave them freed).
 lifetimes(r) static void own_fields_init(struct LT(fa, r) *F,
                                          struct LT(state, r) *S, int32_t p, lendle_loc loc) {
   struct ann a = place_ann(F, p);
-  if (a.is_ptr || a.is_array || a.rec < 0)
-    return;
-  const struct lendle_record *rec = &F->tu->records[a.rec];
-  if (!rec->has_def)
-    return;
-  for (uint32_t i = 0; i < rec->fields.n; i++) {
-    int32_t f = rec->fields.v[i];
-    struct ann fa = type_ann(F, F->tu->fields[f].type);
-    if (ann_own(&fa))
-      set_own(F, S, p_field(F, p, f), INIT, loc);
-  }
+  if (struct_owns(F, &a))
+    set_fields(F, S, p, a.rec, INIT, loc, 0);
 }
 
 // Join `from` into `into`; whether `into` changed (ignoring move/free
@@ -1015,6 +1051,12 @@ lifetimes(r) static void compute_use_def(struct LT(fa, r) *F) {
           F->def_var[e] = nodes[n->a].var;
       } else if (n->kind == LENDLE_N_DECL) {
         F->def_var[e] = n->var;
+      } else if (n->kind == LENDLE_N_COMPLIT && n->var >= 0) {
+        F->def_var[e] = n->var;
+      } else if ((n->kind == LENDLE_N_ICAST || (n->kind == LENDLE_N_UNARY && n->op == LENDLE_U_ADDR)) &&
+                 n->a >= 0 && nodes[n->a].kind == LENDLE_N_COMPLIT && nodes[n->a].var >= 0) {
+        F->gen_var[e] = nodes[n->a].var; // a compound literal is read
+        F->gen_node[e] = el->node;
       }
     }
   }
@@ -1442,6 +1484,62 @@ lifetimes(r) static struct LT(absval, r) arm_val(const struct LT(fa, r) *F,
   return x;
 }
 
+// A struct value moves (Rust: a struct with a Box field is not Copy): the
+// owned fields of SRC (a place, or -1 for a value that isn't one) move
+// into DST (a place, or -1 when the value leaves: returned or passed by
+// value). With no SRC, DST's fields get `bits` (INIT for a call's result).
+lifetimes(r) static void move_fields(struct LT(fa, r) *F, struct LT(state, r) *S,
+                                     int32_t src, int32_t dst, lendle_id rec, uint8_t bits,
+                                     lendle_loc loc, uint32_t depth) {
+  const struct lendle_record *R = &F->tu->records[rec];
+  if (!R->has_def || R->is_union || depth > 8)
+    return;
+  for (uint32_t i = 0; i < R->fields.n; i++) {
+    int32_t f = R->fields.v[i];
+    struct ann fa = type_ann(F, F->tu->fields[f].type);
+    int32_t s2 = src >= 0 ? p_field(F, src, f) : -1;
+    int32_t d2 = dst >= 0 ? p_field(F, dst, f) : -1;
+    if (ann_own(&fa) && !fa.is_array) {
+      uint8_t nb = bits;
+      if (s2 >= 0) {
+        own_use(F, S, s2, loc, true, false);
+        nb = lookup_own(F, S, s2).bits & VALID;
+        if (!nb)
+          nb = INIT;
+        do_move(F, S, s2, loc, false);
+      }
+      if (d2 >= 0) {
+        if (lookup_own(F, S, d2).bits & INIT)
+          err(F, loc, LENDLE_D_Overwrite, 1, place_name(F, d2), NULL);
+        erase_sub(F, S, d2);
+        set_own(F, S, d2, nb, 0);
+      }
+    } else if (struct_owns(F, &fa)) {
+      move_fields(F, S, s2, d2, fa.rec, bits, loc, depth + 1);
+    }
+  }
+}
+
+// The struct value v (of struct type rec) moves into DST (-1: it leaves).
+lifetimes(r) static void move_struct(struct LT(fa, r) *F, struct LT(state, r) *S,
+                                     const struct LT(absval, r) *v, int32_t dst,
+                                     lendle_id rec, lendle_loc loc) {
+  if (v->arm_a >= 0) {
+    const struct lendle_node *nodes = F->nodes;
+    int32_t arms[2] = {v->arm_a, v->arm_b};
+    for (int k = 0; k < 2; k++) {
+      struct LT(absval, r) x = val(F, arms[k]);
+      if (nodes[arms[k]].flags & LENDLE_F_NPC)
+        continue;
+      move_struct(F, S, &x, -1, rec, loc);
+    }
+    if (dst >= 0)
+      move_fields(F, S, -1, dst, rec, UNKNOWN, loc, 0);
+    return;
+  }
+  move_fields(F, S, v->has_place ? v->place : -1, dst, rec, v->own_struct ? INIT : UNKNOWN, loc, 0);
+}
+
 // A value flows into an owned destination. Returns the new ownership bits.
 lifetimes(r) static uint8_t flow_own(struct LT(fa, r) *F, struct LT(state, r) *S,
                                      const struct LT(absval, r) *v, struct dest d,
@@ -1753,6 +1851,8 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
         ivec_erase_sorted(&S->fresh, root);
     }
   }
+  if (struct_owns(F, a))
+    move_struct(F, S, v, p, a->rec, loc);
   const struct iset *outer = NULL;
   if (ann_borrow(a))
     outer = flow_borrow(F, S, v, a->kind == LENDLE_PK_MUT, site, loc, NULL);
@@ -1857,6 +1957,11 @@ lifetimes(r) static void init_list(struct LT(fa, r) *F, struct LT(state, r) *S,
   int32_t root = p_root(F, p);
   if (a.is_array) {
     for (uint32_t i = 0; i < inits.n; i++) {
+      if (!a.is_ptr && a.rec >= 0 && nodes[inits.v[i]].kind == LENDLE_N_INITLIST) {
+        // an array of structs: each element initializes the one element place
+        init_list(F, S, p_index(F, p), inits.v[i], site, loc);
+        continue;
+      }
       struct LT(absval, r) x = val(F, inits.v[i]);
       if (ann_borrow(&a))
         vm_union(F->A, &S->inner, root,
@@ -1893,8 +1998,30 @@ lifetimes(r) static void init_list(struct LT(fa, r) *F, struct LT(state, r) *S,
                flow_borrow(F, S, &x, fa.kind == LENDLE_PK_MUT, site, loc, NULL));
       vm_union(F->A, &S->inner, root, x.inner);
     } else {
+      if (struct_owns(F, &fa))
+        move_struct(F, S, &x, fp, fa.rec, loc);
       vm_union(F->A, &S->inner, root, x.inner);
     }
+  }
+}
+
+// A compound literal creates its (hidden) variable, like a declaration
+// with an initializer.
+lifetimes(r) static void complit(struct LT(fa, r) *F, struct LT(state, r) *S, int32_t e) {
+  const struct lendle_node *nodes = F->nodes;
+  const struct lendle_node *n = &nodes[e];
+  int32_t var = n->var;
+  vm_erase(&S->outer, var);
+  vm_erase(&S->inner, var);
+  vm_erase(&S->marks, var);
+  ivec_erase_sorted(&S->fresh, var);
+  erase_sub(F, S, var);
+  struct ann a = var_ann(F, var);
+  if (n->a >= 0 && nodes[n->a].kind == LENDLE_N_INITLIST) {
+    init_list(F, S, var, n->a, e, n->loc);
+  } else if (n->a >= 0) {
+    struct LT(absval, r) v = val(F, n->a);
+    store(F, S, var, &a, &v, e, n->loc);
   }
 }
 
@@ -1918,8 +2045,12 @@ lifetimes(r) static void decl_stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
       }
       continue;
     }
-    if (init < 0)
+    if (init < 0) {
+      // struct box b; -- its owned fields hold nothing yet
+      if (struct_owns(F, &a))
+        set_fields(F, S, var, a.rec, UNINIT, 0, 0);
       continue;
+    }
     if (nodes[init].kind == LENDLE_N_INITLIST) {
       init_list(F, S, var, init, e, n->loc);
       continue;
@@ -1994,6 +2125,10 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
     lendle_loc aloc = (lendle_loc)n->list.v[2 * i + 1];
     av[i] = val(F, arg);
     struct LT(absval, r) v = av[i];
+    // a struct passed by value moves its owned fields into the callee
+    struct ann ta = type_ann(F, nodes[arg].type);
+    if (struct_owns(F, &ta))
+      move_struct(F, S, &v, -1, ta.rec, aloc);
     struct ann pa = {0};
     pa.lt = LT_NONE;
     pa.rec = -1;
@@ -2171,8 +2306,9 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
       for (uint32_t i = 0; i < na; i++)
         res.outer = iset_union(A, res.outer, av[i].outer);
     }
-  } else if (sig->rargs.n) {
+  } else if (sig->rargs.n || struct_owns(F, &r)) {
     res.k = V_SCALAR;
+    res.own_struct = struct_owns(F, &r);
     for (uint32_t j = 0; j < sig->rargs.n; j++) {
       lendle_id x = sig->rargs.v[j];
       res.inner = iset_union(A, res.inner, lt_get(A, &byLt, x));
@@ -2183,7 +2319,7 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
     res.k = V_SCALAR;
   }
 
-  if (res.own_temp && (n->flags & LENDLE_F_DISCARDED))
+  if ((res.own_temp || res.own_struct) && (n->flags & LENDLE_F_DISCARDED))
     err(F, n->loc, LENDLE_D_OwnTempDiscarded, 1, callee_name(F, sig->name, ""), NULL);
   return res;
 }
@@ -2223,6 +2359,8 @@ lifetimes(r) static void return_stmt(struct LT(fa, r) *F, struct LT(state, r) *S
     check_return_loans(F, ls, &rlt, 1, n->loc, true);
     return;
   }
+  if (struct_owns(F, &r))
+    move_struct(F, S, &v, -1, r.rec, n->loc);
   if (self->rargs.n) {
     const struct iset *ls = iset_union(F->A, v.inner, v.outer);
     check_return_loans(F, ls, self->rargs.v, self->rargs.n, n->loc, true);
@@ -2367,6 +2505,8 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
     v.k = V_SCALAR;
     break;
   case LENDLE_N_COMPLIT:
+    if (n->var >= 0)
+      complit(F, S, e);
     v = val(F, n->a);
     break;
   case LENDLE_N_SCALAR:
@@ -2496,6 +2636,12 @@ lifetimes(r) static void exit_checks(struct LT(fa, r) *F, struct LT(state, r) *S
     struct ownent o = S->owned.v[i];
     int32_t op = ord_place(F, o.ord);
     int32_t root = p_root(F, op);
+    // owned fields of a struct parameter passed by value
+    if (is_param(F, root) && p_depth(F, op) > 0 && !p_has_deref(F, op) && (o.bits & INIT)) {
+      if (err(F, loc, LENDLE_D_LeakParam, 1, place_name(F, op), NULL))
+        note(F, vars[root].loc, LENDLE_N_DeclaredHere, 1, var_name(F, root));
+      continue;
+    }
     if (!is_param(F, root) || p_depth(F, op) == 0 || !(o.bits & (MOVED | FREED)))
       continue;
     if (!is_borrow_var(F, root))
@@ -2549,6 +2695,8 @@ lifetimes(r) static void entry_state(struct LT(fa, r) *F, struct LT(state, r) *S
     struct ann a = var_ann(F, p);
     if (ann_own(&a))
       set_own(F, S, p, INIT, 0);
+    if (struct_owns(F, &a))
+      set_fields(F, S, p, a.rec, INIT, 0, 0);
     if (ann_borrow(&a) && i < self->np)
       vm_union(F->A, &S->outer, p, iset_one(F->A, mk_param_loan(F, p, self->plt[i])));
     if (i < self->np)
@@ -3006,6 +3154,7 @@ lifetimes(r) void analyze_fn(const struct arena *A, const struct LT(tuctx, r) *T
   F.vals = arena_alloc(A, (fn->nnodes + 1) * sizeof(struct LT(absval, r)));
   F.has_val = arena_zalloc(A, fn->nnodes + 1);
   F.deref_loans = arena_zalloc(A, fn->nvars + 1);
+  F.rec_owns = arena_zalloc(A, T->tu->nrecords + 1);
   F.nwords = (fn->nvars + 63) / 64 + 1;
   F.cur = arena_zalloc(A, F.nwords * sizeof(uint64_t));
   F.block_stamp = arena_zalloc(A, (fn->nblocks + 1) * sizeof(uint32_t));

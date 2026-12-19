@@ -12,11 +12,11 @@ struct box {
 
 void free_garbage(void) {
   struct box b;
-  free(b.data); // uninitialized pointer // known-gap: use of uninitialized owned pointer 'b.data'
+  free(b.data); // uninitialized pointer // expect-error: use of uninitialized owned pointer 'b.data'
 }
 
 void read_garbage(void) {
   struct box b;
   b.len = 0;
-  puts(b.data); // uninitialized pointer // known-gap: use of uninitialized owned pointer 'b.data'
+  puts(b.data); // uninitialized pointer // expect-error: use of uninitialized owned pointer 'b.data'
 }
