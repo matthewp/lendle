@@ -986,6 +986,38 @@ lifetimes(r) static int32_t field_with(struct LT(fa, r) *F, const struct LT(stat
   return -1;
 }
 
+lifetimes(r) static bool join_rec_fields(struct LT(fa, r) *F, struct LT(state, r) *into,
+                                         const struct LT(state, r) *from, int32_t sp,
+                                         lendle_id rec, uint32_t depth) {
+  const struct lendle_record *R = &F->tu->records[rec];
+  if (!R->has_def || R->is_union || depth > 8)
+    return false;
+  bool changed = false;
+  for (uint32_t i = 0; i < R->fields.n; i++) {
+    int32_t f = R->fields.v[i];
+    struct ann fa = type_ann(F, F->tu->fields[f].type);
+    if (ann_own(&fa) && !fa.is_array) {
+      int32_t fp = p_field(F, sp, f);
+      struct owninfo a = lookup_own(F, into, fp), b = lookup_own(F, from, fp);
+      uint8_t nb = a.bits | b.bits;
+      if (nb != a.bits)
+        changed = true;
+      set_own(F, into, fp, nb, a.where ? a.where : b.where);
+    } else if (!fa.is_ptr && !fa.is_array && fa.rec >= 0 && rec_has_own(F, fa.rec, 0)) {
+      changed |= join_rec_fields(F, into, from, p_field(F, sp, f), fa.rec, depth + 1);
+    }
+  }
+  return changed;
+}
+
+lifetimes(r) static bool join_fresh_fields(struct LT(fa, r) *F, struct LT(state, r) *into,
+                                           const struct LT(state, r) *from, int32_t v) {
+  struct ann a = var_ann(F, v);
+  if (!a.is_ptr || a.is_array || a.rec < 0)
+    return false;
+  return join_rec_fields(F, into, from, p_deref(F, v), a.rec, 0);
+}
+
 // Join `from` into `into`; whether `into` changed (ignoring move/free
 // locations). A place on one side only is joined with the other side's
 // default for it.
@@ -1037,6 +1069,14 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
   }
   F->jscratch = into->owned;
   into->owned = out;
+  // fresh (fields hold nothing yet) on one side only: the fields' entries
+  // join both sides' defaults, rather than taking the fresh side's
+  for (uint32_t i = 0; i < from->fresh.n; i++)
+    if (!ivec_has_sorted(&into->fresh, from->fresh.v[i]))
+      changed |= join_fresh_fields(F, into, from, from->fresh.v[i]);
+  for (uint32_t i = 0; i < into->fresh.n; i++)
+    if (!ivec_has_sorted(&from->fresh, into->fresh.v[i]))
+      changed |= join_fresh_fields(F, into, from, into->fresh.v[i]);
   for (uint32_t i = 0; i < from->fresh.n; i++)
     if (ivec_insert_sorted(F->A, &into->fresh, from->fresh.v[i]))
       changed = true;

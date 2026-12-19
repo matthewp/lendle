@@ -1,4 +1,4 @@
-// h40 HOLE (leak only): "this pointer is fresh from malloc, its fields hold nothing"
+// h40 HOLE (fixed) (leak only): "this pointer is fresh from malloc, its fields hold nothing"
 // is a may-fact that is unioned at joins. If one path mallocs and the other gets a
 // filled-in object, the fields count as uninitialized on both, and the leak is missed.
 #include <stdio.h>
@@ -25,6 +25,6 @@ int main(int argc, char **argv) {
   } else {
     n = node_make("leaked");
   }
-  free(n); // on the node_make path this leaks n->name; alone, that path is reported // known-gap: freeing 'n' leaks 'n->name'
+  free(n); // on the node_make path this leaks n->name; alone, that path is reported // expect-error: freeing 'n' leaks 'n->name'
   return 0;
 }
