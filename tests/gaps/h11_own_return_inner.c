@@ -19,5 +19,5 @@ lifetimes(a) struct LT(lexer, a) *own lexer_new(const char *ref(a) src) {
     exit(1);
   lx->src = copy; // local
   lx->pos = 0;
-  return lx; // known-gap: returning a reference to local variable 'copy'
+  return lx; // expect-error: returning a reference to local variable 'copy'
 }

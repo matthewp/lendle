@@ -2167,6 +2167,9 @@ lifetimes(r) static struct LT(absval, r) assign(struct LT(fa, r) *F,
   own_use(F, S, p, n->loc, false, false);
   access(F, S, p, A_ASSIGN, n->loc, -1);
   store(F, S, p, &a, &v, e, n->loc);
+  // (p = malloc(n)) == NULL: the value is held by p now
+  v.own_temp = false;
+  v.own_struct = false;
   return v;
 }
 
@@ -2641,6 +2644,9 @@ lifetimes(r) static void return_stmt(struct LT(fa, r) *F, struct LT(state, r) *S
   if (ann_own(&r)) {
     struct dest d = {DEST_RETURN, -1};
     flow_own(F, S, &v, d, n->loc);
+    // struct LT(lexer, a) *own: what the object holds must live for 'a
+    if (self->rargs.n)
+      check_return_loans(F, v.inner, self->rargs.v, self->rargs.n, n->loc, true);
     return;
   }
   if (ann_borrow(&r)) {
@@ -2663,6 +2669,14 @@ lifetimes(r) static void own_arith(struct LT(fa, r) *F, int32_t p, lendle_loc lo
   struct ann a = place_ann(F, p);
   if (ann_own(&a) && !a.is_array)
     err(F, loc, LENDLE_D_OwnArith, 1, place_name(F, p), NULL);
+}
+
+// An owned call result that an operator uses up (strdup(s)[0],
+// malloc(n) == NULL, new()->field) is held by nothing afterwards.
+lifetimes(r) static void temp_used_up(struct LT(fa, r) *F, int32_t operand, lendle_loc loc) {
+  struct LT(absval, r) v = val(F, operand);
+  if (v.own_temp && F->reporting)
+    err(F, loc, LENDLE_D_OwnTempDiscarded, 1, callee_name(F, v.callee, ""), NULL);
 }
 
 // The storage named by a field, element or dereference that isn't a
@@ -2724,6 +2738,7 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
     default:
       v = val(F, n->a);
       if (n->op == LENDLE_C_PTRTOINT || n->op == LENDLE_C_PTRTOBOOL) {
+        temp_used_up(F, n->a, n->loc);
         v.k = V_SCALAR;
         v.has_place = false;
       }
@@ -2767,13 +2782,16 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
     } else if (n->op != LENDLE_U_DEREF) {
       v.k = V_SCALAR;
     } else if (place_of(F, e) < 0) {
+      temp_used_up(F, n->a, n->loc);
       v = temp_storage(F, e);
     }
     break;
   case LENDLE_N_MEMBER:
   case LENDLE_N_INDEX:
-    if (place_of(F, e) < 0)
+    if (place_of(F, e) < 0) {
+      temp_used_up(F, n->a, n->loc);
       v = temp_storage(F, e);
+    }
     break;
   case LENDLE_N_BINARY:
     if (n->op == LENDLE_B_ASSIGN) {
@@ -2795,6 +2813,10 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
       v = val(F, (nodes[n->a].flags & LENDLE_F_PTR) ? n->a : n->b);
       v.derived = true;
     } else {
+      if (n->op == LENDLE_B_EQ || n->op == LENDLE_B_NE) {
+        temp_used_up(F, n->a, n->loc);
+        temp_used_up(F, n->b, n->loc);
+      }
       v.k = V_SCALAR;
     }
     break;

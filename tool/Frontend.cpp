@@ -894,7 +894,8 @@ private:
     return id;
   }
 
-  // A branch on `p`, `!p`, `p == NULL`, `NULL != p`, ...: which pointer,
+  // A branch on `p`, `!p`, `p == NULL`, `NULL != p`, `(p = f()) == NULL`,
+  // ...: which pointer,
   // and whether it is null when the condition is true.
   void nullTest(const CFGBlock *B, lendle_block &out) {
     out.null_node = -1;
@@ -928,6 +929,12 @@ private:
         return;
       nullIfTrue = BO->getOpcode() == BO_EQ;
       X = X->IgnoreParenImpCasts();
+    }
+    // (p = malloc(n)) == NULL tests p
+    while (auto *AO = dyn_cast<BinaryOperator>(X)) {
+      if (AO->getOpcode() != BO_Assign)
+        break;
+      X = AO->getLHS()->IgnoreParenImpCasts();
     }
     if (!X->getType()->isPointerType())
       return;
