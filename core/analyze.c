@@ -2503,6 +2503,10 @@ lifetimes(r) static struct LT(absval, r) read_place(struct LT(fa, r) *F,
     struct LT(absval, r) b = val(F, sub);
     v.k = ann_own(&a) ? V_OWN : ann_borrow(&a) ? V_BORROW : a.is_ptr ? V_RAW : V_SCALAR;
     v.outer = b.inner;
+    if (b.own_temp && nodes[sub].kind == LENDLE_N_MEMBER) {
+      v.own_temp = true; // f().owned_field
+      v.callee = b.callee;
+    }
     // an owned or unannotated pointer read out of temporary storage
     // points into what the storage's base borrows (cself(b)->data)
     if (a.is_ptr && !ann_borrow(&a) && storage_node(&nodes[sub]))
@@ -3169,6 +3173,37 @@ lifetimes(r) static void temp_used_up(struct LT(fa, r) *F, int32_t operand, lend
     err(F, loc, LENDLE_D_OwnTempDiscarded, 1, callee_name(F, v.callee, ""), NULL);
 }
 
+// f().x, with f returning a struct that owns pointers: the struct is
+// dropped there, so its other owned fields leak (C has no destructor to
+// free them), and x, if owned, is an owned temporary that whatever takes
+// it must free (as with a call returning `own`).
+lifetimes(r) static void temp_struct_field(struct LT(fa, r) *F, int32_t e,
+                                           struct LT(absval, r) *v) {
+  const struct lendle_node *n = &F->nodes[e];
+  struct LT(absval, r) b = val(F, n->a);
+  struct ann ba = node_ann(F, n->a);
+  if (!b.own_struct || ba.rec < 0 || ba.is_ptr)
+    return;
+  const struct lendle_record *R = &F->tu->records[ba.rec];
+  if (!R->has_def || R->is_union)
+    return;
+  bool others = false;
+  for (uint32_t i = 0; i < R->fields.n; i++) {
+    int32_t f = R->fields.v[i];
+    struct ann fa = type_ann(F, F->tu->fields[f].type);
+    if (f != n->field && (ann_own(&fa) || struct_owns(F, &fa)))
+      others = true;
+  }
+  if (others && F->reporting)
+    err(F, n->loc, LENDLE_D_OwnTempDiscarded, 1, callee_name(F, b.callee, ""), NULL);
+  struct ann xa = node_ann(F, e);
+  if (ann_own(&xa) && !xa.is_array) {
+    v->k = V_OWN;
+    v->own_temp = true;
+    v->callee = b.callee;
+  }
+}
+
 // The storage named by a field, element or dereference that isn't a
 // place (it is reached through a call result or another temporary, as in
 // get(x)->f, &at(v, i)->f, f(x)[i]): its address borrows what the base
@@ -3321,6 +3356,8 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
     if (place_of(F, e) < 0) {
       temp_used_up(F, n->a, n->loc);
       v = temp_storage(F, e);
+      if (n->kind == LENDLE_N_MEMBER && n->op == 0)
+        temp_struct_field(F, e, &v);
     }
     break;
   case LENDLE_N_BINARY:
