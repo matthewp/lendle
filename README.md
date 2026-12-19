@@ -247,7 +247,7 @@ demos/tokenize/tokenize.c:133:16: note: this region is open on one path but not 
   source textually, compile both versions with gcc and with clang at `-O2`,
   and diff `objdump -d`. They are identical.
 
-Current result: **65 passed, 0 failed** (6 demos with 30 bug variants, 5
+Current result: **66 passed, 0 failed** (6 demos with 30 bug variants, 6
 unit-test files).
 
 ## How it works

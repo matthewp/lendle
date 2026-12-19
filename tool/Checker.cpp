@@ -1336,7 +1336,9 @@ private:
       return v;
     }
     ownUse(S, P, IC, true, isFreeArg(IC));
-    access(S, P, isDerefBase(IC) ? A_ReadShallow : A_Read, IC);
+    // A pointer is read to be dereferenced, moved or borrowed from; the
+    // consumer checks that deeper access, so the read itself is shallow.
+    access(S, P, isDerefBase(IC) || a.isPtr ? A_ReadShallow : A_Read, IC);
     v.hasPlace = true;
     v.place = P;
     if (a.isOwn()) {
