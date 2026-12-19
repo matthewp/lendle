@@ -100,6 +100,7 @@ Checking is on for every file, and an unannotated pointer means this:
 | local | inferred from its initializer and the values assigned to it (below) |
 | `malloc`/`calloc`/`realloc`/`strdup`/... result | `own` |
 | struct field | still needs `own`, `ref(a)` or `mut(a)` (an error otherwise) |
+| `struct holder`, declared `struct lifetimes(a) holder` | `struct LT(holder, _)` (Rust's elided lifetimes): fresh lifetimes in a signature, inferred in a body; in a struct field, an error asking for `LT(holder, a)` |
 | global | not tracked, so nothing is needed |
 
 * **Locals.** A local is `own` if it is initialized or assigned from a call
@@ -168,9 +169,34 @@ works.
   overwriting; freeing it right away is fine, but once a field has been
   stored, freeing the struct leaks it. After a local struct is passed by
   `mut`, its owned fields are still owned and must be freed.
-* **Null.** `if (!p)`, `if (p == NULL)`, `while (p)` and so on are understood:
-  on the null branch `p` holds nothing, so returning without freeing it is
-  fine.
+* **Struct values.** A struct with owned fields isn't `Copy`: copying,
+  passing or returning one by value moves its owned fields (`struct str b
+  = a;` leaves `a.p` moved), a struct returned by a call holds values that
+  must be freed (or kept: discarding it is a leak), and a by-value
+  parameter owns its fields. The owned fields of `struct box b;` start
+  uninitialized. Borrowing a struct while one of its owned fields is moved
+  out or freed is an error (Rust's "borrow of partially moved value"), and
+  freeing or moving a struct checks the owned fields of structs nested in
+  it by value too.
+* **Owners don't move in place.** `p++` or `p += n` on an owned pointer is
+  an error: `free` needs the pointer the allocation returned. Advance a
+  borrow (`char *q = p;`) instead.
+* **`?:`** moves or borrows both arms: `free(c ? p : q)` moves `p` and `q`
+  (a conditional move of either), and `x = c ? p : q` borrows both.
+* **Aliases.** A local borrow of a struct or of a pointer (`struct sb *a
+  = b;`, `char *own *pp = &p;`) remembers what it points to, so freeing or
+  moving through it (`free(a->data)`, `free(*pp)`) acts on the original,
+  and a borrow stored through it (`pv = &v; pv->p = tmp;`) is a borrow
+  held by `v`. (Alias chains are cut off at six projections, so loops like
+  `n = n->next` settle.)
+* **Out-parameters.** A `T *own *` parameter (`getline`'s `lineptr`) is
+  in/out: `&p` passed for it must hold a valid owner (or null) and holds
+  one afterwards, so the caller must free it. Inside the function, `*out`
+  is unknown, so it can be replaced but not leaked. `*out = tmp` with an
+  unannotated `*out` can't point at the function's locals.
+* **Null.** `if (!p)`, `if (p == NULL)`, `if ((p = malloc(n)) == NULL)`,
+  `while (p)` and so on are understood: on the null branch `p` holds
+  nothing, so returning without freeing it is fine.
 * **Borrows.** Passing or assigning a pointer to a `ref`/`mut` destination
   borrows what it points to (`*buf`). `&x` borrows `x`. A borrow stays alive
   as long as some variable that may hold it is still going to be used: that's
@@ -178,7 +204,14 @@ works.
   written, mutably borrowed, moved or freed. While a mutable borrow is alive
   the place can't be used at all, except through that borrow. Writing through
   a `ref` is an error. A `mut` can't be made from a `ref`. Two arguments of
-  one call can't conflict (`sb_append(sb, sb_view(sb))`). Borrows of a local
+  one call can't conflict (`sb_append(sb, sb_view(sb))`), including a
+  borrow carried inside a struct argument or behind `&s`, and an owner
+  moved by one argument can't be used or lent by another (`sink2(p, p)`).
+  A field or element reached through a call result (`get(x)->f`,
+  `&at(v, i)->f`) keeps the borrow the result carries. An owned call
+  result used up by an operator (`strdup(s)[0]`, `malloc(n) == NULL`) is a
+  leak. Compound literals are locals of their block, so their address
+  can't be returned. Borrows of a local
   can't outlive it, either at scope end or by being returned. Data reached
   through a `ref` pointer is frozen, so loans *through* it never conflict
   with each other (`sb_view(b->s)` twice). Assigning a new value to a
@@ -206,13 +239,29 @@ works.
   none may be open at return.
 * **Unannotated pointers** take the defaults (see "Defaults"). Struct
   fields are the exception: an unannotated pointer field is an error.
-  Function pointers never need annotations.
+  An unannotated pointer stored in memory (an element of a local array,
+  `*pp`, a field of a system struct) borrows what is stored, shared, so
+  that can't be freed or go out of scope while it's held. (A fresh owned
+  pointer stored there is taken as given away.)
+* **Function pointers** never need annotations. A call through one is
+  checked against the pointer's type, with the same defaults as a
+  function declaration; a function pointer type from a system header is
+  trusted like a libc function.
 * **libc** needs no annotated headers: lendle has a built-in table for
   unannotated functions declared in system headers. `malloc`, `calloc`,
   `aligned_alloc`, `strdup`, `strndup`, `fopen`, `fdopen`, `tmpfile` and
   `open_memstream` return owned pointers. `free` and `fclose` consume their
   argument. `realloc` and `reallocarray` consume their argument and return
-  a new owner. Any other system-header function borrows its pointer
+  a new owner. `getline`, `getdelim`, `asprintf`, `vasprintf` and
+  `posix_memalign` fill an owned out-parameter (`char *own *`), so the
+  buffer must be freed. `scanf` and its relatives write through the
+  pointers in their variadic part (mutable borrows). `strchr`, `strrchr`,
+  `strstr`, `strpbrk`, `memchr`, `memrchr`, `strchrnul`, `rawmemchr`,
+  `strcasestr` and `memmem` return a shared borrow when their argument is
+  one, so their `char *` result can't be written through. A trusted
+  function given `&q` for a `T **` parameter (`strtol`'s `endptr`) may
+  store a pointer into its other arguments there. Any other system-header
+  function borrows its pointer
   arguments for the call (`mut` if the parameter points to non-const), and
   the pointer it returns is assumed to borrow from all of them (so
   `strchr(line, ',')` borrows `line`). A redeclaration with annotations
@@ -354,9 +403,21 @@ demos/tokenize/tokenize.c:132:16: note: this region is open on one path but not 
   function, and the number of `unsafe { }` blocks may not exceed 2 (see
   "Self-check" below).
 
-Current result: **89 passed, 0 failed** (6 demos with 30 bug variants, 13
+* **Gap cases** (`tests/gaps/*.c`): the 39 cases of a review against Rust's
+  rules (`tests/gaps/README.md`). Besides `expect-error:`, these use two
+  markers that flip: `// known-gap: <text>` (Rust rejects this, lendle
+  doesn't yet; the test fails once lendle reports it, so the marker gets
+  changed to `expect-error`) and `// known-fp: <text>` (lendle wrongly
+  reports it; the test fails once it stops). The runner prints how many of
+  each are left. `python3 tests/run_tests.py gaps` runs just these.
+
+Every lendle run in the tests is capped at 1500 MB of address space
+(`TEST_MEM_MB`) and 120 seconds, so a runaway analysis fails its test
+instead of taking the machine down.
+
+Current result: **141 passed, 0 failed** (6 demos with 30 bug variants, 24
 unit-test files, 2 of them also built without lendle, 7 self-check files
-plus the unsafe-block budget).
+plus the unsafe-block budget, and 39 gap cases with 25 known gaps left).
 
 ## How it works
 
@@ -472,8 +533,14 @@ for f in core/*.c; do build/lendle $f -- -Iinclude; done   # silent
 
 It's an honest check, not a formality. Deleting a `free(D->seen)` from
 `check.c`, using a buffer after freeing it, or leaving a pointer field
-unannotated all make it fail. The core is about 4,200 lines and is checked
+unannotated all make it fail. The core is about 4,600 lines and is checked
 in about a tenth of a second per file.
+
+Function pointer calls being checked against the pointer's type turned
+up one real gap in the core: the diagnostics callback `lendle_emit_fn`
+took an unannotated `void *ctx`, a mutable borrow by default, while
+`check.c` passes it a `ref(static)` context. Its type now says `void
+*ref(_) ctx`.
 
 With checking on by default, the core dropped every annotation the
 defaults cover: 559 `own`/`ref(..)`/`mut(..)` annotations before, 154 now
@@ -691,6 +758,28 @@ on homelab2, the bench inputs otherwise unchanged:
 | wide:400 | 0.16s | 0.16s | 0.04s |
 | wide:1600 | 2.19s | 2.23s | 0.09s |
 
+### Closing the Rust-review gaps
+
+The fixes for `tests/gaps` (struct moves, aliases, `?:`, function
+pointer signatures, out-parameters, call-result storage, elided struct
+lifetimes and the rest) cost nothing measurable. `make bench` before and
+after, homelab2:
+
+| case | before | after | clang -fsyntax-only |
+|---|---|---|---|
+| many:500 | 0.52s | 0.53s | 0.34s |
+| straight:1600 | 0.28s | 0.27s | 0.15s |
+| straight:6400 | 1.14s | 1.10s | 0.58s |
+| loop:1600 | 0.28s | 0.28s | 0.15s |
+| loop:6400 | 1.10s | 1.10s | 0.55s |
+| switch:1600 | 0.29s | 0.29s | 0.16s |
+| switch:6400 | 1.18s | 1.24s | 0.58s |
+| wide:400 | 0.16s | 0.17s | 0.04s |
+| wide:1600 | 2.26s | 2.27s | 0.09s |
+
+No diagnostic on any unit test, demo or bug variant that existed before
+changed (`bench/snapshot.sh`, diffed in full).
+
 ## What is not checked (honest limitations)
 
 * **Intraprocedural only.** Callees are trusted to honour their
@@ -708,16 +797,17 @@ on homelab2, the bench inputs otherwise unchanged:
 * **No outlives relations between named lifetimes** (Rust's `'a: 'b`).
   Different names are unrelated.
 * **Writes into caller-visible memory are only partly checked.**
-  `param->field = borrow` (through a borrowed struct parameter) is checked
-  against the field's lifetime, but deeper paths (`param->a->b`) and
-  pointer-to-pointer out-parameters (`*out = borrow`) aren't.
+  `param->field = borrow` and `param->a.b = borrow` are checked against
+  the field's lifetime in the caller, and `*out = borrow` (an unannotated
+  `*out`) can't point at locals. Paths through a second pointer
+  (`param->a->b`) aren't checked, nor is the lifetime of what `*out`
+  gets beyond that.
 * **realloc** is modelled as consume-and-return. The real "on failure the
   old block is still yours" can't be expressed, so the demos exit on
   allocation failure.
 * **Local struct values with owned fields** are leak-checked, including
-  after the struct is passed by `mut` (its direct owned fields are then
-  assumed to be set). Owned fields of structs *nested* inside a local struct
-  are trusted once it's passed by `mut` (there's no `Drop`).
+  after the struct is passed by `mut` (its owned fields, nested ones
+  included, are then assumed to be set; there's no `Drop`).
   Heap-allocated `struct T *own` objects are fully checked, which is why the
   demos use them.
 * **Interior mutability** (`Cell`) can't be expressed; the arena in
@@ -728,8 +818,36 @@ on homelab2, the bench inputs otherwise unchanged:
 * A **"may leak"** at a join is reported at the scope end, not on the
   offending path (e.g. at `out:` after a `goto`).
 * After an error, the analysis continues as if the operation happened, so
-  one bug can occasionally produce a second, related error.
+  one bug can occasionally produce a second, related error. (The exception:
+  lending a struct whose owned field is moved out or freed doesn't count as
+  repairing the field, as in Rust, so a later `free` of it is a double free.)
+* **The dataflow has an iteration limit** (1000 sweeps plus 4 per
+  variable). A function that doesn't settle within it gets "lendle gave up
+  on 'f'" rather than a silent partial check; nothing in the tests or
+  benchmarks comes near it.
 * No unions, `setjmp`/`longjmp`, threads, or C++.
+* **Known gaps from the Rust review** (`tests/gaps`, still `known-gap`):
+  * `h05` (d): an unannotated function pointer returning a pointer with no
+    pointer parameter is trusted (a declaration would get an elision
+    error).
+  * `h13` (b): `strchr(buf, c)` on a mutable buffer, written through while
+    a shared view of `buf` is alive. The call only lends `buf` shared.
+  * `h18` (b, c): a compound literal's lifetime isn't ended at its block,
+    only at the function's end, so a pointer to one kept past its block
+    isn't caught (returning it is).
+  * `h21`: a backward `goto` over a declaration doesn't end the old
+    variable's loans. In C the storage survives (it is re-initialized), so
+    nothing dangles, but Rust would reject it.
+  * `h22`: copies of a mutable borrow (a struct holding a `mut` field
+    copied, `{&x, &x}`, `*pa` reborrowed twice). A `mut` field isn't moved
+    by a struct copy the way an owned one is.
+  * `h23`: laundering through integers or `memcpy` (`(uintptr_t)p`,
+    `memcpy(&q, &p, sizeof p)`) loses the borrow or ownership.
+  * `h24`: an array in a struct returned by value (`get_name(id).s`) lives
+    only to the end of the full expression; a pointer to it is kept.
+  * `k01` globals and statics, `k03` unions, `k04` `setjmp`, `k05` arrays
+    of owners, `k06` trusted callees that keep pointers (`strtok`) or
+    resources lendle has no table for (`opendir`), all listed above.
 * Lifetime names on *local* variable annotations are ignored. Locals are
   inferred; only their kind (`own`/`ref`/`mut`) matters.
 * **Defaults are syntactic.** A `T *` parameter is a *mutable* borrow even
@@ -798,5 +916,6 @@ core/arena.{h,c}        the arena (the only unsafe code)
 tests/run_tests.py      the test runner (make test)
 bench/                  generators, timing table (make bench), snapshot.sh
 tests/unit/*.c, *.h     unit tests with expect-error comments (headers: see Tests)
+tests/gaps/*.c          the Rust-review cases, with known-gap markers that flip
 demos/<name>/           the demo programs and their run fixtures
 ```

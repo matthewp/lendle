@@ -19,4 +19,9 @@ flip when the checker changes:
 * `// known-fp: <text>`: lendle reports this but shouldn't. The test fails
   once it stops; then delete the marker.
 
-The status of every case is in the README's "Known gaps" section.
+Status (2026-12-19): all three false positives are fixed (`f01`-`f03`
+are clean), and so are the holes `h01`-`h04`, `h06`-`h12`, `h14`-`h17`,
+`h19`, `h20`, `h25`-`h29` and `k02`. Partly fixed: `h05` (not d),
+`h13` (not b), `h18` (a only). Still open: `h21`-`h24`, `k01`, `k03`-`k06`.
+The top-level README's "Known gaps from the Rust review" says why for
+each.
