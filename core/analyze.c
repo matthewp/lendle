@@ -3350,6 +3350,9 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
       v.k = V_SCALAR;
     }
     break;
+  case LENDLE_N_FULL:
+    v = val(F, n->a); // ({ ...; x; }): x's value
+    break;
   case LENDLE_N_COND: {
     struct LT(absval, r) a = val(F, n->a);
     struct LT(absval, r) b = val(F, n->b);

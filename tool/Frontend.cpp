@@ -821,10 +821,23 @@ private:
         op = LENDLE_B_NE;
       a = node(BO->getLHS());
       b = node(BO->getRHS());
+    } else if (auto *BCO = dyn_cast<BinaryConditionalOperator>(E)) {
+      // a ?: b: the true value is a itself (evaluated once, as the test)
+      kind = LENDLE_N_COND;
+      a = node(BCO->getCommon());
+      b = node(BCO->getFalseExpr());
     } else if (auto *CO = dyn_cast<AbstractConditionalOperator>(E)) {
       kind = LENDLE_N_COND;
       a = node(CO->getTrueExpr());
       b = node(CO->getFalseExpr());
+    } else if (auto *SE = dyn_cast<StmtExpr>(E)) {
+      // ({ ...; x; }) has the value of its last expression statement
+      const CompoundStmt *CS = SE->getSubStmt();
+      if (CS && !CS->body_empty())
+        if (auto *Last = dyn_cast<Expr>(CS->body_back())) {
+          kind = LENDLE_N_FULL;
+          a = node(Last);
+        }
     } else if (auto *CE = dyn_cast<CallExpr>(E)) {
       kind = LENDLE_N_CALL;
       if (auto *F = CE->getDirectCallee())

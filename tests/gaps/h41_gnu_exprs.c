@@ -1,4 +1,4 @@
-// h41 HOLE: GNU statement expressions and the two-operand `a ?: b` have no value
+// h41 HOLE (fixed): GNU statement expressions and the two-operand `a ?: b` have no value
 // to the checker, so moves and borrows through them are lost.
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,7 +38,7 @@ struct sb { char *own data; size_t len, cap; };
 static const char *name_or(const char *dflt) {
   char tmp[16] = "local";
   const char *r = (tmp[0] ? tmp : NULL) ?: dflt; // may be tmp
-  return r;                                      // returns a pointer to a local // known-gap: returning a reference to local variable 'tmp'
+  return r;                                      // returns a pointer to a local // expect-error: returning a reference to local variable 'tmp'
 }
 
 int main(int argc, char **argv) {
@@ -47,6 +47,6 @@ int main(int argc, char **argv) {
     puts(name_or("b"));
   char *own p = strdup("x");
   free(LOGGED(p)); // p is freed through the statement expression
-  free(p);         // double free // known-gap: 'p'
+  free(p);         // double free // expect-error: double free of 'p'
   return 0;
 }
