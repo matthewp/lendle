@@ -1,4 +1,4 @@
-// h35 HOLE: a goto (or switch) that jumps over `char *own buf = malloc(..)` leaves
+// h35 HOLE (fixed): a goto (or switch) that jumps over `char *own buf = malloc(..)` leaves
 // buf with no state at all (not "uninitialized"), so freeing or using it is accepted.
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,7 +47,7 @@ static int load(const char *path) {
     rc = 0;
   fclose(f);
 out:
-  free(buf); // buf is uninitialized on the goto path // known-gap: use of uninitialized owned pointer 'buf'
+  free(buf); // buf is uninitialized on the goto path // expect-error: use of uninitialized owned pointer 'buf'
   return rc;
 }
 
@@ -61,7 +61,7 @@ static int pick(int k) {
     p[0] = 0;
     [[fallthrough]];
   case 2:
-    free(p); // k == 2: p was never assigned // known-gap: use of uninitialized owned pointer 'p'
+    free(p); // k == 2: p was never assigned // expect-error: use of uninitialized owned pointer 'p'
     break;
   }
   return 0;

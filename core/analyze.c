@@ -820,7 +820,11 @@ lifetimes(r) static struct owninfo lookup_own(struct LT(fa, r) *F,
     return o;
   }
   uint32_t n = p_depth(F, p);
-  if (n == 0)
+  const struct lendle_var *vars = F->vars;
+  int32_t root = p_root(F, p);
+  if (fields_only(F, p, 0) && vars[root].local && !is_param(F, root))
+    o.bits = UNINIT; // a local whose declaration hasn't run (a goto jumped over it)
+  else if (n == 0)
     o.bits = UNKNOWN;
   else if (n >= 2 && p_proj(F, p, 0) == PK_DEREF && fields_only(F, p, 1) &&
            ivec_has_sorted(&S->fresh, p_root(F, p)))
