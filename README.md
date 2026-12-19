@@ -267,8 +267,10 @@ unit-test files).
   `AddLifetime` (scope-end markers on every exit path, including early
   returns, `break` and `goto`) and `setAllAlwaysAdd`, so every subexpression
   is its own element in evaluation order. Then:
-  1. backward **liveness** of local variables, remembering one later use of
-     each (for the "borrow later used here" note);
+  1. backward **liveness** of local variables (bit vectors over dense
+     variable ids, solved with a worklist). The "borrow later used here"
+     note points at the nearest later use, found by a breadth-first search
+     forward from the conflict, the way rustc's `find_use` does;
   2. forward **dataflow** to a fixpoint. The state holds:
      * the ownership state of each owned place (a may-set of uninit, init,
        moved, freed, null and unknown);
@@ -306,6 +308,72 @@ unit-test files).
   intraprocedural code this gives the same answers as NLL's location-based
   regions, with less machinery, and it makes the notes ("created here",
   "later used here") easy to produce.
+
+## Performance
+
+`make bench` generates large inputs (`bench/gen.py`) and times bc-check
+against `clang -fsyntax-only` on the same file (`bench/run.py`; every run is
+capped at 1500 MB of address space, `BENCH_MEM_MB` to change it, and at
+`BENCH_TIMEOUT` seconds, default 60). The cases:
+
+* `many:N`: N small functions (a string-buffer module, copied N times);
+* `straight:N`: one function with N blocks of borrow/own code in a row;
+* `loop:N`: the same N blocks inside a `while` loop;
+* `switch:N`: N cases in one `switch`;
+* `wide:N`: N owned pointers all live at once across N branches (the worst
+  case: the state really is N places big at every one of the N points).
+
+`bc-check --profile` prints where the time went (CFG, liveness, fixpoint,
+reporting, join, transfer).
+
+Before and after the speedup (homelab2, wall clock):
+
+| case | before | after | clang -fsyntax-only |
+|---|---|---|---|
+| many:500 | 0.89s | 0.78s | 0.35s |
+| straight:100 | 0.33s | 0.05s | 0.03s |
+| straight:400 | 5.29s | 0.14s | 0.05s |
+| straight:1600 | >120s | 0.47s | 0.15s |
+| straight:6400 | >120s | 1.99s | 0.54s |
+| loop:100 | 0.87s | 0.05s | 0.03s |
+| loop:400 | 5.74s | 0.13s | 0.05s |
+| loop:1600 | >120s | 0.47s | 0.15s |
+| loop:6400 | >timeout/OOM | 1.96s | 0.57s |
+| switch:100 | 0.07s | 0.05s | 0.03s |
+| switch:400 | 0.30s | 0.14s | 0.05s |
+| switch:1600 | 3.59s | 0.49s | 0.15s |
+| switch:6400 | 59.31s | 2.09s | 0.60s |
+| wide:100 | 0.94s | 0.06s | 0.02s |
+| wide:400 | 8.89s | 0.40s | 0.04s |
+| wide:1600 | not run | 6.34s | 0.09s |
+
+What changed:
+
+* **State pruning by liveness.** The old state kept an entry for every
+  variable ever declared, so a function with N blocks cost O(N^2). At each
+  block entry, loans and marks of dead variables are dropped, and so are
+  ownership facts for dead roots that can no longer leak (nothing `init`).
+  This alone is most of the win.
+* **Liveness worklist.** Liveness used to be a round-robin sweep capped at
+  100 iterations, which was not only slow but *wrong* for loops whose bodies
+  needed more sweeps than that. It is now a worklist over bit vectors.
+* **Compact representations.** Places are interned to dense ids. Ownership
+  maps and the `fresh` set are sorted vectors, live sets are
+  `llvm::BitVector`s, the reporting pass walks a block's liveness backwards
+  with one set and an undo log instead of copying a set per element, and
+  joins return "changed" so unchanged successors aren't re-queued.
+
+Diagnostics are the same as before on every unit test, demo and bug variant
+(diffed in full with `bench/snapshot.sh`), with one exception: the "borrow
+later used here" note used to point at whichever use the old sweep happened
+to record last, which depended on iteration order. It now points at the
+nearest later use. In `fields` with `-DBUG_CLOBBER_LINE` that moves the note
+from line 82 (`memcmp`) to line 84 (`printf`); the error itself is the same.
+
+`wide` stays the slow case: it is quadratic by construction, and the
+remaining time is in joining and copying N-entry states at every block.
+Sharing unchanged state between blocks (persistent maps) would be the next
+step.
 
 ## What is not checked (honest limitations)
 
@@ -353,6 +421,7 @@ tool/main.cpp           command line, FrontendAction, compilation database
 tool/Checker.{h,cpp}    pragmas, ASTConsumer, CFG dataflow, diagnostics
 tool/Annotations.*      reading annotations from types and decls
 tests/run_tests.py      the test runner (make test)
+bench/                  generators, timing table (make bench), snapshot.sh
 tests/unit/*.c          unit tests with expect-error comments
 demos/<name>/           the demo programs and their run fixtures
 ```
