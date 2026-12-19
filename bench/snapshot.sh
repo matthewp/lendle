@@ -6,7 +6,8 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DIR=${1:?usage: snapshot.sh DIR}
 mkdir -p "$DIR"
 cd "$ROOT"
-for f in tests/unit/*.c demos/*/*.c; do
+ulimit -v 1536000 2>/dev/null || true
+for f in tests/unit/*.c tests/gaps/*.c demos/*/*.c; do
   base=$(echo "$f" | tr / _)
   build/lendle "$f" -- -Iinclude > "$DIR/$base.txt" 2>&1 || true
   for v in $(grep -o 'BUG_[A-Z0-9_]*' "$f" | sort -u); do

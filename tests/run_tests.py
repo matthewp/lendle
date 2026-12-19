@@ -96,8 +96,16 @@ def run_checker(path, variant):
     args = [LENDLE, path, "--", "-I" + INCLUDE]
     if variant:
         args.append("-D" + variant)
-    p = subprocess.run(args, capture_output=True, text=True, preexec_fn=limit_memory, timeout=120)
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, preexec_fn=limit_memory,
+                           timeout=120)
+    except subprocess.TimeoutExpired:
+        return [("", 0, "lendle timed out (120 s)")], "timeout"
     errs = []
+    out = p.stdout + p.stderr
+    # running out of memory or crashing is never an expected result
+    if p.returncode < 0 or "out of memory" in out.lower() or "bad_alloc" in out:
+        errs.append(("", 0, f"lendle failed (exit {p.returncode}): out of memory or crashed"))
     for line in (p.stdout + p.stderr).splitlines():
         m = DIAG_RE.match(line)
         if m:
