@@ -1777,7 +1777,7 @@ private:
     if (a.isOwn() && !a.isArray) {
       OwnInfo o = lookupOwn(S, P);
       if (o.bits & INIT) {
-        bool maybe = o.bits & (MOVED | FREED | NUL | UNINIT);
+        bool maybe = o.bits & (MOVED | FREED); // null on other paths: still a leak
         if (err(L, maybe ? D_LeakMaybe : D_Leak, {V->getNameAsString()}))
           note(V->getLocation(), N_DeclaredHere, {V->getNameAsString()});
       }

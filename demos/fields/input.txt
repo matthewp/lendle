@@ -1,0 +1,7 @@
+name,city,team
+Ada,London,red
+Grace,New York,red
+Linus,Helsinki,blue
+Ken,Murray Hill,blue
+Dennis,Murray Hill,blue
+Barbara,Boston,red
