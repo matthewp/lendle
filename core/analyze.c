@@ -2080,11 +2080,14 @@ lifetimes(r) static const struct iset *ref(r) field_loans(const struct LT(fa, r)
   }
   if (m == iset_size(all))
     return all;
-  const struct iset *r = NULL;
+  if (!m)
+    return NULL;
+  struct iset *r = iset_new(F->A, m);
+  m = 0;
   for (uint32_t i = 0; i < iset_size(all); i++) {
     struct loan L = F->loans[all->v[i]];
     if (L.param < 0 || L.lt == want)
-      r = iset_add(F->A, r, all->v[i]);
+      r->v[m++] = all->v[i];
   }
   return r;
 }
@@ -2153,7 +2156,7 @@ lifetimes(r) static void check_store_escape(struct LT(fa, r) *F, int32_t p,
 }
 
 // s without the loans of places reached through variable v's value.
-lifetimes(r) static const struct iset *ref(r) kill_through(const struct LT(fa, r) *F,
+lifetimes(r) static const struct iset *ref(r) kill_through(struct LT(fa, r) *F,
                                                            const struct iset *ref(r) s, int32_t v) {
   uint32_t n = iset_size(s), keep = 0;
   const int32_t *lroot = F->lroot;
@@ -2162,10 +2165,13 @@ lifetimes(r) static const struct iset *ref(r) kill_through(const struct LT(fa, r
       keep++;
   if (keep == n)
     return s;
-  const struct iset *r = NULL;
+  if (!keep)
+    return NULL;
+  struct iset *r = iset_new(F->A, keep);
+  keep = 0;
   for (uint32_t i = 0; i < n; i++)
     if (lroot[s->v[i]] != v)
-      r = iset_add(F->A, r, s->v[i]);
+      r->v[keep++] = s->v[i];
   return r;
 }
 

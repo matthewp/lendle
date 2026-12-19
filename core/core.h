@@ -22,6 +22,8 @@ bool iset_has(const struct iset *s, int32_t x);
 bool iset_eq(const struct iset *a, const struct iset *b);
 static inline uint32_t iset_size(const struct iset *s) { return s ? s->n : 0; }
 const struct iset *iset_one(const struct arena *A, int32_t x);
+// A set of n elements to fill in (sorted, no duplicates).
+lifetimes(r) struct iset *mut(r) iset_new(const struct arena *ref(r) A, uint32_t n);
 lifetimes(r) const struct iset *ref(r) iset_add(const struct arena *ref(r) A,
                                                const struct iset *ref(r) s, int32_t x);
 lifetimes(r) const struct iset *ref(r) iset_union(const struct arena *ref(r) A,

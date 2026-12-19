@@ -28,7 +28,7 @@ bool iset_eq(const struct iset *a, const struct iset *b) {
   return memcmp(a->v, b->v, na * sizeof(int32_t)) == 0;
 }
 
-lifetimes(r) static struct iset *mut(r) iset_new(const struct arena *ref(r) A, uint32_t n) {
+lifetimes(r) struct iset *mut(r) iset_new(const struct arena *ref(r) A, uint32_t n) {
   struct iset *s = arena_alloc(A, sizeof(struct iset) + n * sizeof(int32_t));
   s->n = n;
   return s;
