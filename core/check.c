@@ -374,6 +374,51 @@ lifetimes(r) static void check_decl(const struct LT(tuctx, r) *T, struct diags *
   // Globals aren't tracked, so they need no annotations.
 }
 
+// A function converted to a function pointer type: its parameters and
+// result must be owned, shared or mutable as the type says (as fn types
+// must match in Rust), or calls through the pointer would be checked
+// against the wrong signature: `void (*f)(T *) = sb_free;` then f(b) frees
+// what the caller still holds. Unannotated pointers on a trusted side
+// (system headers) aren't compared.
+lifetimes(r) static const char *ref(r) kind_word(uint8_t k) {
+  return k == LENDLE_PK_OWN ? "'own'" : k == LENDLE_PK_MUT ? "a mutable borrow" : "a shared borrow";
+}
+
+lifetimes(r) static void check_fnconv(const struct arena *ref(r) A,
+                                      const struct LT(tuctx, r) *T, struct diags *D,
+                                      lendle_loc loc, lendle_id src, lendle_id dst) {
+  const struct LT(sig, r) *f = &T->sigs[src];
+  const struct LT(sig, r) *t = &T->sigs[dst];
+  const struct lendle_sig *fs = &T->tu->sigs[src], *ts = &T->tu->sigs[dst];
+  bool trusted = fs->system || fs->unsafe_file || ts->system || ts->unsafe_file;
+  char *mut(r) msg = arena_alloc(A, 200);
+  msg[0] = 0;
+  for (uint32_t i = 0; i < f->np && i < t->np && !msg[0]; i++) {
+    struct ann a = f->params[i], b = t->params[i];
+    if (!a.is_ptr || !b.is_ptr || a.fn_ptr || b.fn_ptr || a.kind == LENDLE_PK_NONE ||
+        b.kind == LENDLE_PK_NONE)
+      continue;
+    // a mutable borrow where the type lends shared lets it write what the
+    // caller only shares; the other way round is harmless
+    if ((a.kind == LENDLE_PK_OWN) != (b.kind == LENDLE_PK_OWN) ||
+        (a.kind == LENDLE_PK_MUT && b.kind == LENDLE_PK_REF))
+      snprintf(msg, 200, "parameter %u is %s in the function but %s in the pointer type", i + 1,
+               kind_word(a.kind), kind_word(b.kind));
+    else if ((a.inner_kind == LENDLE_PK_OWN) != (b.inner_kind == LENDLE_PK_OWN) && !trusted)
+      snprintf(msg, 200, "parameter %u points to %s in the function but not in the pointer type",
+               i + 1, a.inner_kind == LENDLE_PK_OWN ? "an owned pointer" : "a borrowed pointer");
+  }
+  struct ann a = f->ret, b = t->ret;
+  if (!msg[0] && a.is_ptr && b.is_ptr && !a.fn_ptr && !b.fn_ptr && a.kind != LENDLE_PK_NONE &&
+      b.kind != LENDLE_PK_NONE &&
+      ((a.kind == LENDLE_PK_OWN) != (b.kind == LENDLE_PK_OWN) ||
+       (a.kind == LENDLE_PK_REF && b.kind == LENDLE_PK_MUT)))
+    snprintf(msg, 200, "it returns %s but the pointer type returns %s", kind_word(a.kind),
+             kind_word(b.kind));
+  if (msg[0])
+    diag_error(D, loc, LENDLE_D_FnPtrMismatch, 2, T->tu->strs[f->name], msg);
+}
+
 // ---------------------------------------------------------------------------
 // Entry point
 
@@ -409,6 +454,8 @@ int lendle_check(const struct lendle_tu *tu, const struct lendle_options *opts) 
   double t0 = prof_now();
   for (uint32_t i = 0; i < tu->ndecls; i++)
     check_decl(&T, D, &tu->decls[i]);
+  for (uint32_t i = 0; i + 2 < tu->fnconv.n; i += 3)
+    check_fnconv(A, &T, D, (lendle_loc)tu->fnconv.v[i], tu->fnconv.v[i + 1], tu->fnconv.v[i + 2]);
   prof_add(P_DECLS, prof_now() - t0);
 
   for (uint32_t i = 0; i < tu->nfns; i++) {

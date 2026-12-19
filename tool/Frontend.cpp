@@ -25,6 +25,8 @@
 #include <chrono>
 #include <deque>
 #include <map>
+#include <set>
+#include <tuple>
 #include <unordered_map>
 
 #include "lendle_ir.h"
@@ -109,6 +111,7 @@ static const DiagSpec kDiags[] = {
     {DiagnosticsEngine::Error, "'%0' is moved out of a borrowed struct and not replaced before '%1' changes or goes out of scope"},
     {DiagnosticsEngine::Error, "'%0' is not initialized before returning, but '%1' is an uninit parameter"},
     {DiagnosticsEngine::Error, "passing '%0' as uninit leaks '%1', which still holds an owned pointer"},
+    {DiagnosticsEngine::Error, "'%0' doesn't match the function pointer type it is converted to: %1"},
     {DiagnosticsEngine::Error, "cannot store a borrowed pointer in owned '%0'"},
     {DiagnosticsEngine::Error, "cannot take ownership of a pointer returned by unannotated '%0'"},
     {DiagnosticsEngine::Error, "owned pointer returned by '%0' is discarded (leak)"},
@@ -189,6 +192,8 @@ struct TUBuilder {
   std::vector<lendle_sig> sigs;
   llvm::DenseMap<const FunctionDecl *, lendle_id> sigIds;
   std::vector<lendle_decl> decls;
+  std::vector<lendle_id> fnconv; // (loc, function sig, pointer type sig)...
+  std::set<std::tuple<lendle_id, lendle_id, lendle_id>> fnconvSeen;
   std::vector<lendle_fn> fns;
   std::vector<unsigned> locRaw{0};
   llvm::DenseMap<unsigned, lendle_loc> locIds;
@@ -573,6 +578,8 @@ struct TUBuilder {
     tu.nfns = fns.size();
     tu.loc_unchecked = reinterpret_cast<const bool *>(locUnchecked.data());
     tu.nlocs = locRaw.size();
+    tu.fnconv.v = fnconv.data();
+    tu.fnconv.n = fnconv.size();
   }
 };
 
@@ -1079,6 +1086,17 @@ public:
     struct V : RecursiveASTVisitor<V> {
       std::function<void(Decl *)> onDecl;
       std::function<void(CompoundStmt *)> onCompound;
+      // a value converted to type Dst (a function becoming a function pointer)
+      std::function<void(const Expr *, QualType)> onConv;
+      ASTContext *Ctx = nullptr;
+      const FunctionDecl *curFn = nullptr;
+      bool TraverseFunctionDecl(FunctionDecl *F) {
+        const FunctionDecl *saved = curFn;
+        curFn = F;
+        bool r = RecursiveASTVisitor<V>::TraverseFunctionDecl(F);
+        curFn = saved;
+        return r;
+      }
       bool VisitDecl(Decl *D) {
         onDecl(D);
         return true;
@@ -1087,7 +1105,94 @@ public:
         onCompound(CS);
         return true;
       }
+      bool VisitVarDecl(VarDecl *VD) {
+        if (VD->getInit())
+          onConv(VD->getInit(), VD->getType());
+        return true;
+      }
+      bool VisitBinaryOperator(BinaryOperator *BO) {
+        if (BO->getOpcode() == BO_Assign)
+          onConv(BO->getRHS(), BO->getLHS()->getType());
+        return true;
+      }
+      bool VisitReturnStmt(ReturnStmt *RS) {
+        if (curFn && RS->getRetValue())
+          onConv(RS->getRetValue(), curFn->getReturnType());
+        return true;
+      }
+      bool VisitCStyleCastExpr(CStyleCastExpr *CE) {
+        onConv(CE->getSubExpr(), CE->getTypeAsWritten());
+        return true;
+      }
+      bool VisitCallExpr(CallExpr *CE) {
+        if (const FunctionDecl *FD = CE->getDirectCallee()) {
+          if (Ctx->getSourceManager().isInSystemHeader(FD->getLocation()))
+            return true; // trusted, like its calls
+          for (unsigned i = 0; i < CE->getNumArgs() && i < FD->getNumParams(); i++)
+            onConv(CE->getArg(i), FD->getParamDecl(i)->getType());
+          return true;
+        }
+        const FunctionProtoType *FPT = nullptr;
+        if (auto *PT = CE->getCallee()->getType()->getAs<PointerType>())
+          FPT = PT->getPointeeType()->getAs<FunctionProtoType>();
+        if (FPT)
+          for (unsigned i = 0; i < CE->getNumArgs() && i < FPT->getNumParams(); i++)
+            onConv(CE->getArg(i), FPT->getParamType(i));
+        return true;
+      }
+      bool VisitInitListExpr(InitListExpr *ILE) {
+        // the semantic form says which field each value is for
+        if (!ILE->isSemanticForm() && ILE->getSemanticForm())
+          ILE = ILE->getSemanticForm();
+        QualType Ty = ILE->getType();
+        if (auto *RT = Ty->getAs<RecordType>()) {
+          const RecordDecl *RD = RT->getDecl();
+          if (RD->isUnion()) {
+            if (const FieldDecl *Fd = ILE->getInitializedFieldInUnion())
+              if (ILE->getNumInits() == 1)
+                onConv(ILE->getInit(0), Fd->getType());
+            return true;
+          }
+          unsigned i = 0;
+          for (const FieldDecl *Fd : RD->fields()) {
+            if (i >= ILE->getNumInits())
+              break;
+            onConv(ILE->getInit(i++), Fd->getType());
+          }
+        } else if (const ArrayType *AT = Ctx->getAsArrayType(Ty)) {
+          for (unsigned i = 0; i < ILE->getNumInits(); i++)
+            onConv(ILE->getInit(i), AT->getElementType());
+        }
+        return true;
+      }
     } vis;
+    vis.Ctx = &C;
+    // Converting a function to a function pointer type whose parameters or
+    // result are annotated differently (an `own` parameter where the type
+    // lends it): recorded for the checker to compare the two signatures.
+    // A parameter of a system header's function is trusted, as its calls are.
+    vis.onConv = [&](const Expr *E, QualType Dst) {
+      const Expr *X = E->IgnoreParenImpCasts();
+      if (auto *UO = dyn_cast<UnaryOperator>(X); UO && UO->getOpcode() == UO_AddrOf)
+        X = UO->getSubExpr()->IgnoreParenImpCasts();
+      auto *DR = dyn_cast<DeclRefExpr>(X);
+      auto *FD = DR ? dyn_cast<FunctionDecl>(DR->getDecl()) : nullptr;
+      if (!FD)
+        return;
+      SourceLocation L = X->getBeginLoc();
+      if (!isChecked(L) || (vis.curFn && T.markedUnsafe(vis.curFn)))
+        return;
+      lendle_id dst = T.fnTypeSigId(Dst);
+      if (dst < 0)
+        return;
+      lendle_id src = T.sigId(FD);
+      lendle_id l = (lendle_id)T.loc(L);
+      if (!T.fnconvSeen.insert({l, src, dst}).second)
+        return;
+      T.fnconv.push_back(l);
+      T.fnconv.push_back(src);
+      T.fnconv.push_back(dst);
+    };
 
     std::vector<const FunctionDecl *> fns;
     vis.onCompound = [&](CompoundStmt *CS) {

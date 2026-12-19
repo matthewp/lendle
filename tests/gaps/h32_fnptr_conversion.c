@@ -1,4 +1,4 @@
-// h32 HOLE: a function is converted to a function pointer type whose annotations
+// h32 HOLE (fixed): a function is converted to a function pointer type whose annotations
 // differ (own vs. borrowed) with no diagnostic; calls then follow the pointer type.
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,7 +41,7 @@ int main(int argc, char **argv) {
   (void)argv;
   struct sb *own b = sb_new("hello");
   // (a) sb_free takes `struct sb *own`; the pointer type says it borrows
-  void (*fn)(struct sb *) = sb_free; // known-gap: sb_free
+  void (*fn)(struct sb *) = sb_free; // expect-error: doesn't match the function pointer type
   if (argc == 1) {
     fn(b);
     sb_touch(b); // use after free
@@ -49,12 +49,12 @@ int main(int argc, char **argv) {
     return 0;
   }
   // (b) the same through a callback parameter and a vtable field
-  struct ops ops = {sb_free}; // known-gap: sb_free
-  each(b, sb_free); // known-gap: sb_free
+  struct ops ops = {sb_free}; // expect-error: doesn't match the function pointer type
+  each(b, sb_free); // expect-error: doesn't match the function pointer type
   ops.close(b);
   // (c) libc's free behind a local function pointer
   char *own p = malloc(8);
-  void (*release)(void *) = free; // known-gap: free
+  void (*release)(void *) = free; // expect-error: doesn't match the function pointer type
   release(p);
   release(p);
   free(p);

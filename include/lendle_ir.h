@@ -226,6 +226,9 @@ struct lendle_tu {
   uint32_t nfns;
   const bool *ref(static) loc_unchecked; // by location id: inside unsafe { }
   uint32_t nlocs;
+  // A function converted to a function pointer type, as triples (location,
+  // the function's signature, the pointer type's signature).
+  struct lendle_list fnconv;
 };
 
 // Diagnostics, in the order the core reports them.
@@ -235,7 +238,7 @@ enum lendle_diag_kind {
   LENDLE_D_LeakParam, LENDLE_D_Overwrite, LENDLE_D_FreeLeaksField, LENDLE_D_MovePartial,
   LENDLE_D_BorrowPartial, LENDLE_D_OwnArith,
   LENDLE_D_MoveOutOfRef, LENDLE_D_MovedOutOfBorrow, LENDLE_D_MovedOutOfBorrowLocal,
-  LENDLE_D_UninitAtReturn, LENDLE_D_InitLeaks,
+  LENDLE_D_UninitAtReturn, LENDLE_D_InitLeaks, LENDLE_D_FnPtrMismatch,
   LENDLE_D_OwnFromBorrow, LENDLE_D_OwnFromRaw,
   LENDLE_D_OwnTempDiscarded, LENDLE_D_OwnTempBorrowed,
   // borrows
