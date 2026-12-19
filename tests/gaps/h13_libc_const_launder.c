@@ -9,7 +9,7 @@
 void clobber(const char *s) {
   char *x = strchr(s, 'x');
   if (x)
-    *x = 'y'; // known-gap: cannot assign through shared reference '*x'
+    *x = 'y'; // expect-error: cannot assign through shared reference '*x'
 }
 
 // (b) write while another shared borrow of the same buffer is alive
@@ -24,6 +24,6 @@ void clobber_while_viewed(void) {
 
 // (c) without a local in between
 void clobber_direct(const char *s, size_t n) {
-  *(char *)memchr(s, 'x', n) = 'y'; // known-gap: cannot assign through shared reference
-  strrchr(s, 'x')[0] = 'y'; // known-gap: cannot assign through shared reference
+  *(char *)memchr(s, 'x', n) = 'y'; // expect-error: cannot assign through shared reference
+  strrchr(s, 'x')[0] = 'y'; // expect-error: cannot assign through shared reference
 }

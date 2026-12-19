@@ -986,6 +986,8 @@ lifetimes(r) static struct LT(absval, r) val(const struct LT(fa, r) *F, int32_t 
   return v;
 }
 
+lifetimes(r) static bool shared_source(const struct LT(fa, r) *F, int32_t e);
+
 // A field, element or dereference (storage, when it is a place).
 static bool storage_node(const struct lendle_node *n) {
   return n->kind == LENDLE_N_MEMBER || n->kind == LENDLE_N_INDEX ||
@@ -2159,8 +2161,26 @@ lifetimes(r) static struct LT(absval, r) assign(struct LT(fa, r) *F,
   const struct lendle_node *n = &nodes[e];
   struct LT(absval, r) v = val(F, n->b);
   int32_t p = place_of(F, n->a);
-  if (p < 0)
+  if (p < 0) {
+    // *(char *)memchr(s, c, n) = x, strchr(s, c)[0] = x with s shared
+    const struct lendle_node *t = &nodes[n->a];
+    if (F->reporting && storage_node(t) && !(t->kind == LENDLE_N_MEMBER && t->op == 0) &&
+        shared_source(F, t->a)) {
+      int32_t c = t->a;
+      while (c >= 0 && nodes[c].kind != LENDLE_N_CALL &&
+             (nodes[c].kind == LENDLE_N_ICAST || nodes[c].kind == LENDLE_N_ECAST ||
+              nodes[c].kind == LENDLE_N_FULL || nodes[c].kind == LENDLE_N_BINARY))
+        c = nodes[c].a;
+      struct LT(sbuf, r) b = {NULL, 0, 0};
+      sb_add(F->A, &b, "*");
+      sb_add(F->A, &b, c >= 0 && nodes[c].kind == LENDLE_N_CALL && nodes[c].sig >= 0
+                           ? F->tu->strs[F->sigs[nodes[c].sig].name]
+                           : "");
+      sb_add(F->A, &b, "(...)");
+      err(F, n->loc, LENDLE_D_AssignThroughRef, 1, b.s, NULL);
+    }
     return v;
+  }
   struct ann a = node_ann(F, n->a);
   if (through_ref(F, p, p_depth(F, p)))
     err(F, n->loc, LENDLE_D_AssignThroughRef, 1, place_name(F, p), NULL);
@@ -3392,8 +3412,19 @@ lifetimes(r) static bool shared_source(const struct LT(fa, r) *F, int32_t e) {
     case LENDLE_N_CALL: {
       if (n->sig < 0)
         return false;
-      struct ann r = F->sigs[n->sig].ret;
-      return r.is_ptr && r.kind == LENDLE_PK_REF;
+      const struct LT(sig, r) *sg = &F->sigs[n->sig];
+      struct ann r = sg->ret;
+      if (r.is_ptr && r.kind == LENDLE_PK_REF)
+        return true;
+      // strchr, memchr, strstr...: libc takes const char * and hands back
+      // char * into it; that is still a shared borrow if the argument was
+      if (sg->builtin != B_SEARCH)
+        return false;
+      for (uint32_t k = 0; k < n->list.n / 2 && k < sg->np; k++)
+        if (sg->params[k].is_ptr && sg->params[k].pointee_const &&
+            shared_source(F, n->list.v[2 * k]))
+          return true;
+      return false;
     }
     default: {
       struct ann a = node_ann(F, e);
