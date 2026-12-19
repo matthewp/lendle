@@ -116,7 +116,7 @@ struct lifetimes(r) absval {
   bc_id callee;
 };
 
-enum { A_READ, A_READSHALLOW, A_WRITE, A_MOVE, A_FREE, A_BORROWSHARED, A_BORROWMUT };
+enum { A_READ, A_READSHALLOW, A_WRITE, A_ASSIGN, A_MOVE, A_FREE, A_BORROWSHARED, A_BORROWMUT };
 
 // Where an owned value goes, for the error message.
 enum { DEST_PLACE, DEST_PARAM, DEST_RETURN };
@@ -152,6 +152,8 @@ struct lifetimes(r) fa {
 
   int32_t *mut(r) region_of; // by node
   struct LT(ivec, r) region_locs;
+
+  uint8_t *mut(r) deref_loans; // by var: a loan's place derefs through it
 
   struct LT(absval, r) *mut(r) vals; // by node
   uint8_t *mut(r) has_val;
@@ -457,6 +459,8 @@ lifetimes(r) static int32_t mk_loan(struct LT(fa, r) *mut(_) F, int32_t site, bc
                                     int32_t p, bool mut) {
   struct lkey k = {1, site, p, mut};
   struct loan l = {p, -1, -1, LT_NONE, loc, mut};
+  if (F->places[p].has_deref)
+    F->deref_loans[F->places[p].root] = 1;
   return loan_get(F, k, l);
 }
 
@@ -521,7 +525,8 @@ lifetimes(r) static uint32_t vm_slot(const struct arena *ref(r) A, struct LT(vma
     m->v = nv;
     m->cap = cap;
   }
-  memmove(&m->v[lo + 1], &m->v[lo], (m->n - lo) * sizeof(struct LT(vent, r)));
+  for (uint32_t i = m->n; i > lo; i--)
+    m->v[i] = m->v[i - 1];
   m->v[lo].var = var;
   m->v[lo].s = NULL;
   m->n++;
@@ -543,7 +548,8 @@ lifetimes(r) static void vm_union(const struct arena *ref(r) A, struct LT(vmap, 
 lifetimes(r) static void vm_erase(struct LT(vmap, r) *mut(_) m, int32_t var) {
   for (uint32_t i = 0; i < m->n; i++)
     if (m->v[i].var == var) {
-      memmove(&m->v[i], &m->v[i + 1], (m->n - i - 1) * sizeof(struct LT(vent, r)));
+      for (uint32_t k = i; k + 1 < m->n; k++)
+        m->v[k] = m->v[k + 1];
       m->n--;
       return;
     }
@@ -605,7 +611,8 @@ lifetimes(r) static bool ivec_insert_sorted(const struct arena *ref(r) A,
   if (lo < v->n && v->v[lo] == x)
     return false;
   ivec_reserve(A, v, v->n + 1);
-  memmove(&v->v[lo + 1], &v->v[lo], (v->n - lo) * sizeof(int32_t));
+  for (uint32_t i = v->n; i > lo; i--)
+    v->v[i] = v->v[i - 1];
   v->v[lo] = x;
   v->n++;
   return true;
@@ -614,7 +621,8 @@ lifetimes(r) static bool ivec_insert_sorted(const struct arena *ref(r) A,
 lifetimes(r) static void ivec_erase_sorted(struct LT(ivec, r) *mut(_) v, int32_t x) {
   for (uint32_t i = 0; i < v->n; i++)
     if (v->v[i] == x) {
-      memmove(&v->v[i], &v->v[i + 1], (v->n - i - 1) * sizeof(int32_t));
+      for (uint32_t k = i; k + 1 < v->n; k++)
+        v->v[k] = v->v[k + 1];
       v->n--;
       return;
     }
@@ -663,7 +671,8 @@ lifetimes(r) static uint32_t own_find(const struct LT(ownvec, r) *ref(_) o, int3
 }
 
 lifetimes(r) static void own_erase_at(struct LT(ownvec, r) *mut(_) o, uint32_t i) {
-  memmove(&o->v[i], &o->v[i + 1], (o->n - i - 1) * sizeof(struct ownent));
+  for (uint32_t k = i; k + 1 < o->n; k++)
+    o->v[k] = o->v[k + 1];
   o->n--;
 }
 
@@ -745,7 +754,8 @@ lifetimes(r) static void set_own(struct LT(fa, r) *mut(_) F, struct LT(state, r)
   uint32_t i = own_find(&S->owned, ord, &found);
   if (!found) {
     own_reserve(F->A, &S->owned, S->owned.n + 1);
-    memmove(&S->owned.v[i + 1], &S->owned.v[i], (S->owned.n - i) * sizeof(struct ownent));
+    for (uint32_t k = S->owned.n; k > i; k--)
+      S->owned.v[k] = S->owned.v[k - 1];
     S->owned.n++;
     S->owned.v[i].ord = ord;
   }
@@ -1144,9 +1154,8 @@ lifetimes(r) static uint32_t in_scope(struct LT(fa, r) *mut(_) F,
     F->stamp = 0;
   }
   F->stamp++;
-  const uint64_t *ref(r) cur = F->cur;
   for (uint32_t w = 0; w < F->nwords; w++) {
-    uint64_t bits = cur[w];
+    uint64_t bits = F->cur[w];
     while (bits) {
       int32_t v = (int32_t)(w * 64 + (uint32_t)__builtin_ctzll(bits));
       bits &= bits - 1;
@@ -1228,6 +1237,16 @@ lifetimes(r) static void access(struct LT(fa, r) *mut(_) F, const struct LT(stat
     // points to is checked by the consumer.
     if (acc == A_READSHALLOW && p_depth(F, L.place) > p_depth(F, p))
       continue;
+    // p = ... only overwrites p: loans of what p points to (*p, p.q->x)
+    // aren't touched (a shallow write, as in Rust's NLL).
+    if (acc == A_ASSIGN && p_depth(F, L.place) > p_depth(F, p)) {
+      bool deref = false;
+      for (uint32_t k = p_depth(F, p); k < p_depth(F, L.place); k++)
+        if (p_proj(F, L.place, k) == PK_DEREF)
+          deref = true;
+      if (deref)
+        continue;
+    }
     int k;
     switch (acc) {
     case A_READ:
@@ -1245,6 +1264,7 @@ lifetimes(r) static void access(struct LT(fa, r) *mut(_) F, const struct LT(stat
       k = L.mut ? BC_D_MutTwice : BC_D_MutWhileShared;
       break;
     case A_WRITE:
+    case A_ASSIGN:
       k = BC_D_AssignBorrowed;
       break;
     case A_MOVE:
@@ -1611,6 +1631,40 @@ lifetimes(r) static void check_store_escape(struct LT(fa, r) *mut(_) F, int32_t 
   check_return_loans(F, ls, &allowed, 1, loc, false);
 }
 
+// s without the loans of places reached through variable v's value.
+lifetimes(r) static const struct iset *ref(r) kill_through(const struct LT(fa, r) *ref(_) F,
+                                                           const struct iset *ref(r) s, int32_t v) {
+  uint32_t n = iset_size(s), keep = 0;
+  for (uint32_t i = 0; i < n; i++) {
+    struct loan L = F->loans[s->v[i]];
+    if (!(L.place >= 0 && F->places[L.place].root == v && F->places[L.place].has_deref))
+      keep++;
+  }
+  if (keep == n)
+    return s;
+  const struct iset *ref(r) r = NULL;
+  for (uint32_t i = 0; i < n; i++) {
+    struct loan L = F->loans[s->v[i]];
+    if (!(L.place >= 0 && F->places[L.place].root == v && F->places[L.place].has_deref))
+      r = iset_add(F->A, r, s->v[i]);
+  }
+  return r;
+}
+
+// Variable v gets a new value: loans of what it used to point to (*v,
+// v->f, v.p[i], ...) can't be reached through it any more, so they end
+// here, as in Rust's NLL. What those loans depended on was inherited when
+// they were made, so holders of them stay constrained.
+lifetimes(r) static void kill_loans_through(struct LT(fa, r) *mut(_) F,
+                                            struct LT(state, r) *mut(_) S, int32_t v) {
+  struct LT(vmap, r) *mut(_) maps[2] = {&S->outer, &S->inner};
+  for (int m = 0; m < 2; m++) {
+    struct LT(vmap, r) *mut(_) vm = maps[m];
+    for (uint32_t i = 0; i < vm->n; i++)
+      vm->v[i].s = kill_through(F, vm->v[i].s, v);
+  }
+}
+
 // Store a value into place P (already checked).
 lifetimes(r) static void store(struct LT(fa, r) *mut(_) F, struct LT(state, r) *mut(_) S,
                                int32_t p, const struct ann *ref(_) a,
@@ -1638,8 +1692,14 @@ lifetimes(r) static void store(struct LT(fa, r) *mut(_) F, struct LT(state, r) *
     outer = v->outer;
   check_store_escape(F, p, a, outer, v, loc);
   if (p_depth(F, p) == 0 && !a->is_array) {
+    const struct iset *ref(r) inner = v->inner;
+    if (F->deref_loans[root]) {
+      kill_loans_through(F, S, root);
+      outer = kill_through(F, outer, root);
+      inner = kill_through(F, inner, root);
+    }
     vm_set(F->A, &S->outer, root, outer);
-    vm_set(F->A, &S->inner, root, v->inner);
+    vm_set(F->A, &S->inner, root, inner);
     vm_set(F->A, &S->marks, root, v->marks);
   } else {
     vm_union(F->A, &S->inner, root, outer);
@@ -1716,7 +1776,7 @@ lifetimes(r) static struct LT(absval, r) assign(struct LT(fa, r) *mut(_) F,
   if (through_ref(F, p, p_depth(F, p)))
     err(F, n->loc, BC_D_AssignThroughRef, 1, place_name(F, p), NULL);
   own_use(F, S, p, n->loc, false, false);
-  access(F, S, p, A_WRITE, n->loc, -1);
+  access(F, S, p, A_ASSIGN, n->loc, -1);
   store(F, S, p, &a, &v, e, n->loc);
   return v;
 }
@@ -2731,6 +2791,7 @@ lifetimes(r) void analyze_fn(const struct arena *ref(_) A, const struct LT(tuctx
   memset(F.region_of, 0xff, (fn->nnodes + 1) * sizeof(int32_t));
   F.vals = arena_alloc(A, (fn->nnodes + 1) * sizeof(struct LT(absval, r)));
   F.has_val = arena_zalloc(A, fn->nnodes + 1);
+  F.deref_loans = arena_zalloc(A, fn->nvars + 1);
   F.nwords = (fn->nvars + 63) / 64 + 1;
   F.cur = arena_zalloc(A, F.nwords * sizeof(uint64_t));
   F.block_stamp = arena_zalloc(A, (fn->nblocks + 1) * sizeof(uint32_t));
