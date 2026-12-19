@@ -2,10 +2,13 @@
 
 *Lendle* (say "LEN-dul") is the project; `lendle` is the binary.
 
-`lendle` checks C code annotated with Rust-style ownership and borrowing
-rules: owned pointers that move, shared (`ref`) and exclusive (`mut`)
-borrows with non-lexical lifetimes, lifetime parameters on functions and
-structs, and arena *regions*. The annotations are macros from
+`lendle` checks C code against Rust-style ownership and borrowing rules:
+owned pointers that move, shared (`ref`) and exclusive (`mut`) borrows with
+non-lexical lifetimes, lifetime parameters on functions and structs, and
+arena *regions*. Checking is on by default for every file. Plain,
+unannotated C gets Rust-like defaults (a `const T *` parameter is a shared
+borrow, a `T *` parameter a mutable one, `malloc`'s result is owned), and
+annotations say the rest. Code opts out with `unsafe`. The annotations are macros from
 [`include/lendle.h`](include/lendle.h). In a normal build they expand to
 nothing, so annotated code compiles with any C compiler, to identical
 machine code. Under the checker they turn into clang attributes that
@@ -18,14 +21,14 @@ variants that the checker must flag.
 
 ```
 $ lendle demos/wc/wc.c -- -Iinclude -DBUG_MUTATE_WHILE_BORROWED
-demos/wc/wc.c:121:10: error: cannot borrow '*buf' as mutable because it is also borrowed as shared
-  121 |   upcase(buf);
+demos/wc/wc.c:120:10: error: cannot borrow '*buf' as mutable because it is also borrowed as shared
+  120 |   upcase(buf);
       |          ^
-demos/wc/wc.c:114:39: note: borrow of '*buf' created here
-  114 |   const char *ref(_) w = longest_word(buf, &wlen);
-      |                                       ^
-demos/wc/wc.c:123:59: note: borrow later used here
-  123 |   printf("longest word: %.*s (%zu letters)\n", (int)wlen, w, wlen);
+demos/wc/wc.c:113:32: note: borrow of '*buf' created here
+  113 |   const char *w = longest_word(buf, &wlen);
+      |                                ^
+demos/wc/wc.c:122:59: note: borrow later used here
+  122 |   printf("longest word: %.*s (%zu letters)\n", (int)wlen, w, wlen);
       |                                                           ^
 ```
 
@@ -44,9 +47,11 @@ make test       # unit tests + all demos (about 4 s)
 build/lendle file.c [more.c ...] [-- -Iinclude -DFOO ...]
 ```
 
-Each file is parsed as C23 (`-std=c23 -D__LENDLE__`). Only files that
-say `#pragma lendle checked` are checked; for any other file the tool warns and
-does nothing. Errors use the normal clang format, with notes pointing at the
+Each file is parsed as C23 (`-std=c23 -D__LENDLE__`). Every file named on
+the command line is checked, and so is every header it includes that isn't
+a system header (clang's `isInSystemHeader`: the `<...>` headers in the
+system directories, `-isystem` paths, and anything with `#pragma clang
+system_header`). System headers are trusted, not checked. Errors use the normal clang format, with notes pointing at the
 borrow or move involved. A file that doesn't compile gets only its compile
 errors; the borrow checker skips it. The exit status is non-zero if there were errors.
 `--debug` dumps the dataflow state per CFG block, `--profile` prints where
@@ -68,12 +73,83 @@ checker core (see "How it works") instead of checking.
 | `struct LT(iter, a) it` | a struct type with its lifetime argument(s) |
 | `region_mark size_t arena_mark(...)` | calling it opens a region; the result names it |
 | `region_release void arena_release(..., size_t m)` | closes region `m` and all regions opened after it |
-| `#pragma lendle checked` | check this file |
-| `unchecked { ... }` | escape hatch: no diagnostics inside (effects still tracked) |
+| `unsafe { ... }` | no diagnostics inside this block (its effects are still tracked) |
+| `unsafe T f(...) { ... }` | the body of `f` isn't checked; its signature is trusted as written |
+| `#pragma lendle unsafe(file)` | this file isn't checked; its declarations are trusted as written |
+
+Unannotated pointers take defaults (next section), so most parameters and
+locals need nothing. Annotations are needed where the defaults can't say
+it: `own` on a struct field, parameter or result that holds or transfers
+ownership; named lifetimes when a result borrows from one of several
+inputs, or a struct holds a borrow; `ref(static)`; regions.
 
 Type annotations go **right after the `*` they qualify**: `char *own p`,
 `void *mut(r) f(...)`. Clang rejects `own char *p`. A lifetime list goes
 before a function declaration or between `struct` and the tag.
+
+### Defaults
+
+Checking is on for every file, and an unannotated pointer means this:
+
+| Unannotated | Treated as |
+|---|---|
+| `const T *` parameter | `ref(_)`: a shared borrow with a fresh lifetime |
+| `T *` parameter | `mut(_)`: a mutable borrow with a fresh lifetime |
+| returned pointer, exactly one pointer input | a borrow of that input (Rust's elision): shared if it points to `const` or that input is shared, else mutable |
+| returned pointer, no pointer input or several | an error asking for an annotation, unless the function is `unsafe` or in a system header |
+| local | inferred from its initializer and the values assigned to it (below) |
+| `malloc`/`calloc`/`realloc`/`strdup`/... result | `own` |
+| struct field | still needs `own`, `ref(a)` or `mut(a)` (an error otherwise) |
+| global | not tracked, so nothing is needed |
+
+* **Locals.** A local is `own` if it is initialized or assigned from a call
+  that returns `own` (`char *p = malloc(n);`, `p = strdup(s);`, `struct sb
+  *b = sb_new();` when `sb_new` returns `own`). Otherwise it is a borrow
+  whose loans come from what it is given, as for every local: shared if it
+  points to `const` or is given a shared borrow (a `ref` variable, field or
+  result, or a string literal), mutable otherwise. Taking ownership from
+  another variable or a field (`char *own s = sb->data;`) still says `own`:
+  `char *p = buf;` borrows `buf`, it doesn't move it.
+* **Results.** The result borrows from its one pointer parameter, like
+  `fn f(s: &mut T) -> &mut U` in Rust. A function returning fresh memory
+  without `own` on its result gets "'f' returns owned memory, but its
+  return type has no 'own' ...; write 'own' after the '*'". With no
+  pointer parameter, the error says to write `own` or `ref(static)`.
+  `unsafe` functions and system headers skip these errors; their callers
+  see a plain pointer that may borrow from every argument.
+* **`main`**'s parameters stay unannotated (`argv` isn't borrowed from
+  anyone the checker knows about).
+* **Trusted declarations** (system headers, `unsafe(file)` files) keep
+  unannotated pointers as plain pointers: a call borrows its pointer
+  arguments for the duration of the call (mutably if the parameter points
+  to non-const), and the result may borrow from all of them. libc's
+  allocation functions have built-in signatures on top of that (see
+  "Rules"). A redeclaration with annotations overrides both.
+
+### unsafe
+
+`unsafe` is one macro from `lendle.h`. Under the checker it expands to
+`_Pragma("lendle unsafe")`, and lendle decides from what follows it what it
+marks; in a normal build it is empty, so it costs nothing (`make test`
+builds `tests/unit/unsafe_levels.c` with gcc and clang and compares the
+machine code with the annotation-free text).
+
+* `unsafe { ... }`: a block. No diagnostics are reported inside, but what
+  it does (moves, frees, borrows) still counts afterwards.
+* `unsafe` before a function (`unsafe char *pick(char *a, char *b)`, or
+  `static unsafe void f(...)`): its body isn't checked, and its signature is
+  trusted as written: unannotated parameters take the defaults, but a
+  result it can't infer is a plain pointer instead of an error. Callers
+  need nothing special and are still checked. Marking any declaration of
+  the function counts.
+* `#pragma lendle unsafe(file)`: the whole file (a `.c` or a header) isn't
+  checked, and its declarations are trusted like a system header's. In
+  a normal build it is an unknown pragma; compilers ignore it, but
+  `-Wall` warns unless `-Wno-unknown-pragmas` is given.
+
+An `unsafe` that is neither right before a block nor before a function
+gets a warning. `unchecked` is the old name of the block form and still
+works.
 
 ### Rules
 
@@ -128,17 +204,22 @@ before a function declaration or between `struct` and the tag.
   later region is still going to be used. At a control-flow join the open
   regions must agree (a `continue` between mark and release is caught), and
   none may be open at return.
-* **Unannotated pointers** in checked code (parameters, returns, locals,
-  fields, globals) are errors. Exceptions: `main`'s parameters, function
-  pointers, and `unchecked` blocks.
-* **libc** needs no annotated headers. `malloc`, `calloc`, `aligned_alloc`,
-  `strdup`, `strndup`, `fopen`, `fdopen`, `tmpfile` and `open_memstream`
-  return owned pointers. `free` and `fclose` consume their argument.
-  `realloc` consumes its argument and returns a new owner. Any other
-  unannotated function borrows its pointer arguments for the call (`mut` if
-  the parameter points to non-const), and the pointer it returns is assumed
-  to borrow from all of them (so `strchr(line, ',')` borrows `line`). A
-  redeclaration with annotations overrides all of this.
+* **Unannotated pointers** take the defaults (see "Defaults"). Struct
+  fields are the exception: an unannotated pointer field is an error.
+  Function pointers never need annotations.
+* **libc** needs no annotated headers: lendle has a built-in table for
+  unannotated functions declared in system headers. `malloc`, `calloc`,
+  `aligned_alloc`, `strdup`, `strndup`, `fopen`, `fdopen`, `tmpfile` and
+  `open_memstream` return owned pointers. `free` and `fclose` consume their
+  argument. `realloc` and `reallocarray` consume their argument and return
+  a new owner. Any other system-header function borrows its pointer
+  arguments for the call (`mut` if the parameter points to non-const), and
+  the pointer it returns is assumed to borrow from all of them (so
+  `strchr(line, ',')` borrows `line`). A redeclaration with annotations
+  overrides all of this. (A table rather than a force-included header of
+  annotated prototypes: such a header would have to include `<stdio.h>`
+  and `<stdlib.h>` ahead of the file's own includes, which breaks files
+  that set feature macros like `_POSIX_C_SOURCE` first.)
 
 ## The demos
 
@@ -154,91 +235,91 @@ drive the run test.
 | `strbuild` | string builder joining argv into a sentence | iterator invalidation: views vs append (which may realloc) | view kept across append, `sb_append(sb, sb_view(sb))`, reserve loses the buffer, `sb_free` leaks the data, use after `sb_finish`, leak |
 | `revlines` | prints lines in reverse (tac) | an owned, realloc'd array of `struct LT(line, _)` whose fields borrow the input buffer | mutate the buffer while the table is used, free it while the table is used, leak |
 | `fields` | `cut -d, -fN \| uniq` | struct lifetime iterator; `split_next` with lifetimes `a` (the line) and `b` (the iterator) | keep a borrowed field across `fgets` (must copy), clobber the line, return the iterator instead of the field, leak |
-| `tokenize` | tokenizer with a per-line arena | regions: `arena_mark`/`arena_release`, allocations in the innermost region, `unchecked` arena internals | keep a token after release, `continue` between mark and release, `break` with the region open, return inside a region, free the arena while tokens are alive |
+| `tokenize` | tokenizer with a per-line arena | regions: `arena_mark`/`arena_release`, allocations in the innermost region, `unsafe` arena internals | keep a token after release, `continue` between mark and release, `break` with the region open, return inside a region, free the arena while tokens are alive |
 
 ### Sample diagnostics (one or two per demo)
 
 ```
 $ lendle demos/rpn/rpn.c -- -Iinclude -DBUG_POP_LOSE_REST
-demos/rpn/rpn.c:59:3: error: freeing 'n' leaks 'n->next', which it owns
-   59 |   free(n);
+demos/rpn/rpn.c:58:3: error: freeing 'n' leaks 'n->next', which it owns
+   58 |   free(n);
       |   ^
-demos/rpn/rpn.c:61:3: error: 's->head' is moved out of a borrowed struct and not replaced before returning
-   61 |   return true;
+demos/rpn/rpn.c:60:3: error: 's->head' is moved out of a borrowed struct and not replaced before returning
+   60 |   return true;
       |   ^
-demos/rpn/rpn.c:56:3: note: moved here
-   56 |   struct node *own n = s->head;
+demos/rpn/rpn.c:55:3: note: moved here
+   55 |   struct node *own n = s->head;
       |   ^
 
 $ lendle demos/rpn/rpn.c -- -Iinclude -DBUG_PUSH_OVERWRITE
-demos/rpn/rpn.c:49:3: error: assigning to 's->head' leaks the owned pointer it held
-demos/rpn/rpn.c:49:3: error: cannot move 'n' while 'n->next' is moved out or uninitialized
+demos/rpn/rpn.c:48:3: error: assigning to 's->head' leaks the owned pointer it held
+demos/rpn/rpn.c:48:3: error: cannot move 'n' while 'n->next' is moved out or uninitialized
 
 $ lendle demos/wc/wc.c -- -Iinclude -DBUG_STALE_AFTER_REALLOC
-demos/wc/wc.c:30:7: error: use of moved value 'buf'
-   30 |       buf[len] = '\0';
+demos/wc/wc.c:29:7: error: use of moved value 'buf'
+   29 |       buf[len] = '\0';
       |       ^
-demos/wc/wc.c:24:34: note: moved here
-   24 |       char *own bigger = realloc(buf, cap);
-      |                                  ^
+demos/wc/wc.c:23:30: note: moved here
+   23 |       char *bigger = realloc(buf, cap);
+      |                              ^
 
 $ lendle demos/strbuild/strbuild.c -- -Iinclude -DBUG_VIEW_ACROSS_APPEND
-demos/strbuild/strbuild.c:91:15: error: cannot borrow '*sb' as mutable because it is also borrowed as shared
-   91 |     sb_append(sb, argv[i]);
+demos/strbuild/strbuild.c:90:15: error: cannot borrow '*sb' as mutable because it is also borrowed as shared
+   90 |     sb_append(sb, argv[i]);
       |               ^
-demos/strbuild/strbuild.c:88:41: note: borrow of '*sb' created here
-   88 |     const char *ref(_) before = sb_view(sb);
-      |                                         ^
-demos/strbuild/strbuild.c:92:31: note: borrow later used here
-   92 |     printf("%2d: %s|%s\n", i, before, sb_view(sb) + had);
+demos/strbuild/strbuild.c:87:34: note: borrow of '*sb' created here
+   87 |     const char *before = sb_view(sb);
+      |                                  ^
+demos/strbuild/strbuild.c:91:31: note: borrow later used here
+   91 |     printf("%2d: %s|%s\n", i, before, sb_view(sb) + had);
       |                               ^
 
 $ lendle demos/strbuild/strbuild.c -- -Iinclude -DBUG_APPEND_SELF
-demos/strbuild/strbuild.c:100:17: error: cannot borrow '*sb' as mutable because another argument of the same call borrows it
-  100 |   sb_append(sb, sb_view(sb));
+demos/strbuild/strbuild.c:99:17: error: cannot borrow '*sb' as mutable because another argument of the same call borrows it
+   99 |   sb_append(sb, sb_view(sb));
       |                 ^
-demos/strbuild/strbuild.c:100:13: note: borrow of '*sb' created here
+demos/strbuild/strbuild.c:99:13: note: borrow of '*sb' created here
 
 $ lendle demos/revlines/revlines.c -- -Iinclude -DBUG_TABLE_OUTLIVES_TEXT
-demos/revlines/revlines.c:88:3: error: cannot free 'text' because it is borrowed
-   88 |   free(text);
+demos/revlines/revlines.c:87:3: error: cannot free 'text' because it is borrowed
+   87 |   free(text);
       |   ^
-demos/revlines/revlines.c:62:3: note: borrow of '*text' created here
-   62 |   const char *ref(_) p = text;
+demos/revlines/revlines.c:61:3: note: borrow of '*text' created here
+   61 |   const char *p = text;
       |   ^
-demos/revlines/revlines.c:89:32: note: borrow later used here
-   89 |   printf("first: %.*s\n", (int)lines[0].len, lines[0].start);
+demos/revlines/revlines.c:88:32: note: borrow later used here
+   88 |   printf("first: %.*s\n", (int)lines[0].len, lines[0].start);
       |                                ^
 
 $ lendle demos/fields/fields.c -- -Iinclude -DBUG_KEEP_BORROW
-demos/fields/fields.c:60:16: error: cannot borrow 'line' as mutable because it is also borrowed as shared
-   60 |   while (fgets(line, sizeof line, stdin)) {
+demos/fields/fields.c:59:16: error: cannot borrow 'line' as mutable because it is also borrowed as shared
+   59 |   while (fgets(line, sizeof line, stdin)) {
       |                ^
-demos/fields/fields.c:62:44: note: borrow of 'line' created here
-   62 |     struct LT(splitter, _) it = split_init(line, ',');
+demos/fields/fields.c:61:44: note: borrow of 'line' created here
+   61 |     struct LT(splitter, _) it = split_init(line, ',');
       |                                            ^
-demos/fields/fields.c:76:9: note: borrow later used here
-   76 |     if (prev && prev_len == len && memcmp(prev, field, len) == 0)
+demos/fields/fields.c:75:9: note: borrow later used here
+   75 |     if (prev && prev_len == len && memcmp(prev, field, len) == 0)
       |         ^
-demos/fields/fields.c:61:5: error: cannot assign to 'line[]' because it is borrowed
+demos/fields/fields.c:60:5: error: cannot assign to 'line[]' because it is borrowed
 
 $ lendle demos/tokenize/tokenize.c -- -Iinclude -DBUG_KEEP_TOKEN
-demos/tokenize/tokenize.c:167:5: error: region released while 'first' still points into it
-  167 |     arena_release(a, m);
+demos/tokenize/tokenize.c:166:5: error: region released while 'first' still points into it
+  166 |     arena_release(a, m);
       |     ^
-demos/tokenize/tokenize.c:138:31: note: allocated from the region here
-  138 |     struct LT(tokens, _) ts = tokenize(a, line);
+demos/tokenize/tokenize.c:137:31: note: allocated from the region here
+  137 |     struct LT(tokens, _) ts = tokenize(a, line);
       |                               ^
-demos/tokenize/tokenize.c:170:7: note: borrow later used here
-  170 |   if (first)
+demos/tokenize/tokenize.c:169:7: note: borrow later used here
+  169 |   if (first)
       |       ^
 
 $ lendle demos/tokenize/tokenize.c -- -Iinclude -DBUG_SKIP_COMMENT
-demos/tokenize/tokenize.c:136:7: error: open regions differ between the paths that meet here
-  136 |       continue;
+demos/tokenize/tokenize.c:135:7: error: open regions differ between the paths that meet here
+  135 |       continue;
       |       ^
-demos/tokenize/tokenize.c:133:16: note: this region is open on one path but not the other
-  133 |     size_t m = arena_mark(a);
+demos/tokenize/tokenize.c:132:16: note: this region is open on one path but not the other
+  132 |     size_t m = arena_mark(a);
       |                ^
 ```
 
@@ -249,7 +330,16 @@ demos/tokenize/tokenize.c:133:16: note: this region is open on one path but not 
 * **Unit tests** (`tests/unit/*.c`): small functions, each either clean or
   carrying `// expect-error: <text>` on the line where the error must appear,
   like `clang -verify`. Every expected error must be reported and nothing
-  else may be.
+  else may be. Expectations can also sit in a header next to the test that
+  it includes (`#include "x.h"`), for errors reported in that header.
+  `defaults.c` is plain unannotated C (the defaults, return elision and its
+  errors); `unsafe_levels.c` with `unsafe_lib.h` covers the three `unsafe`
+  levels; `headers.c` covers a checked header (`headers_checked.h`, whose
+  errors are reported), a trusted one (`headers_system.h`, marked with
+  `#pragma clang system_header`) and libc's built-in signatures.
+  `unsafe_levels.c` and `headers.c` must also build with gcc and clang
+  without lendle and give the same machine code as their annotation-free
+  text.
 * **Demos**: (a) build with gcc and clang at `-O2 -Wall -Wextra -Werror`, run
   them, and compare the output with `expected.txt`; (b) run the checker on
   the correct version, which must give zero diagnostics; (c) run it once per
@@ -258,13 +348,15 @@ demos/tokenize/tokenize.c:133:16: note: this region is open on one path but not 
   source textually, compile both versions with gcc and with clang at `-O2`,
   and diff `objdump -d`. They are identical.
 
-* **Self-check**: every file of the C checker core (`core/`) must say
-  `#pragma lendle checked` and pass `lendle` with no diagnostics at all, and
-  the number of `unchecked { }` blocks in it may not exceed 2 (see
+* **Self-check**: every file of the C checker core (`core/`) must pass
+  `lendle` (checked by default, headers included) with no diagnostics at
+  all; none may opt out with `#pragma lendle unsafe(file)` or an `unsafe`
+  function, and the number of `unsafe { }` blocks may not exceed 2 (see
   "Self-check" below).
 
-Current result: **78 passed, 0 failed** (6 demos with 30 bug variants, 10
-unit-test files, 7 self-check files plus the unchecked-block budget).
+Current result: **89 passed, 0 failed** (6 demos with 30 bug variants, 13
+unit-test files, 2 of them also built without lendle, 7 self-check files
+plus the unsafe-block budget).
 
 ## How it works
 
@@ -272,15 +364,20 @@ Lendle has two halves joined by a small IR in plain C structs:
 
 ```
  C source ──► front end (C++, clang) ──► IR (include/lendle_ir.h) ──► checker core (C) ──► diagnostics
-              parse, pragmas,             types, signatures,      places, loans,          back through
+              parse, pragmas, unsafe,     types, signatures,      places, loans,          back through
               annotations, CFG            vars, blocks, nodes     liveness, dataflow      clang's engine
 ```
 
 * **Front end** (`tool/`, C++). `tool/main.cpp` runs a `ClangTool` over the
   files with a fixed compilation database. The `FrontendAction` registers a
-  `PragmaHandler` for `#pragma lendle checked` / `lendle unchecked` (the `unchecked`
-  macro is `_Pragma("lendle unchecked")`; the block it precedes is found by
-  source position). `tool/Annotations.cpp` reads the annotations:
+  `PragmaHandler` for `#pragma lendle unsafe` (and the old `checked`, a
+  no-op, and `unchecked`). The `unsafe` macro is `_Pragma("lendle unsafe")`;
+  what it marks is found by source position: the block whose `{` follows
+  it, or the function whose name is the next thing after it with no `;`,
+  `{` or `}` in between. A declaration is checked unless clang says it is in
+  a system header or its file says `unsafe(file)`, and each signature in
+  the IR records where it came from (system header, unsafe file, unsafe
+  function, `main`). `tool/Annotations.cpp` reads the annotations:
   `annotate_type` attributes survive as `AttributedType` sugar, and the
   reader peels it level by level (typedefs included) to find which pointer
   level an annotation belongs to; lifetime lists and region markers are
@@ -317,8 +414,13 @@ Lendle has two halves joined by a small IR in plain C structs:
 * **Checker core** (`core/`, C17/C23, checked by lendle itself). It
   does the whole analysis; each function gets an arena region
   (`arena_mark`/`arena_release`) that is dropped when the function is done.
-  `check.c` builds signatures (libc builtins, elision) and checks
-  declarations; `analyze.c` analyses function bodies:
+  `check.c` builds signatures (libc builtins for system headers, the
+  defaults for unannotated parameters and results, elision) and checks
+  declarations; `analyze.c` analyses function bodies. Before the dataflow,
+  `infer_vars` gives every variable its annotation with the defaults
+  applied (parameters from the signature; unannotated locals `own` if a
+  call returning `own` is stored in them, else a shared or mutable borrow),
+  and the analysis reads variables' annotations from there:
   1. backward **liveness** of local variables (bit vectors over variable
      ids, solved with a worklist). The "borrow later used here" note points
      at the nearest later use, found by a breadth-first search forward from
@@ -360,24 +462,32 @@ Lendle has two halves joined by a small IR in plain C structs:
 ## Self-check
 
 The checker core is written in the dialect it checks. Every file in
-`core/` (and the IR header `include/lendle_ir.h`) is annotated with `lendle.h`
-and says `#pragma lendle checked`, and `make test` runs lendle over each
-`core/*.c` and requires zero diagnostics:
+`core/` (and the IR header `include/lendle_ir.h`) is checked like any
+other code, by default, and `make test` runs lendle over each `core/*.c`
+(with the headers it includes) and requires zero diagnostics:
 
 ```sh
 for f in core/*.c; do build/lendle $f -- -Iinclude; done   # silent
 ```
 
 It's an honest check, not a formality. Deleting a `free(D->seen)` from
-`check.c`, using a buffer after freeing it, or leaving a pointer local or
-field unannotated all make it fail. The core is about 3,800 lines and is checked in about a
-tenth of a second per file.
+`check.c`, using a buffer after freeing it, or leaving a pointer field
+unannotated all make it fail. The core is about 4,200 lines and is checked
+in about a tenth of a second per file.
 
-### `unchecked` blocks: 2
+With checking on by default, the core dropped every annotation the
+defaults cover: 559 `own`/`ref(..)`/`mut(..)` annotations before, 154 now
+(the demos went from 87 to 32). What's left says what the defaults can't:
+the `r` lifetime that ties everything per-function to the arena (`const
+struct LT(fa, r) *F` still names `r`, but `F` itself needs no `ref(_)`),
+results that borrow from one of several inputs, owned fields and
+transfers, `ref(static)` in the IR, and two-level pointers.
+
+### `unsafe` blocks: 2
 
 Both are in `core/arena.c`, and they are the same pattern:
 
-1. `arena_release(const struct arena *ref(_) a, size_t mark)`
+1. `arena_release(const struct arena *a, size_t mark)`
 2. `arena_alloc(const struct arena *ref(region) a, size_t n)`
 
 The region annotations require the arena to be passed as a shared `ref`.
@@ -386,9 +496,10 @@ are alive at once. Yet both functions have to change the chunk list
 behind that shared reference. This is interior mutability (Rust's `Cell`
 or `UnsafeCell` inside a bump allocator such as `bumpalo`), and lendle.h
 has no way to say it. Each block casts the `const` away and touches only
-the chunk list. Nothing else in the core needs `unchecked`. The test runner
+the chunk list. Nothing else in the core needs `unsafe`. The test runner
 counts the blocks (comments stripped), so a third one fails `make test`
-until this section is updated.
+until this section is updated, and it rejects `unsafe` functions and
+`unsafe(file)` in the core outright.
 
 ### Dogfooding findings
 
@@ -449,7 +560,7 @@ lack.
 
 **Not expressible (workarounds in the code):**
 
-9. **Interior mutability** (the arena). See the two `unchecked` blocks
+9. **Interior mutability** (the arena). See the two `unsafe` blocks
    above. *Would fix it:* a `cell` field qualifier that may be written
    through a `ref`.
 10. **Arrays of structs with owned fields.** The usual drop loop
@@ -565,11 +676,27 @@ The diagnostics are byte-for-byte the same as the C++ checker's on every
 unit test, demo, bug variant and bench input (48 files, compared with
 `bench/snapshot.sh` output).
 
+### Checked by default
+
+Default checking and inference cost nothing measurable. `make bench`
+before (`#pragma lendle checked` in every input) and after, same session
+on homelab2, the bench inputs otherwise unchanged:
+
+| case | before | after | clang -fsyntax-only |
+|---|---|---|---|
+| many:500 | 0.52s | 0.52s | 0.34s |
+| straight:6400 | 1.11s | 1.11s | 0.57s |
+| loop:6400 | 1.12s | 1.11s | 0.53s |
+| switch:6400 | 1.20s | 1.21s | 0.56s |
+| wide:400 | 0.16s | 0.16s | 0.04s |
+| wide:1600 | 2.19s | 2.23s | 0.09s |
+
 ## What is not checked (honest limitations)
 
-* **Intraprocedural only.** Callees are trusted to honour their signatures,
-  and the body of an unannotated function isn't checked at all. An
-  unannotated callee is assumed not to keep the pointers it is given.
+* **Intraprocedural only.** Callees are trusted to honour their
+  signatures. Functions in system headers, `unsafe` functions and
+  `unsafe(file)` files aren't checked at all, and a trusted callee is
+  assumed not to keep the pointers it is given.
 * **One pointer level.** Ownership is tracked for the outermost pointer of
   each place. `char *own *own` (an array of owned strings) isn't tracked
   per element.
@@ -594,7 +721,7 @@ unit test, demo, bug variant and bench input (48 files, compared with
   Heap-allocated `struct T *own` objects are fully checked, which is why the
   demos use them.
 * **Interior mutability** (`Cell`) can't be expressed; the arena in
-  `core/arena.c` needs `unchecked` for it.
+  `core/arena.c` needs `unsafe` for it.
 * **Globals are not tracked.**
 * **Null tracking** only understands direct tests of a place (`p`, `!p`,
   `p == NULL`, through `&&`/`||`), not facts derived by other means.
@@ -605,6 +732,55 @@ unit test, demo, bug variant and bench input (48 files, compared with
 * No unions, `setjmp`/`longjmp`, threads, or C++.
 * Lifetime names on *local* variable annotations are ignored. Locals are
   inferred; only their kind (`own`/`ref`/`mut`) matters.
+* **Defaults are syntactic.** A `T *` parameter is a *mutable* borrow even
+  if the function only reads through it, so callers can't hold another
+  borrow of the same data across the call: add `const` (as Rust needs `&`
+  rather than `&mut`). An unannotated local is `own` only when a call
+  returning `own` is stored in it; `char *p = buf;` borrows `buf`, and a
+  move from a variable or field needs `own` written out.
+* **Several pointer parameters, one borrowed result** needs `lifetimes(a)`
+  and `ref(a)`; there's no inference from the body (callers only see the
+  signature, as in Rust).
+* **Headers are checked once per translation unit**, so `lendle a.c b.c`
+  reports an error in a shared header twice.
+* **`#pragma lendle unsafe(file)`** is an unknown pragma to other
+  compilers; with `-Wall` they warn unless given `-Wno-unknown-pragmas`
+  (the `unsafe` macro itself vanishes cleanly).
+
+## Migrating from `#pragma lendle checked`
+
+Checking used to be opt-in per file. Now:
+
+* Every file and every non-system header is checked. `#pragma lendle
+  checked` does nothing; delete it.
+* Code that isn't ready: put `#pragma lendle unsafe(file)` in it, or
+  `unsafe` before the functions that need it. `unchecked { }` still works;
+  spell it `unsafe { }`.
+* Missing annotations are no longer errors (except on struct fields):
+  `ref(_)` on `const T *` parameters, `mut(_)` on `T *` parameters,
+  `ref`/`mut` on locals, `own` on locals that hold a `malloc` or other
+  `own` result, and `ref(_)`/`mut(_)` on a result with one pointer input
+  can all go. Keep `ref(_)` on a `T *` (non-const) parameter that is only
+  read, or better, make it `const T *`.
+* New errors to expect in code that used to be skipped: a pointer result
+  with no pointer parameter or several, and fresh memory returned without
+  `own`.
+* Diagnostics that changed (every other output on the unit tests, demos
+  and bug variants is the same, checked with `bench/snapshot.sh`; the
+  demos' line numbers moved by one where the pragma line went):
+  * `int *p = &x;` used to be "local pointer 'p' needs an ownership
+    annotation"; it is now a borrow of `x`.
+  * `char *bad_ret(void)` used to be "return type of 'bad_ret' is a pointer
+    without an ownership annotation"; now "cannot infer what the pointer
+    returned by 'bad_ret' points to: it has no pointer parameter to borrow
+    from; write 'own' if the caller must free it, or 'ref(static)'".
+  * Unannotated parameters ("pointer 'x' needs an ownership annotation"),
+    globals and results with one pointer input are no longer errors.
+  * The warning "no '#pragma lendle checked' in this translation unit;
+    nothing checked" is gone; an `unsafe` that marks nothing gets a new
+    warning.
+  * libc's built-in signatures now apply only to declarations in system
+    headers (a function of your own called `free` is no longer special).
 
 ## Layout
 
@@ -618,9 +794,9 @@ core/check.c            entry point: signatures, declaration checks, diags
 core/analyze.c          per-function analysis: places, loans, dataflow
 core/dump.c             --dump-ir
 core/sets.c, core.h     loan sets, vectors, shared definitions
-core/arena.{h,c}        the arena (the only unchecked code)
+core/arena.{h,c}        the arena (the only unsafe code)
 tests/run_tests.py      the test runner (make test)
 bench/                  generators, timing table (make bench), snapshot.sh
-tests/unit/*.c          unit tests with expect-error comments
+tests/unit/*.c, *.h     unit tests with expect-error comments (headers: see Tests)
 demos/<name>/           the demo programs and their run fixtures
 ```
