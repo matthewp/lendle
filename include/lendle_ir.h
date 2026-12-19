@@ -252,9 +252,12 @@ enum lendle_diag_kind {
 };
 
 // Where diagnostics go: emit(ctx, kind, loc, nargs, arg0, arg1). The
-// strings only live for the duration of the call.
-typedef void (*lendle_emit_fn)(void *ctx, int kind, lendle_loc loc, int nargs,
-                           const char *a0, const char *a1);
+// strings only live for the duration of the call. ctx is the caller's
+// opaque context (ref(static) in lendle_options), only lent to the
+// callback; what the callback does with what it points to is its own
+// business, like a Cell's contents.
+typedef void (*lendle_emit_fn)(void *ref(_) ctx, int kind, lendle_loc loc, int nargs,
+                               const char *a0, const char *a1);
 
 struct lendle_options {
   lendle_emit_fn emit;

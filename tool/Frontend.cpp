@@ -459,6 +459,73 @@ struct TUBuilder {
     return id;
   }
 
+  // The signature of a call through a function pointer: the pointer
+  // type's parameter and result types, with their annotations (written on
+  // the pointer's declaration, a typedef or a struct field). Unannotated
+  // pointers take the defaults, as in a checked declaration, unless the
+  // type comes from a system header.
+  llvm::DenseMap<void *, lendle_id> fnTypeSigIds;
+  lendle_id fnTypeSigId(QualType T) {
+    if (T.isNull())
+      return -1;
+    auto it = fnTypeSigIds.find(T.getAsOpaquePtr());
+    if (it != fnTypeSigIds.end())
+      return it->second;
+    bool system = false, sawPtr = false;
+    const FunctionProtoType *FPT = nullptr;
+    QualType Q = T;
+    while (!Q.isNull() && !FPT) {
+      const Type *ty = Q.getTypePtr();
+      if (auto *TT = dyn_cast<TypedefType>(ty)) {
+        if (inSystem(TT->getDecl()->getLocation()))
+          system = true;
+        Q = TT->getDecl()->getUnderlyingType();
+      } else if (auto *AT = dyn_cast<AttributedType>(ty)) {
+        Q = AT->getModifiedType();
+      } else if (auto *PT = dyn_cast<ParenType>(ty)) {
+        Q = PT->getInnerType();
+      } else if (auto *ET = dyn_cast<ElaboratedType>(ty)) {
+        Q = ET->getNamedType();
+      } else if (auto *MQ = dyn_cast<MacroQualifiedType>(ty)) {
+        Q = MQ->getUnderlyingType();
+      } else if (auto *PT = dyn_cast<PointerType>(ty)) {
+        if (sawPtr)
+          break;
+        sawPtr = true;
+        Q = PT->getPointeeType();
+      } else if (auto *F = dyn_cast<FunctionProtoType>(ty)) {
+        FPT = F;
+      } else {
+        break;
+      }
+    }
+    lendle_id id = -1;
+    if (FPT) {
+      lendle_sig s{};
+      s.name = str("function pointer");
+      bool ann = false;
+      auto annotated = [](QualType X) {
+        Ann a = readAnn(X);
+        return a.kind != PK::None || !a.args.empty();
+      };
+      ann = annotated(FPT->getReturnType());
+      std::vector<lendle_id> ps;
+      for (QualType P : FPT->getParamTypes()) {
+        ps.push_back(typeId(P));
+        ann = ann || annotated(P);
+      }
+      s.annotated = ann;
+      s.variadic = FPT->isVariadic();
+      s.system = system;
+      s.ret = typeId(FPT->getReturnType());
+      s.params = list(std::move(ps));
+      id = (lendle_id)sigs.size();
+      sigs.push_back(s);
+    }
+    fnTypeSigIds[T.getAsOpaquePtr()] = id;
+    return id;
+  }
+
   bool inUnchecked(SourceLocation L) const {
     if (L.isInvalid())
       return false;
@@ -738,6 +805,8 @@ private:
       kind = LENDLE_N_CALL;
       if (auto *F = CE->getDirectCallee())
         sig = sigOf(F);
+      else
+        sig = T.fnTypeSigId(CE->getCallee()->getType());
       // (argument node, where the argument begins as written)
       std::vector<lendle_id> args;
       for (unsigned i = 0; i < CE->getNumArgs(); i++) {

@@ -34,7 +34,7 @@ void double_free_via_fnptr(void) {
   void (*del)(struct sb *own) = sb_free;
   struct sb *b = sb_new("x");
   del(b);
-  sb_free(b); // double free // known-gap: use of moved value 'b'
+  sb_free(b); // double free // expect-error: use of moved value 'b'
 }
 
 // (b) the result of an indirect call does not borrow from the argument
@@ -42,7 +42,7 @@ void dangling_result(void) {
   char *(*get)(struct sb *) = sb_data;
   struct sb *b = sb_new("x");
   char *d = get(b);
-  sb_free(b); // known-gap: cannot move out of 'b' because it is borrowed
+  sb_free(b); // expect-error: cannot move out of 'b' because it is borrowed
   puts(d); // use after free
 }
 
@@ -50,7 +50,7 @@ void dangling_result(void) {
 void mutate_while_shared(void (*f)(char *)) {
   char buf[8] = "abc";
   const char *r = buf;
-  f(buf); // known-gap: cannot borrow 'buf' as mutable because it is also borrowed as shared
+  f(buf); // expect-error: cannot borrow 'buf' as mutable because it is also borrowed as shared
   puts(r);
 }
 
