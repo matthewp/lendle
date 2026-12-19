@@ -19,7 +19,8 @@ struct PragmaInfo {
 };
 
 struct Options {
-  bool debug = false; // dump per-function CFG states to stderr
+  bool debug = false;   // dump per-function CFG states to stderr
+  bool profile = false; // print where the time went to stderr
 };
 
 void registerPragmas(clang::Preprocessor &PP, std::shared_ptr<PragmaInfo> PI);

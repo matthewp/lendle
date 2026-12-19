@@ -32,8 +32,10 @@
 #include "clang/Basic/DiagnosticIDs.h"
 #include "clang/Lex/Pragma.h"
 #include "clang/Lex/Preprocessor.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <chrono>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -41,6 +43,27 @@
 using namespace clang;
 
 namespace bc {
+
+// ---------------------------------------------------------------------------
+// --profile: coarse timers and counters
+
+struct Prof {
+  double t[8] = {};
+  long n[8] = {};
+};
+static Prof prof;
+enum { P_CFG, P_LIVE, P_FIX, P_REPORT, P_JOIN, P_TRANSFER, P_SCOPE, P_DECLS };
+static const char *profNames[] = {"cfg build", "liveness", "fixpoint", "report pass",
+                                  "join/copy/compare", "transfer", "loans in scope", "decl checks"};
+struct Timer {
+  int k;
+  std::chrono::steady_clock::time_point s = std::chrono::steady_clock::now();
+  explicit Timer(int k) : k(k) {}
+  ~Timer() {
+    prof.t[k] += std::chrono::duration<double>(std::chrono::steady_clock::now() - s).count();
+    prof.n[k]++;
+  }
+};
 
 // ---------------------------------------------------------------------------
 // Pragmas
@@ -614,11 +637,17 @@ public:
     BO.AddLifetime = true;
     BO.AddScopes = false;
     BO.setAllAlwaysAdd();
-    cfg = CFG::buildCFG(FD, FD->getBody(), &Ctx, BO);
-    if (!cfg)
-      return;
-    PM = std::make_unique<ParentMap>(FD->getBody());
-    computeLiveness();
+    {
+      Timer t(P_CFG);
+      cfg = CFG::buildCFG(FD, FD->getBody(), &Ctx, BO);
+      if (!cfg)
+        return;
+      PM = std::make_unique<ParentMap>(FD->getBody());
+    }
+    {
+      Timer t(P_LIVE);
+      computeLiveness();
+    }
     dataflow();
   }
 
@@ -852,6 +881,7 @@ private:
   // ---- loans in scope ----
   // loan id -> a variable holding it (live after this element)
   std::map<int, const VarDecl *> inScope(const State &S) {
+    Timer st(P_SCOPE);
     std::map<int, const VarDecl *> r;
     if (!liveAfter)
       return r;
@@ -1129,6 +1159,7 @@ private:
 
   // ---- transfer ----
   void transfer(const CFGElement &El, State &S) {
+    Timer tt(P_TRANSFER);
     if (auto LE = El.getAs<CFGLifetimeEnds>()) {
       lifetimeEnds(S, LE->getVarDecl(), LE->getTriggerStmt());
       return;
@@ -2047,7 +2078,45 @@ private:
     return order;
   }
 
+  // Forget what can't matter any more: at the start of B, a variable that
+  // isn't live there is never read again before being redefined (or going
+  // out of scope), so the loans and mark tags its value carried can go. So
+  // can its ownership entries, unless one still holds a value (INIT), which
+  // the leak check at the end of its scope needs. Parameters keep their
+  // ownership entries for the checks at return. This keeps the state the
+  // size of the live set instead of growing with every variable declared.
+  void prune(State &S, const CFGBlock *B) {
+    const LiveSet &L = liveIn[B->getBlockID()];
+    auto erase = [&](auto &m) {
+      for (auto it = m.begin(); it != m.end();)
+        if (!L.count(it->first))
+          it = m.erase(it);
+        else
+          ++it;
+    };
+    erase(S.outer);
+    erase(S.inner);
+    erase(S.marks);
+    std::set<const VarDecl *> keep;
+    for (auto &kv : S.own) {
+      const VarDecl *V = kv.second.place.root;
+      if (isa<ParmVarDecl>(V) || L.count(V) || (kv.second.bits & INIT))
+        keep.insert(V);
+    }
+    for (auto it = S.own.begin(); it != S.own.end();)
+      if (!keep.count(it->second.place.root))
+        it = S.own.erase(it);
+      else
+        ++it;
+    for (auto it = S.fresh.begin(); it != S.fresh.end();)
+      if (!L.count(*it) && !keep.count(*it))
+        it = S.fresh.erase(it);
+      else
+        ++it;
+  }
+
   void runBlock(const CFGBlock *B, State &S, bool rep) {
+    prune(S, B);
     reporting = rep;
     std::vector<LiveSet> after;
     if (rep) {
@@ -2077,6 +2146,7 @@ private:
     std::map<std::pair<unsigned, unsigned>, State> edge; // (pred, succ id)
     std::set<int> diffRegions;
     auto inOf = [&](const CFGBlock *B, bool *mismatch) {
+      Timer jt(P_JOIN);
       State in;
       if (B == &cfg->getEntry())
         return entryState();
@@ -2107,6 +2177,7 @@ private:
       return in;
     };
     auto propagate = [&](const CFGBlock *B, const State &out) {
+      Timer jt(P_JOIN);
       bool changed = false;
       unsigned idx = 0;
       for (const CFGBlock *Sb : B->succs()) {
@@ -2134,6 +2205,7 @@ private:
 
     bool changed = true;
     int iter = 0;
+    Timer *fixT = new Timer(P_FIX);
     while (changed && iter++ < 60) {
       changed = false;
       for (const CFGBlock *B : order) {
@@ -2146,6 +2218,8 @@ private:
       }
     }
 
+    delete fixT;
+    Timer repT(P_REPORT);
     // reporting pass
     for (const CFGBlock *B : order) {
       bool mismatch = false;
@@ -2310,6 +2384,13 @@ public:
         llvm::errs() << "== " << F->getName() << "\n";
       FunctionAnalyzer FA(C, D, sigs, F, opts);
       FA.run();
+    }
+    if (opts.profile) {
+      llvm::errs() << "bc-check profile (" << fns.size() << " functions):\n";
+      for (int k = 0; k < 8; k++)
+        if (prof.n[k])
+          llvm::errs() << llvm::format("  %-20s %8.3fs  %9ld calls\n", profNames[k],
+                                       prof.t[k], prof.n[k]);
     }
   }
 

@@ -44,7 +44,7 @@ struct Factory : tooling::FrontendActionFactory {
 } // namespace
 
 static void usage() {
-  llvm::errs() << "usage: bc-check [--debug] file.c... [-- compiler flags]\n";
+  llvm::errs() << "usage: bc-check [--debug] [--profile] file.c... [-- compiler flags]\n";
 }
 
 int main(int argc, char **argv) {
@@ -58,6 +58,8 @@ int main(int argc, char **argv) {
       afterDashes = true;
     } else if (!strcmp(argv[i], "--debug")) {
       opts.debug = true;
+    } else if (!strcmp(argv[i], "--profile")) {
+      opts.profile = true;
     } else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
       usage();
       return 0;
