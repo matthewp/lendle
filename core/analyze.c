@@ -1363,8 +1363,6 @@ lifetimes(r) static void check_fields(struct LT(fa, r) *mut(_) F,
   const struct bc_record *ref(r) rec = &F->tu->records[a.rec];
   if (!rec->has_def)
     return;
-  if (ivec_has_sorted(&S->fresh, p_root(F, p)) && p_depth(F, p) == 0 && freeing)
-    return; // nothing stored yet
   for (uint32_t i = 0; i < rec->fields.n; i++) {
     int32_t f = rec->fields.v[i];
     struct ann fa = type_ann(F, F->tu->fields[f].type);
