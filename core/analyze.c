@@ -182,6 +182,7 @@ struct lifetimes(r) fa {
                                       // only stop moves (borrows are checked
                                       // against the other arguments in call)
   lendle_loc held_loc;
+  const struct iset *ref(r) access_except; // loans access() doesn't check against
 
   // liveness
   uint32_t nwords;
@@ -1506,7 +1507,7 @@ lifetimes(r) static void access(struct LT(fa, r) *F, const struct LT(state, r) *
   F->held = held;
   for (uint32_t i = 0; i < n; i++) {
     int32_t id = F->scope_loan.v[i];
-    if (id == self_loan)
+    if (id == self_loan || iset_has(F->access_except, id))
       continue;
     struct loan L = F->loans[id];
     if (L.param >= 0 || L.region >= 0 || L.place < 0)
@@ -1568,6 +1569,38 @@ lifetimes(r) static void access(struct LT(fa, r) *F, const struct LT(state, r) *
     }
     return; // one error per access
   }
+}
+
+// A pointer read back out of an unannotated slot (t[i], *pp) carries the
+// shared loans stored with it (see store): writing through it, or lending
+// it mutably, is a mutable use of what those loans borrow, checked against
+// the other loans in scope (not the slot's own).
+lifetimes(r) static void slot_mut_use(struct LT(fa, r) *F, const struct LT(state, r) *S,
+                                      const struct iset *ref(r) ls, int acc, lendle_loc loc) {
+  if (!F->reporting || !iset_size(ls))
+    return;
+  const struct iset *saved = F->access_except;
+  F->access_except = ls;
+  for (uint32_t i = 0; i < iset_size(ls); i++) {
+    struct loan L = F->loans[ls->v[i]];
+    if (L.place >= 0 && L.param < 0 && L.region < 0 && !L.mut)
+      access(F, S, L.place, acc, loc, -1);
+  }
+  F->access_except = saved;
+}
+
+// The first pointer P goes through that was read out of an unannotated
+// slot (an element or *pp, not a variable), or -1.
+lifetimes(r) static int32_t slot_prefix(const struct LT(fa, r) *F, int32_t p) {
+  for (uint32_t k = 1; k < p_depth(F, p); k++) {
+    if (p_proj(F, p, k) != PK_DEREF)
+      continue;
+    int32_t q = p_prefix(F, p, k);
+    struct ann qa = place_ann(F, q);
+    if (qa.is_ptr && !qa.is_array && !qa.fn_ptr && qa.kind == LENDLE_PK_NONE)
+      return q;
+  }
+  return -1;
 }
 
 // Every owned pointer on the way to P (and P itself, if `self`) must still
@@ -2071,6 +2104,9 @@ lifetimes(r) static const struct iset *ref(r) flow_borrow(struct LT(fa, r) *F,
                                                           bool mut_dest, int32_t site, lendle_loc loc,
                                                           struct LT(ivec, r) *created) {
   const struct iset *r = NULL;
+  if (mut_dest && v->has_place && p_depth(F, v->place) > 0 && v->ann.is_ptr && !v->ann.fn_ptr &&
+      v->ann.kind == LENDLE_PK_NONE && !v->derived)
+    slot_mut_use(F, S, v->outer, A_BORROWMUT, loc);
   if (v->arm_a >= 0) {
     // c ? p : q borrows both p and q
     struct LT(absval, r) x = arm_val(F, v, v->arm_a);
@@ -2545,6 +2581,8 @@ lifetimes(r) static struct LT(absval, r) assign(struct LT(fa, r) *F,
     err(F, n->loc, LENDLE_D_AssignThroughRef, 1, place_name(F, p), NULL);
   own_use(F, S, p, n->loc, false, false);
   access(F, S, p, A_ASSIGN, n->loc, -1);
+  if (slot_prefix(F, p) >= 0)
+    slot_mut_use(F, S, vm_get(&S->inner, p_root(F, p)), A_WRITE, n->loc);
   store(F, S, p, &a, &v, e, n->loc);
   // (p = malloc(n)) == NULL: the value is held by p now
   v.own_temp = false;
