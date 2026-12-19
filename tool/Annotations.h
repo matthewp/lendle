@@ -1,0 +1,46 @@
+// Reading bc.* annotations out of clang types and declarations.
+#pragma once
+
+#include "clang/AST/Attr.h"
+#include "clang/AST/Decl.h"
+#include "clang/AST/Expr.h"
+#include "clang/AST/Type.h"
+
+#include <string>
+#include <vector>
+
+namespace bc {
+
+// Pointer kind of one pointer level.
+enum class PK { None, Own, Ref, Mut };
+
+// What we know about a declared type, from the outside in.
+struct Ann {
+  bool isPtr = false;       // outermost level (after arrays) is a pointer
+  bool isArray = false;     // declared as an array of the thing described
+  bool fnPtr = false;       // pointer to function (never needs annotations)
+  PK kind = PK::None;       // ownership of the outermost pointer
+  std::string lt;           // its lifetime name: "a", "_", "static", "region"
+  bool pointeeConst = false;
+  PK innerKind = PK::None;  // second level, for T *own *own and friends
+  // Lifetime arguments of a struct, either the struct value itself or the
+  // struct pointed to: struct LT(iter, a) it;  struct LT(iter, a) *mut(b) p;
+  std::vector<std::string> args;
+  const clang::RecordDecl *rec = nullptr; // that struct (value or pointee)
+
+  bool isBorrow() const { return isPtr && (kind == PK::Ref || kind == PK::Mut); }
+  bool isOwn() const { return isPtr && kind == PK::Own; }
+};
+
+Ann readAnn(clang::QualType T);
+
+// The type one pointer/array level down, keeping sugar (and so annotations).
+clang::QualType pointeeOf(clang::QualType T);
+
+// bc.lt list on a function or struct declaration ("a, b" split).
+std::vector<std::string> declLifetimes(const clang::Decl *D);
+bool hasDeclAnnotation(const clang::Decl *D, llvm::StringRef name);
+
+std::vector<std::string> splitList(llvm::StringRef s);
+
+} // namespace bc

@@ -1,0 +1,152 @@
+#include "Annotations.h"
+
+using namespace clang;
+
+namespace bc {
+
+std::vector<std::string> splitList(llvm::StringRef s) {
+  std::vector<std::string> out;
+  llvm::SmallVector<llvm::StringRef, 4> parts;
+  s.split(parts, ',', -1, false);
+  for (auto p : parts) {
+    p = p.trim();
+    if (!p.empty())
+      out.push_back(p.str());
+  }
+  return out;
+}
+
+static std::string stringArg(Expr *E) {
+  if (!E)
+    return "";
+  E = E->IgnoreParenImpCasts();
+  if (auto *CE = dyn_cast<ConstantExpr>(E))
+    E = CE->getSubExpr()->IgnoreParenImpCasts();
+  if (auto *SL = dyn_cast<StringLiteral>(E))
+    return SL->getString().str();
+  return "";
+}
+
+// Peel sugar off T, collecting the annotate_type attributes on this level.
+static QualType peel(QualType T, std::vector<const AnnotateTypeAttr *> *out) {
+  while (!T.isNull()) {
+    const Type *ty = T.getTypePtr();
+    if (auto *AT = dyn_cast<AttributedType>(ty)) {
+      if (out)
+        if (auto *A = dyn_cast_or_null<AnnotateTypeAttr>(AT->getAttr()))
+          out->push_back(A);
+      T = AT->getModifiedType();
+      continue;
+    }
+    if (auto *ET = dyn_cast<ElaboratedType>(ty)) {
+      T = ET->getNamedType();
+      continue;
+    }
+    if (auto *PT = dyn_cast<ParenType>(ty)) {
+      T = PT->getInnerType();
+      continue;
+    }
+    if (auto *MQ = dyn_cast<MacroQualifiedType>(ty)) {
+      T = MQ->getUnderlyingType();
+      continue;
+    }
+    if (auto *TT = dyn_cast<TypedefType>(ty)) {
+      T = TT->getDecl()->getUnderlyingType();
+      continue;
+    }
+    if (auto *TO = dyn_cast<TypeOfExprType>(ty)) {
+      T = TO->getUnderlyingExpr()->getType();
+      continue;
+    }
+    break;
+  }
+  return T;
+}
+
+static void applyPtrAttrs(const std::vector<const AnnotateTypeAttr *> &attrs,
+                          PK &kind, std::string &lt) {
+  for (auto *A : attrs) {
+    llvm::StringRef n = A->getAnnotation();
+    if (n == "bc.own") {
+      kind = PK::Own;
+    } else if (n == "bc.ref" || n == "bc.mut") {
+      kind = n == "bc.ref" ? PK::Ref : PK::Mut;
+      lt = A->args_size() ? stringArg(*A->args_begin()) : "_";
+      if (lt.empty())
+        lt = "_";
+    }
+  }
+}
+
+static void applyArgs(const std::vector<const AnnotateTypeAttr *> &attrs,
+                      std::vector<std::string> &args) {
+  for (auto *A : attrs)
+    if (A->getAnnotation() == "bc.args" && A->args_size())
+      args = splitList(stringArg(*A->args_begin()));
+}
+
+QualType pointeeOf(QualType T) {
+  T = peel(T, nullptr);
+  if (T.isNull())
+    return T;
+  if (auto *PT = dyn_cast<PointerType>(T.getTypePtr()))
+    return PT->getPointeeType();
+  if (auto *AT = dyn_cast<ArrayType>(T.getTypePtr()))
+    return AT->getElementType();
+  return QualType();
+}
+
+Ann readAnn(QualType T) {
+  Ann r;
+  if (T.isNull())
+    return r;
+  std::vector<const AnnotateTypeAttr *> attrs;
+  T = peel(T, &attrs);
+  if (auto *AT = dyn_cast<ArrayType>(T.getTypePtr())) {
+    Ann e = readAnn(AT->getElementType());
+    e.isArray = true;
+    return e;
+  }
+  if (auto *PT = dyn_cast<PointerType>(T.getTypePtr())) {
+    r.isPtr = true;
+    applyPtrAttrs(attrs, r.kind, r.lt);
+    QualType pe = PT->getPointeeType();
+    r.pointeeConst = pe.getCanonicalType().isConstQualified();
+    r.fnPtr = pe->isFunctionType();
+    std::vector<const AnnotateTypeAttr *> pattrs;
+    QualType inner = peel(pe, &pattrs);
+    applyArgs(pattrs, r.args);
+    if (!inner.isNull()) {
+      if (isa<PointerType>(inner.getTypePtr())) {
+        std::string dummy;
+        applyPtrAttrs(pattrs, r.innerKind, dummy);
+      }
+      r.rec = inner->getAsRecordDecl();
+    }
+    return r;
+  }
+  applyArgs(attrs, r.args);
+  r.rec = T->getAsRecordDecl();
+  return r;
+}
+
+std::vector<std::string> declLifetimes(const Decl *D) {
+  std::vector<std::string> out;
+  for (const Decl *R : D->redecls())
+    for (auto *A : R->specific_attrs<AnnotateAttr>())
+      if (A->getAnnotation() == "bc.lt" && A->args_size())
+        for (auto &s : splitList(stringArg(*A->args_begin())))
+          if (std::find(out.begin(), out.end(), s) == out.end())
+            out.push_back(s);
+  return out;
+}
+
+bool hasDeclAnnotation(const Decl *D, llvm::StringRef name) {
+  for (const Decl *R : D->redecls())
+    for (auto *A : R->specific_attrs<AnnotateAttr>())
+      if (A->getAnnotation() == name)
+        return true;
+  return false;
+}
+
+} // namespace bc

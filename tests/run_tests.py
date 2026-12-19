@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""bc-check test runner.
+
+Unit tests (tests/unit/*.c) and demos (demos/<name>/<name>.c) carry their
+expectations as comments, like clang -verify:
+
+    p[0] = 1;   // expect-error: use of moved value 'p'
+    free(s);    // expect-error(BUG_UAF): use of 's' after it was freed
+
+A plain `expect-error` belongs to the default build. `expect-error(NAME)`
+belongs to the variant built with -DNAME; every NAME mentioned in the file
+is a variant, and the checker is run once per variant. Each expected error
+must be reported on that line with that text in it, and nothing else may be
+reported. Notes are ignored.
+
+Demos also have to build with gcc and clang (-O2, no __BORROWCK__), run, and
+print what demos/<name>/expected.txt says (stdin from input.txt, arguments
+from args.txt, if present).
+"""
+import os
+import re
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BCCHECK = os.path.join(ROOT, "build", "bc-check")
+INCLUDE = os.path.join(ROOT, "include")
+LLVM = os.path.expanduser("~/.local/opt/llvm-20.1.8")
+CLANG = os.environ.get("CLANG", os.path.join(LLVM, "bin", "clang"))
+GCC = os.environ.get("GCC", "gcc")
+OUT = os.path.join(ROOT, "build", "test-out")
+
+EXPECT_RE = re.compile(r"//\s*expect-error(?:\((\w+)\))?:\s*(.*?)\s*(?=//\s*expect-error|$)")
+DIAG_RE = re.compile(r"^(.*?):(\d+):(\d+): error: (.*)$")
+
+results = []  # (name, ok, detail)
+
+
+def record(name, ok, detail=""):
+    results.append((name, ok, detail))
+    mark = "ok  " if ok else "FAIL"
+    print(f"  {mark} {name}" + (f"  -- {detail}" if detail and not ok else ""))
+    sys.stdout.flush()
+
+
+def expectations(path):
+    """{variant or None: [(line, text)]}"""
+    exp = {None: []}
+    with open(path) as f:
+        for n, line in enumerate(f, 1):
+            for m in EXPECT_RE.finditer(line):
+                var, text = m.group(1), m.group(2)
+                exp.setdefault(var, []).append((n, text))
+    with open(path) as f:
+        for m in re.finditer(r"#\s*if(?:def)?\s+(?:defined\()?\s*(BUG_\w+)", f.read()):
+            exp.setdefault(m.group(1), [])
+    return exp
+
+
+def run_checker(path, variant):
+    args = [BCCHECK, path, "--", "-I" + INCLUDE]
+    if variant:
+        args.append("-D" + variant)
+    p = subprocess.run(args, capture_output=True, text=True)
+    errs = []
+    for line in (p.stdout + p.stderr).splitlines():
+        m = DIAG_RE.match(line)
+        if m and os.path.samefile(m.group(1), path):
+            errs.append((int(m.group(2)), m.group(4)))
+        elif m:
+            errs.append((int(m.group(2)), m.group(1) + ": " + m.group(4)))
+    return errs, p.stdout + p.stderr
+
+
+def verify(path, variant, expected):
+    got, raw = run_checker(path, variant)
+    missing = []
+    unmatched = list(got)
+    for line, text in expected:
+        hit = next((g for g in unmatched if g[0] == line and text in g[1]), None)
+        if hit:
+            unmatched.remove(hit)
+        else:
+            missing.append(f"line {line}: expected '{text}'")
+    problems = missing + [f"line {l}: unexpected '{t}'" for l, t in unmatched]
+    return problems, raw, len(got)
+
+
+def check_file(path, label):
+    exp = expectations(path)
+    ok_all = True
+    for variant in [None] + sorted(v for v in exp if v):
+        expected = exp.get(variant, [])
+        # the default build's expectations apply to every variant too
+        if variant:
+            expected = exp[None] + expected
+        problems, raw, n = verify(path, variant, expected)
+        name = f"{label} check" + (f" -D{variant}" if variant else " (clean)" if not expected else "")
+        if problems:
+            ok_all = False
+            record(name, False, "; ".join(problems))
+            print("\n".join("        " + l for l in raw.splitlines()))
+        else:
+            record(name + (f" [{n} error{'s' if n != 1 else ''} as expected]" if n else " [no errors]"), True)
+    return ok_all
+
+
+def build_and_run(demo_dir, name, cc, ccname):
+    src = os.path.join(demo_dir, name + ".c")
+    os.makedirs(OUT, exist_ok=True)
+    exe = os.path.join(OUT, f"{name}-{ccname}")
+    flags = ["-O2", "-Wall", "-Wextra", "-Wno-unknown-pragmas", "-Werror", "-I" + INCLUDE]
+    p = subprocess.run([cc, *flags, src, "-o", exe], capture_output=True, text=True)
+    if p.returncode != 0:
+        record(f"{name} build ({ccname})", False, p.stderr.strip()[:2000])
+        return
+    stdin = None
+    inp = os.path.join(demo_dir, "input.txt")
+    if os.path.exists(inp):
+        stdin = open(inp, "rb").read()
+    args = []
+    argf = os.path.join(demo_dir, "args.txt")
+    if os.path.exists(argf):
+        args = open(argf).read().split()
+    r = subprocess.run([exe, *args], input=stdin, capture_output=True, timeout=10)
+    want = open(os.path.join(demo_dir, "expected.txt"), "rb").read()
+    if r.returncode != 0 or r.stdout != want:
+        record(f"{name} run ({ccname})", False,
+               f"exit {r.returncode}, output:\n{r.stdout.decode(errors='replace')}")
+    else:
+        record(f"{name} build+run ({ccname})", True)
+
+
+STRIP = [
+    (r'#include\s+"borrow\.h"\s*\n', ""),
+    (r"#pragma\s+bc\s+checked\s*\n", ""),
+    (r"\bLT\(\s*(\w+)\s*,[^)]*\)", r"\1"),
+    (r"\blifetimes\([^)]*\)\s*", ""),
+    (r"\b(ref|mut)\(\s*\w+\s*\)\s?", ""),
+    (r"\bown\b\s?", ""),
+    (r"\bregion_mark\b\s*", ""),
+    (r"\bregion_release\b\s*", ""),
+    (r"\bunchecked\b\s*", ""),
+]
+
+
+def same_code(demo_dir, name):
+    """Annotated vs annotation-free source: identical machine code."""
+    src = os.path.join(demo_dir, name + ".c")
+    text = open(src).read()
+    for pat, rep in STRIP:
+        text = re.sub(pat, rep, text)
+    os.makedirs(OUT, exist_ok=True)
+    plain = os.path.join(OUT, name + "-plain.c")
+    open(plain, "w").write(text)
+    ok = True
+    for cc, ccname in [(GCC, "gcc"), (CLANG, "clang")]:
+        dis = []
+        for s, tag in [(src, "annotated"), (plain, "plain")]:
+            obj = os.path.join(OUT, f"{name}-{tag}-{ccname}.o")
+            subprocess.run([cc, "-O2", "-c", "-Wno-unknown-pragmas", "-I" + INCLUDE,
+                            "-I" + demo_dir, s, "-o", obj], check=True)
+            d = subprocess.run(["objdump", "-d", "--no-show-raw-insn", obj],
+                               capture_output=True, text=True, check=True).stdout
+            dis.append("\n".join(d.splitlines()[2:]))  # drop the file name line
+        same = dis[0] == dis[1]
+        ok &= same
+        record(f"{name} objdump -d identical, annotated vs stripped ({ccname}, "
+               f"{len(dis[0].splitlines())} lines)", same)
+    return ok
+
+
+def main():
+    if not os.path.exists(BCCHECK):
+        sys.exit("build bc-check first (make)")
+    only = sys.argv[1:]
+    print("unit tests")
+    unit = os.path.join(ROOT, "tests", "unit")
+    for f in sorted(os.listdir(unit)):
+        if f.endswith(".c") and (not only or any(o in f for o in only)):
+            check_file(os.path.join(unit, f), "unit/" + f)
+    demos = os.path.join(ROOT, "demos")
+    for name in sorted(os.listdir(demos)):
+        d = os.path.join(demos, name)
+        if not os.path.isdir(d) or (only and name not in only):
+            continue
+        print(f"demo {name}")
+        build_and_run(d, name, GCC, "gcc")
+        build_and_run(d, name, CLANG, "clang")
+        check_file(os.path.join(d, name + ".c"), name)
+        if os.path.exists(os.path.join(d, "same-code")):
+            same_code(d, name)
+    passed = sum(1 for r in results if r[1])
+    failed = len(results) - passed
+    print(f"\n{passed} passed, {failed} failed")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()
