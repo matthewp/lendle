@@ -1500,6 +1500,17 @@ lifetimes(r) static void check_return_loans(struct LT(fa, r) *mut(_) F,
       continue;
     int32_t root = p_root(F, L.place);
     bool viaDeref = p_depth(F, L.place) > 0 && p_proj(F, L.place, 0) == PK_DEREF;
+    if (!viaDeref && p_has_deref(F, L.place)) {
+      // A reborrow through a borrowed pointer stored in a field or element
+      // (*b.s): it points to what that pointer points to, not into the
+      // local, and the pointer's own loans are in the set too.
+      uint32_t k = 0;
+      while (p_proj(F, L.place, k) != PK_DEREF)
+        k++;
+      struct ann pa = place_ann(F, p_prefix(F, L.place, k));
+      if (ann_borrow(&pa))
+        continue;
+    }
     struct ann ra = var_ann(F, root);
     if (is_param(F, root)) {
       if (viaDeref && ann_borrow(&ra)) {

@@ -33,3 +33,20 @@ lifetimes(r) int through_mut(struct LT(mctx, r) *mut(_) c) {
   mtouch(c);   // expect-error: cannot borrow '*c' as mutable because it is also borrowed as shared
   return *v;
 }
+
+// Returning a reborrow of a borrowed pointer kept in a local struct: it
+// points where that pointer points, not into the local.
+struct lifetimes(r) buf { char *mut(r) s; size_t n; };
+
+lifetimes(r) const char *ref(r) view(char *mut(r) p) {
+  struct LT(buf, r) b = {p, 0};
+  return b.s;
+}
+
+struct arr { char s[4]; };
+
+const char *ref(_) local_array(const char *ref(_) unused) {
+  struct arr b = {{0}};
+  (void)unused;
+  return b.s;   // expect-error: returning a reference to local variable 'b.s'
+}
