@@ -1192,6 +1192,18 @@ lifetimes(r) static void note(struct LT(fa, r) *mut(_) F, bc_loc loc, int kind, 
     diag_note(F->D, loc, kind, nargs, a0, NULL);
 }
 
+// The first `upto` projections of P pass through a shared reference.
+lifetimes(r) static bool through_ref(const struct LT(fa, r) *ref(_) F, int32_t p, uint32_t upto) {
+  uint32_t n = p_depth(F, p);
+  for (uint32_t k = 0; k < upto && k < n; k++)
+    if (p_proj(F, p, k) == PK_DEREF) {
+      struct ann a = place_ann(F, p_prefix(F, p, k));
+      if (a.is_ptr && a.kind == BC_PK_REF)
+        return true;
+    }
+  return false;
+}
+
 // Check an access to P against the loans in scope.
 lifetimes(r) static void access(struct LT(fa, r) *mut(_) F, const struct LT(state, r) *ref(_) S,
                                 int32_t p, int acc, bc_loc loc, int32_t self_loan) {
@@ -1206,6 +1218,11 @@ lifetimes(r) static void access(struct LT(fa, r) *mut(_) F, const struct LT(stat
     if (L.param >= 0 || L.region >= 0 || L.place < 0)
       continue;
     if (!overlap(F, L.place, p))
+      continue;
+    // A borrow of data behind a shared reference only depends on that
+    // reference's loans (inherited when it was made): nothing done to the
+    // base can invalidate it, as in Rust's NLL.
+    if (through_ref(F, L.place, p_depth(F, L.place)))
       continue;
     // Reading a pointer just to go through it: the access to what it
     // points to is checked by the consumer.
@@ -1279,18 +1296,6 @@ lifetimes(r) static void own_use(struct LT(fa, r) *mut(_) F, const struct LT(sta
       return;
     }
   }
-}
-
-// The first `upto` projections of P pass through a shared reference.
-lifetimes(r) static bool through_ref(const struct LT(fa, r) *ref(_) F, int32_t p, uint32_t upto) {
-  uint32_t n = p_depth(F, p);
-  for (uint32_t k = 0; k < upto && k < n; k++)
-    if (p_proj(F, p, k) == PK_DEREF) {
-      struct ann a = place_ann(F, p_prefix(F, p, k));
-      if (a.is_ptr && a.kind == BC_PK_REF)
-        return true;
-    }
-  return false;
 }
 
 // Loans a borrow of Q also depends on: anything reached through a pointer
@@ -1923,7 +1928,8 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *mut(_) F,
           bool hit = false;
           for (uint32_t k = 0; k < iset_size(other); k++) {
             struct loan M = F->loans[other->v[k]];
-            if (M.place >= 0 && overlap(F, M.place, L.place)) {
+            if (M.place >= 0 && overlap(F, M.place, L.place) &&
+                !through_ref(F, M.place, p_depth(F, M.place))) {
               if (err(F, (bc_loc)n->list.v[2 * j + 1],
                       createdMut[j] ? BC_D_ArgMutTwice : BC_D_ArgMutShared, 1,
                       place_name(F, L.place), NULL))
