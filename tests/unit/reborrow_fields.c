@@ -2,7 +2,6 @@
 // lendle's C core check itself).
 #include <stddef.h>
 #include "lendle.h"
-#pragma lendle checked
 
 struct table { int vals[4]; };
 

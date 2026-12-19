@@ -10,7 +10,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include "lendle.h"
-#pragma lendle checked
 
 struct strbuf {
   char *own data;
@@ -18,7 +17,7 @@ struct strbuf {
 };
 
 static struct strbuf *own sb_new(void) {
-  struct strbuf *own sb = malloc(sizeof *sb);
+  struct strbuf *sb = malloc(sizeof *sb);
   if (!sb) {
     perror("malloc");
     exit(1);
@@ -34,13 +33,13 @@ static struct strbuf *own sb_new(void) {
   return sb;
 }
 
-static void sb_reserve(struct strbuf *mut(_) sb, size_t extra) {
+static void sb_reserve(struct strbuf *sb, size_t extra) {
   if (sb->len + extra < sb->cap)
     return;
   size_t cap = sb->cap;
   while (cap <= sb->len + extra)
     cap *= 2;
-  char *own data = realloc(sb->data, cap);
+  char *data = realloc(sb->data, cap);
   if (!data) {
     perror("realloc");
     exit(1);
@@ -54,7 +53,7 @@ static void sb_reserve(struct strbuf *mut(_) sb, size_t extra) {
 #endif
 } // expect-error(BUG_RESERVE_FORGETS): 'sb->data' is moved out of a borrowed struct and not replaced before returning
 
-static void sb_append(struct strbuf *mut(_) sb, const char *ref(_) s) {
+static void sb_append(struct strbuf *sb, const char *s) {
   size_t n = strlen(s);
   sb_reserve(sb, n);
   memcpy(sb->data + sb->len, s, n + 1);
@@ -62,7 +61,7 @@ static void sb_append(struct strbuf *mut(_) sb, const char *ref(_) s) {
 }
 
 // A view of the contents so far, valid until the builder is changed.
-lifetimes(a) static const char *ref(a) sb_view(const struct strbuf *ref(a) sb) {
+static const char *sb_view(const struct strbuf *sb) {
   return sb->data;
 }
 
@@ -81,11 +80,11 @@ static void sb_free(struct strbuf *own sb) {
 }
 
 int main(int argc, char **argv) {
-  struct strbuf *own sb = sb_new();
+  struct strbuf *sb = sb_new();
   sb_append(sb, "Hello");
   for (int i = 1; i < argc; i++) {
     sb_append(sb, i == 1 ? " " : i == argc - 1 ? " and " : ", ");
-    const char *ref(_) before = sb_view(sb);
+    const char *before = sb_view(sb);
     size_t had = strlen(before);
 #ifdef BUG_VIEW_ACROSS_APPEND
     sb_append(sb, argv[i]); // expect-error(BUG_VIEW_ACROSS_APPEND): cannot borrow '*sb' as mutable because it is also borrowed as shared
@@ -101,13 +100,13 @@ int main(int argc, char **argv) {
 #endif
   sb_append(sb, "!");
 
-  struct strbuf *own scratch = sb_new();
+  struct strbuf *scratch = sb_new();
   sb_append(scratch, "never used");
 #ifndef BUG_LEAK_SCRATCH
   sb_free(scratch);
 #endif
 
-  char *own s = sb_finish(sb);
+  char *s = sb_finish(sb);
 #ifdef BUG_USE_AFTER_FINISH
   sb_append(sb, "?"); // expect-error(BUG_USE_AFTER_FINISH): use of moved value 'sb'
 #endif

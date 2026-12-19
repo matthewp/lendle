@@ -3,11 +3,10 @@
 
 #include "core.h"
 
-#pragma lendle checked
 
-uint32_t iset_size(const struct iset *ref(_) s) { return s ? s->n : 0; }
+uint32_t iset_size(const struct iset *s) { return s ? s->n : 0; }
 
-bool iset_has(const struct iset *ref(_) s, int32_t x) {
+bool iset_has(const struct iset *s, int32_t x) {
   if (!s)
     return false;
   uint32_t lo = 0, hi = s->n;
@@ -21,7 +20,7 @@ bool iset_has(const struct iset *ref(_) s, int32_t x) {
   return lo < s->n && s->v[lo] == x;
 }
 
-bool iset_eq(const struct iset *ref(_) a, const struct iset *ref(_) b) {
+bool iset_eq(const struct iset *a, const struct iset *b) {
   uint32_t na = iset_size(a), nb = iset_size(b);
   if (na != nb)
     return false;
@@ -31,13 +30,13 @@ bool iset_eq(const struct iset *ref(_) a, const struct iset *ref(_) b) {
 }
 
 lifetimes(r) static struct iset *mut(r) iset_new(const struct arena *ref(r) A, uint32_t n) {
-  struct iset *mut(r) s = arena_alloc(A, sizeof(struct iset) + n * sizeof(int32_t));
+  struct iset *s = arena_alloc(A, sizeof(struct iset) + n * sizeof(int32_t));
   s->n = n;
   return s;
 }
 
-lifetimes(r) const struct iset *ref(r) iset_one(const struct arena *ref(r) A, int32_t x) {
-  struct iset *mut(r) s = iset_new(A, 1);
+const struct iset *iset_one(const struct arena *A, int32_t x) {
+  struct iset *s = iset_new(A, 1);
   s->v[0] = x;
   return s;
 }
@@ -47,7 +46,7 @@ lifetimes(r) const struct iset *ref(r) iset_add(const struct arena *ref(r) A,
   if (iset_has(s, x))
     return s;
   uint32_t n = iset_size(s);
-  struct iset *mut(r) t = iset_new(A, n + 1);
+  struct iset *t = iset_new(A, n + 1);
   uint32_t i = 0;
   for (; i < n && s->v[i] < x; i++)
     t->v[i] = s->v[i];
@@ -84,7 +83,7 @@ lifetimes(r) const struct iset *ref(r) iset_union(const struct arena *ref(r) A,
     return a;
   if (n == nb)
     return b;
-  struct iset *mut(r) t = iset_new(A, n);
+  struct iset *t = iset_new(A, n);
   i = j = n = 0;
   while (i < na && j < nb) {
     if (a->v[i] < b->v[j])
@@ -103,21 +102,21 @@ lifetimes(r) const struct iset *ref(r) iset_union(const struct arena *ref(r) A,
   return t;
 }
 
-lifetimes(r) void ivec_reserve(const struct arena *ref(r) A, struct LT(ivec, r) *mut(_) v,
+lifetimes(r) void ivec_reserve(const struct arena *ref(r) A, struct LT(ivec, r) *v,
                                uint32_t need) {
   if (need <= v->cap)
     return;
   uint32_t cap = v->cap ? v->cap * 2 : 8;
   while (cap < need)
     cap *= 2;
-  int32_t *mut(r) nv = arena_alloc(A, cap * sizeof(int32_t));
+  int32_t *nv = arena_alloc(A, cap * sizeof(int32_t));
   if (v->n)
     memcpy(nv, v->v, v->n * sizeof(int32_t));
   v->v = nv;
   v->cap = cap;
 }
 
-lifetimes(r) void ivec_push(const struct arena *ref(r) A, struct LT(ivec, r) *mut(_) v,
+lifetimes(r) void ivec_push(const struct arena *ref(r) A, struct LT(ivec, r) *v,
                             int32_t x) {
   ivec_reserve(A, v, v->n + 1);
   v->v[v->n++] = x;

@@ -2,7 +2,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include "lendle.h"
-#pragma lendle checked
 
 void fill(char *mut(_) s, char c) { s[0] = c; }
 
@@ -88,10 +87,10 @@ void struct_field_ok(void) {
   free(p.first);
 }
 
-// the escape hatch: no diagnostics inside, but its effects still count
+// unsafe blocks: no diagnostics inside, but their effects still count
 void escape(void) {
   char *own p = malloc(4);
-  unchecked {
+  unsafe {
     char *raw = p;     // unannotated pointer: allowed here
     raw[0] = 1;
     free(p);
@@ -100,7 +99,7 @@ void escape(void) {
 
 void escape_still_tracks(void) {
   char *own p = malloc(4);
-  unchecked {
+  unsafe {
     free(p);
   }
   free(p);             // expect-error: double free of 'p'

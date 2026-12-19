@@ -1,7 +1,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include "lendle.h"
-#pragma lendle checked
 
 void consume(char *own p) { free(p); }
 size_t len(const char *ref(_) s) { return strlen(s); }

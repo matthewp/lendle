@@ -14,7 +14,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include "lendle.h"
-#pragma lendle checked
 
 struct lifetimes(a) splitter {
   const char *ref(a) rest;
@@ -22,18 +21,18 @@ struct lifetimes(a) splitter {
   bool done;
 };
 
-lifetimes(a) static struct LT(splitter, a) split_init(const char *ref(a) s, char sep) {
-  struct LT(splitter, a) it = {s, sep, false};
+static struct LT(splitter, _) split_init(const char *s, char sep) {
+  struct LT(splitter, _) it = {s, sep, false};
   return it;
 }
 
 // The next field (not NUL-terminated) and its length, or NULL at the end.
 lifetimes(a, b) static const char *ref(a)
-split_next(struct LT(splitter, a) *mut(b) it, size_t *mut(_) len) {
+split_next(struct LT(splitter, a) *mut(b) it, size_t *len) {
   if (it->done)
     return NULL;
-  const char *ref(a) start = it->rest;
-  const char *ref(a) end = strchr(start, it->sep);
+  const char *start = it->rest;
+  const char *end = strchr(start, it->sep);
   if (end) {
     *len = (size_t)(end - start);
     it->rest = end + 1;
@@ -52,15 +51,15 @@ int main(int argc, char **argv) {
   int want = argc > 1 ? atoi(argv[1]) : 1;
   char line[256];
 #ifdef BUG_KEEP_BORROW
-  const char *ref(_) prev = NULL;
+  const char *prev = NULL;
   size_t prev_len = 0;
 #else
-  char *own prev = NULL;
+  char *prev = NULL; // own: it is assigned strndup's result below
 #endif
   while (fgets(line, sizeof line, stdin)) { // expect-error(BUG_KEEP_BORROW): cannot borrow 'line' as mutable because it is also borrowed as shared
     line[strcspn(line, "\r\n")] = '\0'; // expect-error(BUG_KEEP_BORROW): cannot assign to 'line[]' because it is borrowed
     struct LT(splitter, _) it = split_init(line, ',');
-    const char *ref(_) field = NULL;
+    const char *field = NULL;
     size_t len = 0;
     for (int i = 0; i < want; i++) {
       field = split_next(&it, &len);

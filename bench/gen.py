@@ -12,7 +12,6 @@ import sys
 PRE = """#include <stdlib.h>
 #include <string.h>
 #include "lendle.h"
-#pragma lendle checked
 static size_t len(const char *ref(_) s) { return strlen(s); }
 """
 

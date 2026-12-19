@@ -4,12 +4,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-#pragma lendle checked
 
 enum { CHUNK_MIN = 64 * 1024 };
 
 struct arena *own arena_new(void) {
-  struct arena *own a = malloc(sizeof *a);
+  struct arena *a = malloc(sizeof *a);
   if (!a) {
     fputs("lendle: out of memory\n", stderr);
     exit(1);
@@ -27,14 +26,14 @@ void arena_free(struct arena *own a) {
   free(a);
 }
 
-region_mark size_t arena_mark(const struct arena *ref(_) a) {
+region_mark size_t arena_mark(const struct arena *a) {
   return a->top ? a->top->base + a->top->used : 0;
 }
 
 // The arena changes behind a shared reference (interior mutability, like
 // a Cell): the chunk list is only touched here and in arena_alloc.
-region_release void arena_release(const struct arena *ref(_) a, size_t mark) {
-  unchecked {
+region_release void arena_release(const struct arena *a, size_t mark) {
+  unsafe {
     struct arena *m = (struct arena *)a;
     while (m->top && m->top->base > mark) {
       struct chunk *c = m->top;
@@ -47,7 +46,7 @@ region_release void arena_release(const struct arena *ref(_) a, size_t mark) {
 }
 
 void *mut(region) arena_alloc(const struct arena *ref(region) a, size_t n) {
-  unchecked {
+  unsafe {
     struct arena *m = (struct arena *)a;
     n = (n + 15) & ~(size_t)15;
     struct chunk *c = m->top;
@@ -74,7 +73,7 @@ void *mut(region) arena_alloc(const struct arena *ref(region) a, size_t n) {
 }
 
 void *mut(region) arena_zalloc(const struct arena *ref(region) a, size_t n) {
-  void *mut(region) p = arena_alloc(a, n);
+  void *p = arena_alloc(a, n);
   memset(p, 0, n);
   return p;
 }

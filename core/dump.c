@@ -4,7 +4,6 @@
 
 #include "core.h"
 
-#pragma lendle checked
 
 static const char *ref(static) const kind_names[] = {
     "other", "var", "member", "unary", "index", "icast", "ecast", "binary", "cond",
@@ -15,11 +14,11 @@ static const char *ref(static) const cast_names[] = {
     "other", "ltor", "decay", "null", "func", "noop", "lbitcast", "bitcast", "ptrtoint", "ptrtobool"};
 static const char *ref(static) const pk_names[] = {"", "own", "ref", "mut"};
 
-static const char *ref(static) str(const struct lendle_tu *ref(_) tu, lendle_id s) {
+static const char *ref(static) str(const struct lendle_tu *tu, lendle_id s) {
   return s >= 0 && (uint32_t)s < tu->nstrs ? tu->strs[s] : "";
 }
 
-static void print_list(const struct lendle_tu *ref(_) tu, struct lendle_list l, bool strings) {
+static void print_list(const struct lendle_tu *tu, struct lendle_list l, bool strings) {
   for (uint32_t i = 0; i < l.n; i++) {
     if (strings)
       printf("%s%s", i ? "," : "", str(tu, l.v[i]));
@@ -28,12 +27,12 @@ static void print_list(const struct lendle_tu *ref(_) tu, struct lendle_list l, 
   }
 }
 
-static void print_type(const struct lendle_tu *ref(_) tu, lendle_id t) {
+static void print_type(const struct lendle_tu *tu, lendle_id t) {
   if (t < 0) {
     printf("-");
     return;
   }
-  const struct lendle_type *ref(_) ty = &tu->types[t];
+  const struct lendle_type *ty = &tu->types[t];
   printf("t%d", t);
   if (ty->is_array)
     printf("[]");
@@ -57,8 +56,8 @@ static void print_type(const struct lendle_tu *ref(_) tu, lendle_id t) {
   }
 }
 
-static void print_node(const struct lendle_tu *ref(_) tu, const struct lendle_fn *ref(_) fn, lendle_id id) {
-  const struct lendle_node *ref(_) n = &fn->nodes[id];
+static void print_node(const struct lendle_tu *tu, const struct lendle_fn *fn, lendle_id id) {
+  const struct lendle_node *n = &fn->nodes[id];
   printf("n%d %s", id, kind_names[n->kind]);
   switch (n->kind) {
   case LENDLE_N_VAR:
@@ -125,20 +124,20 @@ static void print_node(const struct lendle_tu *ref(_) tu, const struct lendle_fn
   printf("  @%u\n", n->loc);
 }
 
-static void print_fn(const struct lendle_tu *ref(_) tu, const struct lendle_fn *ref(_) fn) {
+static void print_fn(const struct lendle_tu *tu, const struct lendle_fn *fn) {
   printf("\nfn %s (sig %d) params:", str(tu, fn->name), fn->sig);
   for (uint32_t i = 0; i < fn->params.n; i++)
     printf(" v%d", fn->params.v[i]);
   printf("  entry B%d exit B%d\n", fn->entry, fn->exit);
   for (uint32_t v = 0; v < fn->nvars; v++) {
-    const struct lendle_var *ref(_) var = &fn->vars[v];
+    const struct lendle_var *var = &fn->vars[v];
     printf("  v%u %s%s%s : ", v, str(tu, var->name), var->param >= 0 ? " param" : "",
            var->local ? "" : " global");
     print_type(tu, var->type);
     printf("  @%u\n", var->loc);
   }
   for (uint32_t b = fn->nblocks; b-- > 0;) {
-    const struct lendle_block *ref(_) bb = &fn->blocks[b];
+    const struct lendle_block *bb = &fn->blocks[b];
     printf("  B%u succs:", b);
     for (uint32_t i = 0; i < bb->succs.n; i++)
       printf(" %s%d", bb->succs.v[i] >= 0 ? "B" : "", bb->succs.v[i]);
@@ -152,7 +151,7 @@ static void print_fn(const struct lendle_tu *ref(_) tu, const struct lendle_fn *
       printf("  noreturn");
     printf("\n");
     for (uint32_t i = 0; i < bb->nelems; i++) {
-      const struct lendle_elem *ref(_) el = &bb->elems[i];
+      const struct lendle_elem *el = &bb->elems[i];
       if (el->kind == LENDLE_E_END) {
         printf("    end v%d @%u%s\n", el->var, el->loc, el->triggered ? "" : " (untriggered)");
         continue;
@@ -162,7 +161,7 @@ static void print_fn(const struct lendle_tu *ref(_) tu, const struct lendle_fn *
     }
   }
   printf("  operand nodes (not evaluated by an element of their own):\n");
-  bool *own used = calloc(fn->nnodes + 1, sizeof(bool));
+  bool *used = calloc(fn->nnodes + 1, sizeof(bool));
   if (!used)
     return;
   for (uint32_t b = 0; b < fn->nblocks; b++)
@@ -177,7 +176,7 @@ static void print_fn(const struct lendle_tu *ref(_) tu, const struct lendle_fn *
   free(used);
 }
 
-void lendle_dump_ir(const struct lendle_tu *ref(_) tu) {
+void lendle_dump_ir(const struct lendle_tu *tu) {
   printf("types:\n");
   for (uint32_t t = 0; t < tu->ntypes; t++) {
     printf("  ");
@@ -188,7 +187,7 @@ void lendle_dump_ir(const struct lendle_tu *ref(_) tu) {
   }
   printf("records:\n");
   for (uint32_t r = 0; r < tu->nrecords; r++) {
-    const struct lendle_record *ref(_) rec = &tu->records[r];
+    const struct lendle_record *rec = &tu->records[r];
     printf("  %s%s", str(tu, rec->name), rec->has_def ? "" : " (no definition)");
     if (rec->lts.n) {
       printf(" lifetimes(");
@@ -197,7 +196,7 @@ void lendle_dump_ir(const struct lendle_tu *ref(_) tu) {
     }
     printf(" {");
     for (uint32_t i = 0; i < rec->fields.n; i++) {
-      const struct lendle_field *ref(_) f = &tu->fields[rec->fields.v[i]];
+      const struct lendle_field *f = &tu->fields[rec->fields.v[i]];
       printf(" %s: ", str(tu, f->name));
       print_type(tu, f->type);
       printf(";");
@@ -206,7 +205,7 @@ void lendle_dump_ir(const struct lendle_tu *ref(_) tu) {
   }
   printf("signatures:\n");
   for (uint32_t s = 0; s < tu->nsigs; s++) {
-    const struct lendle_sig *ref(_) sig = &tu->sigs[s];
+    const struct lendle_sig *sig = &tu->sigs[s];
     printf("  s%u %s(", s, str(tu, sig->name));
     for (uint32_t i = 0; i < sig->params.n; i++) {
       printf("%s", i ? ", " : "");

@@ -10,14 +10,13 @@
 // checker tracks the stack of open regions through the control flow.
 //
 // The arena itself mutates through a shared reference (interior
-// mutability), so its few lines of pointer arithmetic sit in `unchecked`
-// blocks: the escape hatch, like Rust's `unsafe`.
+// mutability), so its few lines of pointer arithmetic sit in `unsafe`
+// blocks: the escape hatch, like Rust's.
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "lendle.h"
-#pragma lendle checked
 
 struct arena {
   char *own mem;
@@ -25,7 +24,7 @@ struct arena {
 };
 
 static struct arena *own arena_new(size_t cap) {
-  struct arena *own a = malloc(sizeof *a);
+  struct arena *a = malloc(sizeof *a);
   if (!a)
     exit(1);
   a->mem = malloc(cap);
@@ -41,18 +40,18 @@ static void arena_free(struct arena *own a) {
   free(a);
 }
 
-region_mark static size_t arena_mark(const struct arena *ref(_) a) {
+region_mark static size_t arena_mark(const struct arena *a) {
   return a->used;
 }
 
-region_release static void arena_release(const struct arena *ref(_) a, size_t mark) {
-  unchecked {
+region_release static void arena_release(const struct arena *a, size_t mark) {
+  unsafe {
     ((struct arena *)a)->used = mark;
   }
 }
 
 static void *mut(region) arena_alloc(const struct arena *ref(region) a, size_t n) {
-  unchecked {
+  unsafe {
     struct arena *m = (struct arena *)a;
     n = (n + 7) & ~(size_t)7;
     if (m->used + n > m->cap) {
@@ -66,8 +65,8 @@ static void *mut(region) arena_alloc(const struct arena *ref(region) a, size_t n
 }
 
 static char *mut(region) arena_strndup(const struct arena *ref(region) a,
-                                      const char *ref(_) s, size_t n) {
-  char *mut(region) p = arena_alloc(a, n + 1);
+                                      const char *s, size_t n) {
+  char *p = arena_alloc(a, n + 1);
   memcpy(p, s, n);
   p[n] = '\0';
   return p;
@@ -86,7 +85,7 @@ struct lifetimes(r) tokens {
 };
 
 static struct LT(tokens, region) tokenize(const struct arena *ref(region) a,
-                                          const char *ref(_) line) {
+                                          const char *line) {
   size_t n = strlen(line);
   struct LT(tokens, region) ts = {NULL, 0};
   ts.items = arena_alloc(a, (n + 1) * sizeof *ts.items);
@@ -123,11 +122,11 @@ static const char *ref(static) kind_name(enum kind k) {
 }
 
 int main(void) {
-  struct arena *own a = arena_new(1 << 16);
+  struct arena *a = arena_new(1 << 16);
   char line[256];
   size_t lines = 0, total = 0, peak = 0;
 #ifdef BUG_KEEP_TOKEN
-  const char *ref(_) first = NULL;
+  const char *first = NULL;
 #endif
   while (fgets(line, sizeof line, stdin)) {
     size_t m = arena_mark(a); // expect-error(BUG_EARLY_EXIT): region opened here is still open when the function returns // expect-error(BUG_RETURN_IN_REGION): region opened here is still open // expect-error(BUG_FREE_ARENA_EARLY): region opened here is still open

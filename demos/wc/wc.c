@@ -10,18 +10,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include "lendle.h"
-#pragma lendle checked
 
 // Read all of `in` into a NUL-terminated buffer the caller owns.
-static char *own read_all(FILE *mut(_) in, size_t *mut(_) out_len) {
+static char *own read_all(FILE *in, size_t *out_len) {
   size_t cap = 64, len = 0;
-  char *own buf = malloc(cap);
+  char *buf = malloc(cap);
   if (!buf)
     return NULL;
   for (;;) {
     if (cap - len < 2) {
       cap *= 2;
-      char *own bigger = realloc(buf, cap);
+      char *bigger = realloc(buf, cap);
       if (!bigger) {
         perror("realloc");
         exit(1);
@@ -47,7 +46,7 @@ struct counts {
   size_t lines, words, bytes;
 };
 
-static struct counts count(const char *ref(_) text, size_t len) {
+static struct counts count(const char *text, size_t len) {
   struct counts c = {0, 0, len};
   int in_word = 0;
   for (size_t i = 0; i < len; i++) {
@@ -66,7 +65,7 @@ static struct counts count(const char *ref(_) text, size_t len) {
 
 // The longest run of letters in text: a borrow of text, with its length.
 lifetimes(a) static const char *ref(a)
-longest_word(const char *ref(a) text, size_t *mut(_) out_len) {
+longest_word(const char *ref(a) text, size_t *out_len) {
   size_t best = 0, best_len = 0, i = 0;
   while (text[i]) {
     while (text[i] && !isalpha((unsigned char)text[i]))
@@ -89,14 +88,14 @@ longest_word(const char *ref(a) text, size_t *mut(_) out_len) {
 #endif
 }
 
-static void upcase(char *mut(_) s) {
+static void upcase(char *s) {
   for (; *s; s++)
     *s = (char)toupper((unsigned char)*s);
 }
 
 int main(void) {
   size_t len = 0;
-  char *own buf = read_all(stdin, &len);
+  char *buf = read_all(stdin, &len);
   if (!buf) {
     fprintf(stderr, "out of memory\n");
     return 1;
@@ -111,7 +110,7 @@ int main(void) {
   }
 
   size_t wlen;
-  const char *ref(_) w = longest_word(buf, &wlen);
+  const char *w = longest_word(buf, &wlen);
 #ifdef BUG_FREE_WHILE_BORROWED
   free(buf); // expect-error(BUG_FREE_WHILE_BORROWED): cannot free 'buf' because it is borrowed
   printf("longest word: %.*s (%zu letters)\n", (int)wlen, w, wlen);

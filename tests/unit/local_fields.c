@@ -4,7 +4,6 @@
 // diags` passed to helpers by mut went unnoticed.
 #include <stdlib.h>
 #include "lendle.h"
-#pragma lendle checked
 
 struct d { int *own seen; int n; };
 void use(struct d *mut(_) d);

@@ -18,10 +18,10 @@ struct iset {
   int32_t v[];
 };
 
-bool iset_has(const struct iset *ref(_) s, int32_t x);
-bool iset_eq(const struct iset *ref(_) a, const struct iset *ref(_) b);
-uint32_t iset_size(const struct iset *ref(_) s);
-lifetimes(r) const struct iset *ref(r) iset_one(const struct arena *ref(r) A, int32_t x);
+bool iset_has(const struct iset *s, int32_t x);
+bool iset_eq(const struct iset *a, const struct iset *b);
+uint32_t iset_size(const struct iset *s);
+const struct iset *iset_one(const struct arena *A, int32_t x);
 lifetimes(r) const struct iset *ref(r) iset_add(const struct arena *ref(r) A,
                                                const struct iset *ref(r) s, int32_t x);
 lifetimes(r) const struct iset *ref(r) iset_union(const struct arena *ref(r) A,
@@ -34,9 +34,9 @@ struct lifetimes(r) ivec {
   uint32_t n, cap;
 };
 
-lifetimes(r) void ivec_reserve(const struct arena *ref(r) A, struct LT(ivec, r) *mut(_) v,
+lifetimes(r) void ivec_reserve(const struct arena *ref(r) A, struct LT(ivec, r) *v,
                                uint32_t need);
-lifetimes(r) void ivec_push(const struct arena *ref(r) A, struct LT(ivec, r) *mut(_) v,
+lifetimes(r) void ivec_push(const struct arena *ref(r) A, struct LT(ivec, r) *v,
                             int32_t x);
 
 // ---------------------------------------------------------------------------
@@ -58,10 +58,10 @@ enum {
   LT_ELIDED = -3,
 };
 
-static inline bool ann_borrow(const struct ann *ref(_) a) {
+static inline bool ann_borrow(const struct ann *a) {
   return a->is_ptr && (a->kind == LENDLE_PK_REF || a->kind == LENDLE_PK_MUT);
 }
-static inline bool ann_own(const struct ann *ref(_) a) {
+static inline bool ann_own(const struct ann *a) {
   return a->is_ptr && a->kind == LENDLE_PK_OWN;
 }
 
@@ -107,11 +107,11 @@ struct diags {
   int errors;
 };
 
-bool diag_unchecked(const struct diags *ref(_) D, lendle_loc loc);
-bool diag_error(struct diags *mut(_) D, lendle_loc loc, int kind, int nargs,
-                const char *ref(_) a0, const char *ref(_) a1);
-void diag_note(struct diags *mut(_) D, lendle_loc loc, int kind, int nargs,
-               const char *ref(_) a0, const char *ref(_) a1);
+bool diag_unchecked(const struct diags *D, lendle_loc loc);
+bool diag_error(struct diags *D, lendle_loc loc, int kind, int nargs,
+                const char *a0, const char *a1);
+void diag_note(struct diags *D, lendle_loc loc, int kind, int nargs,
+               const char *a0, const char *a1);
 
 // ---------------------------------------------------------------------------
 // The translation unit being checked.
@@ -123,12 +123,12 @@ struct lifetimes(r) tuctx {
   bool debug, profile;
 };
 
-lifetimes(r) struct ann ann_of(const struct LT(tuctx, r) *ref(_) T, lendle_id type);
-lifetimes(r) const char *ref(r) lt_name(const struct LT(tuctx, r) *ref(_) T, lendle_id lt);
+lifetimes(r) struct ann ann_of(const struct LT(tuctx, r) *T, lendle_id type);
+lifetimes(r) const char *ref(r) lt_name(const struct LT(tuctx, r) *T, lendle_id lt);
 
 // Analyse one function body (analyze.c).
-lifetimes(r) void analyze_fn(const struct arena *ref(_) A, const struct LT(tuctx, r) *ref(_) T,
-                             struct diags *mut(_) D, const struct lendle_fn *ref(r) fn);
+lifetimes(r) void analyze_fn(const struct arena *A, const struct LT(tuctx, r) *T,
+                             struct diags *D, const struct lendle_fn *ref(r) fn);
 
 // Profile counters (--profile).
 enum { P_LIVE, P_FIX, P_REPORT, P_JOIN, P_TRANSFER, P_SCOPE, P_DECLS, P_COUNT };

@@ -3,7 +3,6 @@
 // core check itself: a loop that allocates a fresh buffer per iteration.
 #include <stddef.h>
 #include "lendle.h"
-#pragma lendle checked
 
 char *mut(_) advance(char *mut(_) p);
 int *mut(region) get(const int *ref(region) pool);

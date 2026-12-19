@@ -38,11 +38,11 @@ static void prof_print(uint32_t nfns) {
 // ---------------------------------------------------------------------------
 // Diagnostics
 
-bool diag_unchecked(const struct diags *ref(_) D, lendle_loc loc) {
+bool diag_unchecked(const struct diags *D, lendle_loc loc) {
   return loc != 0 && D->quiet[loc];
 }
 
-static void seen_grow(struct diags *mut(_) D) {
+static void seen_grow(struct diags *D) {
   uint32_t ncap = D->cap ? D->cap * 2 : 256;
   uint64_t *own old = D->seen;
   uint32_t ocap = D->cap;
@@ -67,7 +67,7 @@ static void seen_grow(struct diags *mut(_) D) {
 }
 
 // Remember (loc, kind); false if it was already there.
-static bool seen_insert(struct diags *mut(_) D, lendle_loc loc, int kind) {
+static bool seen_insert(struct diags *D, lendle_loc loc, int kind) {
   if ((D->nseen + 1) * 2 > D->cap)
     seen_grow(D);
   uint64_t k = ((uint64_t)loc << 8 | (uint64_t)kind) + 1;
@@ -82,8 +82,8 @@ static bool seen_insert(struct diags *mut(_) D, lendle_loc loc, int kind) {
   return true;
 }
 
-bool diag_error(struct diags *mut(_) D, lendle_loc loc, int kind, int nargs,
-                const char *ref(_) a0, const char *ref(_) a1) {
+bool diag_error(struct diags *D, lendle_loc loc, int kind, int nargs,
+                const char *a0, const char *a1) {
   D->last = false;
   if (diag_unchecked(D, loc))
     return false;
@@ -95,8 +95,8 @@ bool diag_error(struct diags *mut(_) D, lendle_loc loc, int kind, int nargs,
   return true;
 }
 
-void diag_note(struct diags *mut(_) D, lendle_loc loc, int kind, int nargs,
-               const char *ref(_) a0, const char *ref(_) a1) {
+void diag_note(struct diags *D, lendle_loc loc, int kind, int nargs,
+               const char *a0, const char *a1) {
   if (!D->last || loc == 0)
     return;
   D->emit(D->ctx, kind, loc, nargs, a0, a1);
@@ -105,13 +105,13 @@ void diag_note(struct diags *mut(_) D, lendle_loc loc, int kind, int nargs,
 // ---------------------------------------------------------------------------
 // Types and lifetimes
 
-lifetimes(r) struct ann ann_of(const struct LT(tuctx, r) *ref(_) T, lendle_id type) {
+lifetimes(r) struct ann ann_of(const struct LT(tuctx, r) *T, lendle_id type) {
   struct ann a = {0};
   a.lt = LT_NONE;
   a.rec = -1;
   if (type < 0)
     return a;
-  const struct lendle_type *ref(_) t = &T->tu->types[type];
+  const struct lendle_type *t = &T->tu->types[type];
   a.is_ptr = t->is_ptr;
   a.is_array = t->is_array;
   a.fn_ptr = t->fn_ptr;
@@ -125,16 +125,16 @@ lifetimes(r) struct ann ann_of(const struct LT(tuctx, r) *ref(_) T, lendle_id ty
 }
 
 // How a lifetime prints: "_" for elided ones, "?" when elision failed.
-lifetimes(r) const char *ref(r) lt_name(const struct LT(tuctx, r) *ref(_) T, lendle_id lt) {
+lifetimes(r) const char *ref(r) lt_name(const struct LT(tuctx, r) *T, lendle_id lt) {
   if (lt == LT_FAILED)
     return "?";
   if (lt < 0)
     return "_";
-  const char *ref(r) s = T->tu->strs[lt];
+  const char *s = T->tu->strs[lt];
   return s[0] == '_' ? "_" : s;
 }
 
-static lendle_id find_str(const struct lendle_tu *ref(_) tu, const char *ref(_) s) {
+static lendle_id find_str(const struct lendle_tu *tu, const char *s) {
   for (uint32_t i = 0; i < tu->nstrs; i++)
     if (strcmp(tu->strs[i], s) == 0)
       return (lendle_id)i;
@@ -144,7 +144,7 @@ static lendle_id find_str(const struct lendle_tu *ref(_) tu, const char *ref(_) 
 // ---------------------------------------------------------------------------
 // Signatures
 
-static bool name_is(const struct lendle_tu *ref(_) tu, lendle_id name, const char *ref(_) s) {
+static bool name_is(const struct lendle_tu *tu, lendle_id name, const char *s) {
   return name >= 0 && strcmp(tu->strs[name], s) == 0;
 }
 
@@ -152,16 +152,16 @@ static lendle_id elided(uint32_t param, int32_t arg) {
   return LT_ELIDED - (lendle_id)(param * 4096 + (uint32_t)(arg + 1));
 }
 
-static bool lt_input(const struct LT(ivec, _) *ref(_) inputs, lendle_id l) {
+static bool lt_input(const struct LT(ivec, _) *inputs, lendle_id l) {
   for (uint32_t i = 0; i < inputs->n; i++)
     if (inputs->v[i] == l)
       return true;
   return false;
 }
 
-lifetimes(r) static lendle_id resolve_out(const struct LT(tuctx, r) *ref(_) T,
-                                     const struct LT(ivec, r) *ref(_) inputs,
-                                     bool *mut(_) failed, lendle_id l) {
+lifetimes(r) static lendle_id resolve_out(const struct LT(tuctx, r) *T,
+                                     const struct LT(ivec, r) *inputs,
+                                     bool *failed, lendle_id l) {
   if (l != T->s_under)
     return l;
   if (inputs->n == 1)
@@ -171,10 +171,10 @@ lifetimes(r) static lendle_id resolve_out(const struct LT(tuctx, r) *ref(_) T,
 }
 
 lifetimes(r) static void build_sig(const struct arena *ref(r) A,
-                                   const struct LT(tuctx, r) *ref(_) T,
-                                   const struct lendle_sig *ref(_) b,
-                                   struct LT(sig, r) *mut(_) s) {
-  const struct lendle_tu *ref(_) tu = T->tu;
+                                   const struct LT(tuctx, r) *T,
+                                   const struct lendle_sig *b,
+                                   struct LT(sig, r) *s) {
+  const struct lendle_tu *tu = T->tu;
   s->name = b->name;
   s->variadic = b->variadic;
   s->mark = b->mark;
@@ -217,7 +217,7 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
   // files) keep unannotated pointers as they are, and so does main.
   if (!b->system && !b->unsafe_file && !b->is_main) {
     for (uint32_t i = 0; i < s->np; i++) {
-      struct ann *mut(r) a = &s->params[i];
+      struct ann *a = &s->params[i];
       if (a->is_ptr && a->kind == LENDLE_PK_NONE && !a->fn_ptr) {
         a->kind = a->pointee_const ? LENDLE_PK_REF : LENDLE_PK_MUT;
         a->lt = T->s_under;
@@ -242,7 +242,7 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
     s->plt[i] = borrow ? l : LT_NONE;
     if (borrow && l != T->s_static && l != T->s_region && !lt_input(&inputs, l))
       ivec_push(A, &inputs, l);
-    lendle_id *mut(r) args = arena_alloc(A, (a.args.n + 1) * sizeof(lendle_id));
+    lendle_id *args = arena_alloc(A, (a.args.n + 1) * sizeof(lendle_id));
     for (uint32_t j = 0; j < a.args.n; j++) {
       lendle_id x = a.args.v[j];
       if (x == T->s_under)
@@ -274,7 +274,7 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
   }
   bool failed = false;
   s->rlt = ann_borrow(&s->ret) ? resolve_out(T, &inputs, &failed, s->ret.lt) : LT_NONE;
-  lendle_id *mut(r) rargs = arena_alloc(A, (s->ret.args.n + 1) * sizeof(lendle_id));
+  lendle_id *rargs = arena_alloc(A, (s->ret.args.n + 1) * sizeof(lendle_id));
   for (uint32_t j = 0; j < s->ret.args.n; j++)
     rargs[j] = resolve_out(T, &inputs, &failed, s->ret.args.v[j]);
   s->rargs.v = rargs;
@@ -292,7 +292,7 @@ static bool lt_declared(struct lendle_list declared, lendle_id lt) {
   return false;
 }
 
-lifetimes(r) static void check_lt(const struct LT(tuctx, r) *ref(_) T, struct diags *mut(_) D,
+lifetimes(r) static void check_lt(const struct LT(tuctx, r) *T, struct diags *D,
                                   struct lendle_list declared, lendle_id lt, lendle_loc loc) {
   if (lt == LT_NONE || lt == T->s_under || lt == T->s_static || lt == T->s_region)
     return;
@@ -300,8 +300,8 @@ lifetimes(r) static void check_lt(const struct LT(tuctx, r) *ref(_) T, struct di
     diag_error(D, loc, LENDLE_D_UndeclaredLt, 1, T->tu->strs[lt], NULL);
 }
 
-lifetimes(r) static void check_lts(const struct LT(tuctx, r) *ref(_) T, struct diags *mut(_) D,
-                                   struct lendle_list declared, const struct ann *ref(_) a,
+lifetimes(r) static void check_lts(const struct LT(tuctx, r) *T, struct diags *D,
+                                   struct lendle_list declared, const struct ann *a,
                                    lendle_loc loc) {
   check_lt(T, D, declared, a->lt, loc);
   for (uint32_t i = 0; i < a->args.n; i++)
@@ -312,9 +312,9 @@ static bool needs_ann(const struct ann *a) {
   return a->is_ptr && a->kind == LENDLE_PK_NONE && !a->fn_ptr;
 }
 
-lifetimes(r) static void check_decl(const struct LT(tuctx, r) *ref(_) T, struct diags *mut(_) D,
-                                    const struct lendle_decl *ref(_) d) {
-  const struct lendle_tu *ref(_) tu = T->tu;
+lifetimes(r) static void check_decl(const struct LT(tuctx, r) *T, struct diags *D,
+                                    const struct lendle_decl *d) {
+  const struct lendle_tu *tu = T->tu;
   if (d->kind == LENDLE_DECL_FUNC) {
     // Unannotated parameters and results take the defaults (build_sig).
     for (uint32_t i = 0; i < d->nparams; i++) {
@@ -332,9 +332,9 @@ lifetimes(r) static void check_decl(const struct LT(tuctx, r) *ref(_) T, struct 
     else if (s->ret_fail == RET_SEVERAL)
       diag_error(D, d->loc, LENDLE_D_ElideSeveral, 1, tu->strs[d->name], NULL);
   } else if (d->kind == LENDLE_DECL_RECORD) {
-    const struct lendle_record *ref(_) rec = &tu->records[d->rec];
+    const struct lendle_record *rec = &tu->records[d->rec];
     for (uint32_t i = 0; i < rec->fields.n; i++) {
-      const struct lendle_field *ref(_) f = &tu->fields[rec->fields.v[i]];
+      const struct lendle_field *f = &tu->fields[rec->fields.v[i]];
       struct ann a = ann_of(T, f->type);
       if (needs_ann(&a))
         diag_error(D, f->loc, LENDLE_D_NeedAnn, 1, tu->strs[f->name], NULL);
@@ -349,11 +349,11 @@ lifetimes(r) static void check_decl(const struct LT(tuctx, r) *ref(_) T, struct 
 // ---------------------------------------------------------------------------
 // Entry point
 
-int lendle_check(const struct lendle_tu *ref(_) tu, const struct lendle_options *ref(_) opts) {
-  struct arena *own A = arena_new();
+int lendle_check(const struct lendle_tu *tu, const struct lendle_options *opts) {
+  struct arena *A = arena_new();
   // On the heap rather than a local: then the checker makes sure D->seen
   // is freed before D (a local struct passed by mut isn't leak-checked).
-  struct diags *own D = malloc(sizeof *D);
+  struct diags *D = malloc(sizeof *D);
   if (!D) {
     fputs("lendle: out of memory\n", stderr);
     exit(1);
@@ -373,7 +373,7 @@ int lendle_check(const struct lendle_tu *ref(_) tu, const struct lendle_options 
   T.debug = opts->debug;
   T.profile = opts->profile;
   T.sigs = NULL;
-  struct LT(sig, _) *mut(_) sigs = arena_alloc(A, (tu->nsigs + 1) * sizeof(struct LT(sig, _)));
+  struct LT(sig, _) *sigs = arena_alloc(A, (tu->nsigs + 1) * sizeof(struct LT(sig, _)));
   for (uint32_t i = 0; i < tu->nsigs; i++)
     build_sig(A, &T, &tu->sigs[i], &sigs[i]);
   T.sigs = sigs;
@@ -384,7 +384,7 @@ int lendle_check(const struct lendle_tu *ref(_) tu, const struct lendle_options 
   prof_add(P_DECLS, prof_now() - t0);
 
   for (uint32_t i = 0; i < tu->nfns; i++) {
-    const struct lendle_fn *ref(_) fn = &tu->fns[i];
+    const struct lendle_fn *fn = &tu->fns[i];
     if (T.debug)
       fprintf(stderr, "== %s\n", tu->strs[fn->name]);
     analyze_fn(A, &T, D, fn);

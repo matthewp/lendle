@@ -5,7 +5,6 @@
 // for any malloc'd struct, so a forgotten free(D->seen) went unnoticed.
 #include <stdlib.h>
 #include "lendle.h"
-#pragma lendle checked
 
 struct d { int *own seen; int n; };
 void use(struct d *mut(_) d);

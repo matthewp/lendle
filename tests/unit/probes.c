@@ -1,7 +1,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include "lendle.h"
-#pragma lendle checked
 
 struct two { int a, b; };
 

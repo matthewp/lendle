@@ -13,7 +13,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include "lendle.h"
-#pragma lendle checked
 
 struct node {
   long value;
@@ -26,7 +25,7 @@ struct stack {
 };
 
 static struct stack *own stack_new(void) {
-  struct stack *own s = malloc(sizeof *s);
+  struct stack *s = malloc(sizeof *s);
   if (!s) {
     perror("malloc");
     exit(1);
@@ -36,8 +35,8 @@ static struct stack *own stack_new(void) {
   return s;
 }
 
-static void push(struct stack *mut(_) s, long v) {
-  struct node *own n = malloc(sizeof *n);
+static void push(struct stack *s, long v) {
+  struct node *n = malloc(sizeof *n);
   if (!n) {
     perror("malloc");
     exit(1);
@@ -50,7 +49,7 @@ static void push(struct stack *mut(_) s, long v) {
   s->depth++;
 }
 
-static bool pop(struct stack *mut(_) s, long *mut(_) out) {
+static bool pop(struct stack *s, long *out) {
   if (!s->head)
     return false;
   struct node *own n = s->head;
@@ -73,16 +72,16 @@ static bool pop(struct stack *mut(_) s, long *mut(_) out) {
 #endif
 }
 
-static bool peek(const struct stack *ref(_) s, long *mut(_) out) {
+static bool peek(const struct stack *s, long *out) {
   if (!s->head)
     return false;
   *out = s->head->value;
   return true;
 }
 
-static void show(const struct stack *ref(_) s) {
+static void show(const struct stack *s) {
   printf("[%zu]", s->depth);
-  for (const struct node *ref(_) n = s->head; n; n = n->next)
+  for (const struct node *n = s->head; n; n = n->next)
     printf(" %ld", n->value);
   printf("\n");
 }
@@ -102,7 +101,7 @@ static void stack_free(struct stack *own s) {
   free(s);
 }
 
-static int binop(struct stack *mut(_) s, char op) {
+static int binop(struct stack *s, char op) {
   long a, b;
   if (!pop(s, &b) || !pop(s, &a)) {
     fprintf(stderr, "stack underflow at '%c'\n", op);
@@ -124,7 +123,7 @@ static int binop(struct stack *mut(_) s, char op) {
 }
 
 int main(void) {
-  struct stack *own s = stack_new();
+  struct stack *s = stack_new();
   char tok[64];
   while (scanf("%63s", tok) == 1) {
     long v;

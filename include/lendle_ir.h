@@ -264,10 +264,10 @@ struct lendle_options {
 };
 
 // Check a translation unit. Returns the number of errors reported.
-int lendle_check(const struct lendle_tu *ref(_) tu, const struct lendle_options *ref(_) opts);
+int lendle_check(const struct lendle_tu *tu, const struct lendle_options *opts);
 
 // Print the IR (lendle --dump-ir).
-void lendle_dump_ir(const struct lendle_tu *ref(_) tu);
+void lendle_dump_ir(const struct lendle_tu *tu);
 
 #ifdef __cplusplus
 }

@@ -144,3 +144,11 @@ void use_dup(void) {
   char *d = dup_ok("abc");
   puts(d);
 } // expect-error: 'd' leaks
+
+// Returning an owned field through a borrowed struct lends it out: a view,
+// not a transfer.
+struct box {
+  char *own data;
+};
+
+const char *box_view(const struct box *b) { return b->data; }

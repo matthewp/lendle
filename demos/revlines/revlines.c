@@ -12,23 +12,22 @@
 #include <stdlib.h>
 #include <string.h>
 #include "lendle.h"
-#pragma lendle checked
 
 struct lifetimes(a) line {
   const char *ref(a) start;
   size_t len;
 };
 
-static char *own slurp(FILE *mut(_) in) {
+static char *own slurp(FILE *in) {
   size_t cap = 128, len = 0;
-  char *own buf = malloc(cap);
+  char *buf = malloc(cap);
   if (!buf)
     return NULL;
   size_t n;
   while ((n = fread(buf + len, 1, cap - len, in)) > 0) {
     len += n;
     if (len == cap) {
-      char *own bigger = realloc(buf, cap * 2);
+      char *bigger = realloc(buf, cap * 2);
       if (!bigger) {
         perror("realloc");
         exit(1);
@@ -41,31 +40,31 @@ static char *own slurp(FILE *mut(_) in) {
   return buf;
 }
 
-static void tabs_to_spaces(char *mut(_) s) {
+static void tabs_to_spaces(char *s) {
   for (; *s; s++)
     if (*s == '\t')
       *s = ' ';
 }
 
 int main(void) {
-  char *own text = slurp(stdin);
+  char *text = slurp(stdin);
   if (!text)
     return 1;
   tabs_to_spaces(text); // fine: nothing borrows text yet
 
   size_t cap = 4, count = 0;
-  struct LT(line, _) *own lines = malloc(cap * sizeof *lines);
+  struct LT(line, _) *lines = malloc(cap * sizeof *lines);
   if (!lines) {
     free(text);
     return 1;
   }
-  const char *ref(_) p = text;
+  const char *p = text;
   while (*p) {
-    const char *ref(_) nl = strchr(p, '\n');
+    const char *nl = strchr(p, '\n');
     size_t len = nl ? (size_t)(nl - p) : strlen(p);
     if (count == cap) {
       cap *= 2;
-      struct LT(line, _) *own bigger = realloc(lines, cap * sizeof *lines);
+      struct LT(line, _) *bigger = realloc(lines, cap * sizeof *lines);
       if (!bigger) {
         perror("realloc");
         exit(1);
