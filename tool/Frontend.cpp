@@ -140,6 +140,7 @@ static const DiagSpec kDiags[] = {
     {DiagnosticsEngine::Error, "cannot infer what the pointer returned by '%0' points to: it has no pointer parameter to borrow from; write 'own' if the caller must free it, or 'ref(static)'"},
     {DiagnosticsEngine::Error, "cannot infer which parameter the pointer returned by '%0' borrows from: it has several; annotate the return type (own, or ref(a)/mut(a) with lifetimes(a)) or mark the function unsafe"},
     {DiagnosticsEngine::Error, "'%0' returns owned memory, but its return type has no 'own' (an unannotated pointer result is a borrow of its pointer parameter); write 'own' after the '*'"},
+    {DiagnosticsEngine::Error, "field '%0' needs lifetime arguments for 'struct %1', which has lifetime parameters: write LT(%1, a) with lifetimes(a) on the containing struct"},
     {DiagnosticsEngine::Error, "lendle gave up on '%0': its dataflow did not settle within the iteration limit, so it is not fully checked"},
     {DiagnosticsEngine::Note, "moved here"},
     {DiagnosticsEngine::Note, "freed here"},

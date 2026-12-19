@@ -348,6 +348,12 @@ lifetimes(r) static void check_decl(const struct LT(tuctx, r) *T, struct diags *
         diag_error(D, f->loc, LENDLE_D_NeedAnn, 1, tu->strs[f->name], NULL);
       if (ann_borrow(&a) && a.lt == T->s_under)
         diag_error(D, f->loc, LENDLE_D_UndeclaredLt, 1, "_", NULL);
+      for (uint32_t j = 0; j < a.args.n; j++)
+        if (a.args.v[j] == T->s_under) {
+          diag_error(D, f->loc, LENDLE_D_FieldLtArgs, 2, tu->strs[f->name],
+                     tu->strs[tu->records[a.rec].name]);
+          break;
+        }
       check_lts(T, D, rec->lts, &a, f->loc);
     }
   }

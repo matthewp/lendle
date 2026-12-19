@@ -10,7 +10,7 @@ struct lifetimes(a) holder {
 };
 
 // (a) store a short-lived borrow into the caller's struct
-void keep(struct holder *h, const char *s) { h->p = s; } // known-gap: stored borrow has lifetime
+void keep(struct holder *h, const char *s) { h->p = s; } // expect-error: stored borrow has lifetime
 
 void caller(void) {
   struct holder h = {NULL};
@@ -22,7 +22,7 @@ void caller(void) {
 }
 
 // (b) by value: the result is said to borrow 'other', but returns v.p
-const char *pick(struct holder v, const char *other) { // known-gap: cannot infer which parameter the pointer returned by 'pick' borrows from
+const char *pick(struct holder v, const char *other) { // expect-error: cannot infer which parameter the pointer returned by 'pick' borrows from
   (void)other;
   return v.p;
 }
@@ -47,6 +47,6 @@ void caller3(void) {
   {
     char tmp[8] = "hi";
     h = make(tmp);
-  } // known-gap: 'tmp' does not live long enough
+  } // expect-error: 'tmp' does not live long enough
   puts(h.p);
 }

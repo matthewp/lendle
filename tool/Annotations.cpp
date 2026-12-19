@@ -96,6 +96,15 @@ QualType pointeeOf(QualType T) {
   return QualType();
 }
 
+// A struct with lifetime parameters named without LT(...) takes '_' for
+// each, as in Rust's elision (struct holder == struct LT(holder, _)):
+// fresh lifetimes in a signature, inferred in a function body, and an
+// error in a struct field.
+static void elideArgs(Ann &r) {
+  if (r.rec && r.args.empty())
+    r.args.assign(declLifetimes(r.rec).size(), "_");
+}
+
 Ann readAnn(QualType T) {
   Ann r;
   if (T.isNull())
@@ -122,11 +131,13 @@ Ann readAnn(QualType T) {
         applyPtrAttrs(pattrs, r.innerKind, dummy);
       }
       r.rec = inner->getAsRecordDecl();
+      elideArgs(r);
     }
     return r;
   }
   applyArgs(attrs, r.args);
   r.rec = T->getAsRecordDecl();
+  elideArgs(r);
   return r;
 }
 

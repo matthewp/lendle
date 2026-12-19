@@ -245,7 +245,7 @@ enum lendle_diag_kind {
   LENDLE_D_RegionMismatch, LENDLE_D_RegionOpenAtReturn,
   // declarations
   LENDLE_D_NeedAnn, LENDLE_D_UndeclaredLt, LENDLE_D_ElideFail, LENDLE_D_ElideNoInput,
-  LENDLE_D_ElideSeveral, LENDLE_D_ReturnOwnNeedsOwn,
+  LENDLE_D_ElideSeveral, LENDLE_D_ReturnOwnNeedsOwn, LENDLE_D_FieldLtArgs,
   // limits
   LENDLE_D_GaveUp,
   // notes
