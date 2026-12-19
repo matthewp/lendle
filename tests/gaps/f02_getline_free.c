@@ -13,5 +13,5 @@ void cat(FILE *f) {
   size_t cap = 0;
   while (getline(&line, &cap, f) > 0)
     fputs(line, stdout);
-  free(line); // error: cannot store a borrowed pointer in owned 'parameter of free' // known-fp: cannot store a borrowed pointer in owned 'parameter of free'
+  free(line); // error: cannot store a borrowed pointer in owned 'parameter of free'
 }

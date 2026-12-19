@@ -204,10 +204,18 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
       s->builtin = B_FREE;
     else if (name_is(tu, n, "realloc") || name_is(tu, n, "reallocarray"))
       s->builtin = B_REALLOC;
+    else if (name_is(tu, n, "getline") || name_is(tu, n, "getdelim") ||
+             name_is(tu, n, "asprintf") || name_is(tu, n, "vasprintf") ||
+             name_is(tu, n, "posix_memalign"))
+      s->builtin = B_OUTOWN;
     if (s->builtin == B_ALLOC || s->builtin == B_OWNRET || s->builtin == B_REALLOC)
       s->ret.kind = LENDLE_PK_OWN;
     if ((s->builtin == B_FREE || s->builtin == B_REALLOC) && s->np > 0)
       s->params[0].kind = LENDLE_PK_OWN;
+    // *lineptr (*strp, *memptr) is an owned pointer the callee may free,
+    // replace or allocate: as if declared char *own *lineptr
+    if (s->builtin == B_OUTOWN && s->np > 0)
+      s->params[0].inner_kind = LENDLE_PK_OWN;
   }
 
   // Defaults for checked code: an unannotated pointer parameter is a

@@ -68,7 +68,7 @@ static inline bool ann_own(const struct ann *a) {
 // ---------------------------------------------------------------------------
 // Function signatures, resolved: builtins and lifetime elision applied.
 
-enum builtin { B_NONE, B_ALLOC, B_OWNRET, B_FREE, B_REALLOC };
+enum builtin { B_NONE, B_ALLOC, B_OWNRET, B_FREE, B_REALLOC, B_OUTOWN };
 
 // A list of lifetime names the core made up (resolved elisions).
 struct lifetimes(r) idlist {

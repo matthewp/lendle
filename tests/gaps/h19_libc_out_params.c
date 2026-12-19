@@ -13,7 +13,7 @@ long parse_then_free(void) {
     return 0;
   char *end = NULL;
   long v = strtol(buf, &end, 10);
-  free(buf); // known-gap: cannot free 'buf' because it is borrowed
+  free(buf); // expect-error: cannot free 'buf' because it is borrowed
   return v + *end; // use after free
 }
 
@@ -23,4 +23,4 @@ void first_line(FILE *f) {
   size_t cap = 0;
   if (getline(&line, &cap, f) > 0)
     fputs(line, stdout);
-} // line leaks // known-gap: 'line' leaks
+} // line leaks // expect-error: 'line' leaks

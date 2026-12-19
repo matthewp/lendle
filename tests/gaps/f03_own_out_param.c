@@ -14,13 +14,13 @@ struct outer {
 };
 
 void make(char *own *out) {
-  *out = strdup("x"); // error: assigning to '*out' leaks the owned pointer it held // known-fp: assigning to '*out' leaks the owned pointer it held
+  *out = strdup("x"); // error: assigning to '*out' leaks the owned pointer it held
 }
 
 struct outer *own outer_new(void) {
   struct outer *o = malloc(sizeof *o);
   if (!o)
     exit(1);
-  o->in.data = strdup("x"); // error: assigning to 'o->in.data' leaks ... // known-fp: assigning to 'o->in.data' leaks the owned pointer it held
+  o->in.data = strdup("x"); // error: assigning to 'o->in.data' leaks ...
   return o;
 }

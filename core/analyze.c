@@ -740,6 +740,14 @@ struct owninfo {
   lendle_loc where;
 };
 
+// Projections k.. of P are all field steps.
+lifetimes(r) static bool fields_only(const struct LT(fa, r) *F, int32_t p, uint32_t k) {
+  for (uint32_t j = k; j < p_depth(F, p); j++)
+    if (p_proj(F, p, j) != PK_FIELD)
+      return false;
+  return true;
+}
+
 // Ownership state of P (defaults if the state says nothing).
 lifetimes(r) static struct owninfo lookup_own(struct LT(fa, r) *F,
                                               const struct LT(state, r) *S, int32_t p) {
@@ -755,9 +763,11 @@ lifetimes(r) static struct owninfo lookup_own(struct LT(fa, r) *F,
   uint32_t n = p_depth(F, p);
   if (n == 0)
     o.bits = UNKNOWN;
-  else if (n == 2 && p_proj(F, p, 0) == PK_DEREF && p_proj(F, p, 1) == PK_FIELD &&
+  else if (n >= 2 && p_proj(F, p, 0) == PK_DEREF && fields_only(F, p, 1) &&
            ivec_has_sorted(&S->fresh, p_root(F, p)))
-    o.bits = UNINIT;
+    o.bits = UNINIT; // a field (or a nested member's field) of fresh malloc'd memory
+  else if (n == 1 && is_param(F, p_root(F, p)))
+    o.bits = UNKNOWN; // *out of a T *own *out parameter: may hold a value or not
   else if (p_has_deref(F, p))
     o.bits = INIT;
   else
@@ -2277,6 +2287,20 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
       if (known)
         for (uint32_t j = 0; j < sig->pargs[i].n; j++)
           lt_union(A, &byLt, sig->pargs[i].v[j], v.inner);
+      // &p passed for a T *own * parameter (getline's lineptr, an out
+      // parameter): the callee may free or replace *p and leaves it owning
+      // a value, so p must be valid before and is owned afterwards.
+      if (pa.inner_kind == LENDLE_PK_OWN && v.has_addr) {
+        int32_t q = v.addr;
+        struct ann qa = place_ann(F, q);
+        if (ann_own(&qa) && !qa.is_array) {
+          own_use(F, S, q, aloc, true, false);
+          erase_sub(F, S, q);
+          set_own(F, S, q, INIT, aloc);
+          set_own_aliases(F, S, q, INIT, aloc);
+          continue;
+        }
+      }
       // a mut borrow lets the callee rewrite owned fields of the pointee
       if (mutDest) {
         int32_t q = -1;
@@ -2307,6 +2331,27 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
     if (v.own_temp && F->reporting)
       err(F, aloc, LENDLE_D_OwnTempBorrowed, 1, callee_name(F, v.callee, ""), NULL);
   }
+
+  // A trusted callee (libc) given &p for a T ** parameter may store in p a
+  // pointer into its other arguments (strtol's end, strtok_r's saveptr).
+  if (n->sig >= 0 && !sig->builtin && (F->tu->sigs[n->sig].system || F->tu->sigs[n->sig].unsafe_file) &&
+      !F->tu->sigs[n->sig].annotated)
+    for (uint32_t i = 0; i < na; i++) {
+      int32_t arg = n->list.v[2 * i];
+      lendle_id t = nodes[arg].type;
+      if (!av[i].has_addr || t < 0 || F->tu->types[t].pointee < 0 ||
+          !F->tu->types[F->tu->types[t].pointee].is_ptr)
+        continue;
+      int32_t q = av[i].addr;
+      struct ann qa = place_ann(F, q);
+      if (!ann_borrow(&qa) || qa.is_array)
+        continue;
+      const struct iset *ls = NULL;
+      for (uint32_t j = 0; j < na; j++)
+        if (j != i)
+          ls = iset_union(A, ls, iset_union(A, argLoans[j], av[j].outer));
+      vm_union(A, p_depth(F, q) == 0 ? &S->outer : &S->inner, p_root(F, q), ls);
+    }
 
   // two arguments of one call that conflict
   if (F->reporting)
@@ -3195,6 +3240,20 @@ lifetimes(r) static void infer_vars(struct LT(fa, r) *F) {
                nodes[n->a].kind == LENDLE_N_VAR && nodes[n->a].var >= 0) {
       if (owned_source(F, n->b))
         owned[nodes[n->a].var] = true;
+    } else if (n->kind == LENDLE_N_CALL && n->sig >= 0) {
+      // getline(&line, ...): line holds what the callee allocates
+      const struct LT(sig, r) *sg = &F->sigs[n->sig];
+      for (uint32_t k = 0; k < n->list.n / 2 && k < sg->np; k++) {
+        if (!sg->params[k].is_ptr || sg->params[k].inner_kind != LENDLE_PK_OWN)
+          continue;
+        int32_t e = n->list.v[2 * k];
+        while (e >= 0 && (nodes[e].kind == LENDLE_N_ICAST || nodes[e].kind == LENDLE_N_ECAST ||
+                          nodes[e].kind == LENDLE_N_FULL))
+          e = nodes[e].a;
+        if (e >= 0 && nodes[e].kind == LENDLE_N_UNARY && nodes[e].op == LENDLE_U_ADDR &&
+            nodes[nodes[e].a].kind == LENDLE_N_VAR && nodes[nodes[e].a].var >= 0)
+          owned[nodes[nodes[e].a].var] = true;
+      }
     }
   }
   bool *inferred = arena_zalloc(F->A, fn->nvars + 1);
