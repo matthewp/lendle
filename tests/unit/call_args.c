@@ -64,3 +64,27 @@ void drop_deep(struct pair *own p) {
   free(p->b.data);
   free(p);
 }
+
+// a borrow carried inside an argument conflicts like a direct one
+struct lifetimes(a) view {
+  const char *ref(a) p;
+  size_t n;
+};
+struct view view_of(const struct box *b) { return (struct view){b->data, 1}; }
+void box_append(struct box *b, struct view v);
+void box_append_p(struct box *b, const struct view *v);
+
+void append_self(struct box *b) {
+  struct view v = view_of(b);
+  box_append(b, v); // expect-error: cannot borrow '*b' as mutable because another argument of the same call borrows it
+}
+
+void append_self_p(struct box *b) {
+  struct view v = view_of(b);
+  box_append_p(b, &v); // expect-error: cannot borrow '*b' as mutable because another argument of the same call borrows it
+}
+
+void append_other(struct box *b, const struct box *c) {
+  struct view v = view_of(c);
+  box_append(b, v);
+}

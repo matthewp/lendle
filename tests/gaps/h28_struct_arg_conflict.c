@@ -37,22 +37,22 @@ void sb_append(struct sb *b, const char *s) { sb_append_strp(b, &s); }
 // (a) a view of b, passed by value together with b
 void append_self(struct sb *b) {
   struct LT(view, _) v = sb_view(b);
-  sb_append_view(b, v); // known-gap: cannot borrow '*b' as mutable because another argument of the same call borrows it
+  sb_append_view(b, v); // expect-error: cannot borrow '*b' as mutable because another argument of the same call borrows it
 }
 
 // (b) the same, nested in one expression
-void append_self_nested(struct sb *b) { sb_append_view(b, sb_view(b)); } // known-gap: cannot borrow '*b' as mutable because another argument of the same call borrows it
+void append_self_nested(struct sb *b) { sb_append_view(b, sb_view(b)); } // expect-error: cannot borrow '*b' as mutable because another argument of the same call borrows it
 
 // (c) the view passed by pointer
 void append_self_ptr(struct sb *b) {
   struct LT(view, _) v = sb_view(b);
-  sb_append_viewp(b, &v); // known-gap: cannot borrow '*b' as mutable because another argument of the same call borrows it
+  sb_append_viewp(b, &v); // expect-error: cannot borrow '*b' as mutable because another argument of the same call borrows it
 }
 
 // (d) a pointer to a pointer into b
 void append_self_pp(struct sb *b) {
   const char *s = b->data;
-  sb_append_strp(b, &s); // known-gap: cannot borrow '*b' as mutable because another argument of the same call borrows it
+  sb_append_strp(b, &s); // expect-error: cannot borrow '*b' as mutable because another argument of the same call borrows it
 }
 
 // for comparison, the plain pointer is rejected (BUG_PLAIN):

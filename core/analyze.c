@@ -2482,14 +2482,17 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
         for (uint32_t j = 0; j < na; j++) {
           if (j == i)
             continue;
+          // what the argument carries inside (a struct value's borrowed
+          // fields, what *pp points to) counts too
           const struct iset *other = iset_union(A, argLoans[j], av[j].outer);
+          other = iset_union(A, other, av[j].inner);
           bool hit = false;
           for (uint32_t k = 0; k < iset_size(other); k++) {
             struct loan M = F->loans[other->v[k]];
             if (M.place >= 0 && overlap(F, M.place, L.place) &&
                 !through_ref(F, M.place, p_depth(F, M.place))) {
               if (err(F, (lendle_loc)n->list.v[2 * j + 1],
-                      createdMut[j] ? LENDLE_D_ArgMutTwice : LENDLE_D_ArgMutShared, 1,
+                      createdMut[j] && M.mut ? LENDLE_D_ArgMutTwice : LENDLE_D_ArgMutShared, 1,
                       place_name(F, L.place), NULL))
                 note(F, L.loc, LENDLE_N_BorrowHere, 1, place_name(F, L.place));
               hit = true;
