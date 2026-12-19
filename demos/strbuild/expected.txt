@@ -1,0 +1,4 @@
+ 1: Hello |apples
+ 2: Hello apples, |pears
+ 3: Hello apples, pears and |plums
+Hello apples, pears and plums!
