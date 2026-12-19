@@ -562,7 +562,7 @@ static FnSig buildSig(const FunctionDecl *FD) {
 
 using LiveSet = std::map<const VarDecl *, const Stmt *>;
 
-enum Acc { A_Read, A_Write, A_Move, A_Free, A_Dead, A_BorrowShared, A_BorrowMut };
+enum Acc { A_Read, A_ReadShallow, A_Write, A_Move, A_Free, A_Dead, A_BorrowShared, A_BorrowMut };
 
 class FunctionAnalyzer {
   ASTContext &Ctx;
@@ -893,9 +893,14 @@ private:
         continue;
       if (a == A_Dead && L.place.hasDeref())
         continue;
+      // Reading a pointer just to go through it: the access to what it
+      // points to is checked by the consumer.
+      if (a == A_ReadShallow && L.place.proj.size() > P.proj.size())
+        continue;
       DiagKind k;
       switch (a) {
       case A_Read:
+      case A_ReadShallow:
         if (!L.mut)
           continue;
         k = D_UseWhileMut;
@@ -1293,6 +1298,18 @@ private:
     return false;
   }
 
+  // The value is only used as the base of *p, p->f or p[i].
+  bool isDerefBase(const Expr *E) {
+    const Stmt *P = PM->getParentIgnoreParens(const_cast<Expr *>(E));
+    if (auto *UO = dyn_cast_or_null<UnaryOperator>(P))
+      return UO->getOpcode() == UO_Deref;
+    if (auto *ME = dyn_cast_or_null<MemberExpr>(P))
+      return ME->isArrow();
+    if (auto *AS = dyn_cast_or_null<ArraySubscriptExpr>(P))
+      return AS->getBase()->IgnoreParens() == E;
+    return false;
+  }
+
   AbsVal readPlace(const ImplicitCastExpr *IC, State &S) {
     AbsVal v;
     const Expr *sub = IC->getSubExpr();
@@ -1313,7 +1330,7 @@ private:
       return v;
     }
     ownUse(S, P, IC, true, isFreeArg(IC));
-    access(S, P, A_Read, IC);
+    access(S, P, isDerefBase(IC) ? A_ReadShallow : A_Read, IC);
     v.hasPlace = true;
     v.place = P;
     if (a.isOwn()) {
