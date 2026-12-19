@@ -2055,7 +2055,7 @@ private:
       State S = inOf(B, &mismatch);
       if (!S.reached)
         continue;
-      if (mismatch) {
+      if (mismatch && B != &cfg->getExit()) {
         SourceLocation L;
         for (const CFGElement &El : *B)
           if (auto CS = El.getAs<CFGStmt>()) {

@@ -1,0 +1,4 @@
+1: name(x) op(=) num(3) op(*) op(() name(y) op(+) num(42) op())
+2: name(print) op(() name(total_count) op(/) num(7) op())
+3: name(if) name(a) op(<) name(b) name(then) name(c)
+21 tokens, peak arena use 440 bytes
