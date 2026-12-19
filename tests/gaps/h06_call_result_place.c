@@ -30,7 +30,7 @@ const struct sb *cself(const struct sb *b) { return b; }
 void addr_of_field(void) {
   struct sb *b = sb_new("x");
   size_t *n = &self(b)->len;
-  sb_free(b); // known-gap: cannot move out of 'b' because it is borrowed
+  sb_free(b); // expect-error: cannot move out of 'b' because it is borrowed
   *n = 3; // write after free
 }
 
@@ -38,7 +38,7 @@ void addr_of_field(void) {
 void field_value(void) {
   struct sb *b = sb_new("x");
   const char *d = cself(b)->data;
-  sb_free(b); // known-gap: cannot move out of 'b' because it is borrowed
+  sb_free(b); // expect-error: cannot move out of 'b' because it is borrowed
   puts(d); // use after free
 }
 
@@ -49,6 +49,6 @@ void elem_addr(void) {
   if (!buf)
     return;
   char *c = &skip(buf)[1];
-  free(buf); // known-gap: cannot free 'buf' because it is borrowed
+  free(buf); // expect-error: cannot free 'buf' because it is borrowed
   *c = 'x'; // write after free
 }

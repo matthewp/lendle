@@ -986,6 +986,12 @@ lifetimes(r) static struct LT(absval, r) val(const struct LT(fa, r) *F, int32_t 
   return v;
 }
 
+// A field, element or dereference (storage, when it is a place).
+static bool storage_node(const struct lendle_node *n) {
+  return n->kind == LENDLE_N_MEMBER || n->kind == LENDLE_N_INDEX ||
+         (n->kind == LENDLE_N_UNARY && n->op == LENDLE_U_DEREF);
+}
+
 lifetimes(r) static int32_t place_of_ptr(struct LT(fa, r) *F, int32_t e, bool *arr);
 
 // The place an lvalue expression denotes, -1 if none.
@@ -2088,6 +2094,12 @@ lifetimes(r) static struct LT(absval, r) read_place(struct LT(fa, r) *F,
     struct LT(absval, r) b = val(F, sub);
     v.k = ann_own(&a) ? V_OWN : ann_borrow(&a) ? V_BORROW : a.is_ptr ? V_RAW : V_SCALAR;
     v.outer = b.inner;
+    // an owned or unannotated pointer read out of temporary storage
+    // points into what the storage's base borrows (cself(b)->data)
+    if (a.is_ptr && !ann_borrow(&a) && storage_node(&nodes[sub]))
+      v.outer = iset_union(F->A, v.outer, b.outer);
+    if (!a.is_ptr && a.rec < 0 && !a.is_array)
+      v.outer = NULL;
     return v;
   }
   bool free_arg = n->free_sig >= 0 && (F->sigs[n->free_sig].builtin == B_FREE ||
@@ -2615,6 +2627,22 @@ lifetimes(r) static void own_arith(struct LT(fa, r) *F, int32_t p, lendle_loc lo
     err(F, loc, LENDLE_D_OwnArith, 1, place_name(F, p), NULL);
 }
 
+// The storage named by a field, element or dereference that isn't a
+// place (it is reached through a call result or another temporary, as in
+// get(x)->f, &at(v, i)->f, f(x)[i]): its address borrows what the base
+// pointer borrows (outer), and what it holds carries the base's inner
+// loans. A struct value base (f(x).f) carries both.
+lifetimes(r) static struct LT(absval, r) temp_storage(struct LT(fa, r) *F, int32_t e) {
+  const struct lendle_node *n = &F->nodes[e];
+  struct LT(absval, r) b = val(F, n->a);
+  struct LT(absval, r) v = av_unknown();
+  v.outer = b.outer;
+  v.inner = b.inner;
+  if (n->kind == LENDLE_N_MEMBER && n->op == 0)
+    v.inner = iset_union(F->A, v.inner, b.outer);
+  return v;
+}
+
 lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
                               int32_t e) {
   const struct lendle_node *nodes = F->nodes;
@@ -2680,6 +2708,11 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
         if (p_depth(F, p) == 0)
           v.inner = iset_union(A, v.inner, vm_get(&S->outer, root));
         v.inner_owner = root;
+      } else if (storage_node(&nodes[n->a])) {
+        struct LT(absval, r) t = val(F, n->a);
+        v.k = V_BORROW;
+        v.outer = t.outer;
+        v.inner = t.inner;
       }
     } else if (n->op == LENDLE_U_INCDEC) {
       int32_t p = place_of(F, n->a);
@@ -2695,7 +2728,14 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
       v.k = V_SCALAR;
     } else if (n->op != LENDLE_U_DEREF) {
       v.k = V_SCALAR;
+    } else if (place_of(F, e) < 0) {
+      v = temp_storage(F, e);
     }
+    break;
+  case LENDLE_N_MEMBER:
+  case LENDLE_N_INDEX:
+    if (place_of(F, e) < 0)
+      v = temp_storage(F, e);
     break;
   case LENDLE_N_BINARY:
     if (n->op == LENDLE_B_ASSIGN) {
