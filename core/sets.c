@@ -4,7 +4,6 @@
 #include "core.h"
 
 
-uint32_t iset_size(const struct iset *s) { return s ? s->n : 0; }
 
 bool iset_has(const struct iset *s, int32_t x) {
   if (!s)

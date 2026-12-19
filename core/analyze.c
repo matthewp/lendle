@@ -50,6 +50,7 @@ struct place {
   uint16_t depth;
   uint8_t pk;
   bool has_deref;
+  bool has_child; // some place extends it (else nothing is below it)
 };
 
 struct loan {
@@ -151,6 +152,7 @@ struct lifetimes(r) fa {
 
   struct loan *mut(r) loans;
   struct lkey *mut(r) lkeys;
+  int32_t *mut(r) lroot; // by loan: the variable its place derefs through, else -1
   uint32_t nloans, cloans;
   int32_t *mut(r) lhash;
   uint32_t lhcap;
@@ -159,6 +161,10 @@ struct lifetimes(r) fa {
   struct LT(ivec, r) region_locs;
 
   uint8_t *mut(r) deref_loans; // by var: a loan's place derefs through it
+  // by var v: the variables whose loan sets may hold a loan through v (so
+  // reassigning v only revisits those), or all of them (holders_all)
+  struct LT(ivec, r) *mut(r) holders;
+  uint8_t *mut(r) holders_all;
   uint8_t *mut(r) rec_owns;    // by record: 0 not known yet, 1 no owned fields, 2 some
 
   struct LT(absval, r) *mut(r) vals; // by node
@@ -288,6 +294,8 @@ lifetimes(r) static int32_t place_child(struct LT(fa, r) *F, int32_t p, uint8_t 
   c.depth = (uint16_t)(F->places[p].depth + 1);
   c.pk = pk;
   c.has_deref = F->places[p].has_deref || pk == PK_DEREF;
+  c.has_child = false;
+  F->places[p].has_child = true;
   if (pk == PK_FIELD)
     c.type = F->tu->fields[field].type;
   else {
@@ -456,17 +464,21 @@ lifetimes(r) static int32_t loan_get(struct LT(fa, r) *F, struct lkey key,
     uint32_t cap = F->cloans * 2 + 16;
     struct loan *nl = arena_alloc(F->A, cap * sizeof(struct loan));
     struct lkey *nk = arena_alloc(F->A, cap * sizeof(struct lkey));
+    int32_t *nr = arena_alloc(F->A, cap * sizeof(int32_t));
     if (F->nloans) {
       memcpy(nl, F->loans, F->nloans * sizeof(struct loan));
       memcpy(nk, F->lkeys, F->nloans * sizeof(struct lkey));
+      memcpy(nr, F->lroot, F->nloans * sizeof(int32_t));
     }
     F->loans = nl;
     F->lkeys = nk;
+    F->lroot = nr;
     F->cloans = cap;
   }
   int32_t id = (int32_t)F->nloans++;
   F->loans[id] = make;
   F->lkeys[id] = key;
+  F->lroot[id] = make.place >= 0 && F->places[make.place].has_deref ? F->places[make.place].root : -1;
   F->lhash[j] = id;
   return id;
 }
@@ -600,6 +612,38 @@ lifetimes(r) static void vm_drop_empty(struct LT(vmap, r) *m) {
     if (iset_size(m->v[i].s))
       m->v[k++] = m->v[i];
   m->n = k;
+}
+
+// Variable d's loan set gets loans s: remember d as a holder of loans
+// through other variables.
+lifetimes(r) static void note_holders(struct LT(fa, r) *F, int32_t d, const struct iset *s) {
+  const struct arena *A = F->A;
+  for (uint32_t i = 0; i < iset_size(s); i++) {
+    int32_t v = F->lroot[s->v[i]];
+    if (v < 0 || F->holders_all[v])
+      continue;
+    bool seen = false;
+    for (uint32_t k = 0; k < F->holders[v].n && !seen; k++)
+      seen = F->holders[v].v[k] == d;
+    if (seen)
+      continue;
+    if (F->holders[v].n >= 64)
+      F->holders_all[v] = 1;
+    else
+      ivec_push(A, &F->holders[v], d);
+  }
+}
+
+// vm_set / vm_union on a loan map (outer, inner).
+lifetimes(r) static void lset(struct LT(fa, r) *F, struct LT(vmap, r) *m, int32_t var,
+                              const struct iset *ref(r) s) {
+  note_holders(F, var, s);
+  vm_set(F->A, m, var, s);
+}
+lifetimes(r) static void lunion(struct LT(fa, r) *F, struct LT(vmap, r) *m, int32_t var,
+                                const struct iset *ref(r) s) {
+  note_holders(F, var, s);
+  vm_union(F->A, m, var, s);
 }
 
 static bool ivec_has_sorted(const struct LT(ivec, _) *v, int32_t x) {
@@ -794,6 +838,8 @@ lifetimes(r) static void set_own(struct LT(fa, r) *F, struct LT(state, r) *S,
 // Forget the ownership states of places below P.
 lifetimes(r) static void erase_sub(struct LT(fa, r) *F, struct LT(state, r) *S,
                                    int32_t p) {
+  if (!F->places[p].has_child)
+    return;
   uint32_t k = 0, dp = p_depth(F, p);
   for (uint32_t i = 0; i < S->owned.n; i++) {
     int32_t q = ord_place(F, S->owned.v[i].ord);
@@ -842,6 +888,8 @@ lifetimes(r) static bool own_dead(struct LT(fa, r) *F, const struct LT(state, r)
 // lending a struct with a dead field is an error (BorrowPartial), and the
 // callee isn't taken to have repaired it.
 lifetimes(r) static void erase_live(struct LT(fa, r) *F, struct LT(state, r) *S, int32_t p) {
+  if (!F->places[p].has_child)
+    return;
   uint32_t k = 0, dp = p_depth(F, p);
   for (uint32_t i = 0; i < S->owned.n; i++) {
     int32_t q = ord_place(F, S->owned.v[i].ord);
@@ -2108,19 +2156,16 @@ lifetimes(r) static void check_store_escape(struct LT(fa, r) *F, int32_t p,
 lifetimes(r) static const struct iset *ref(r) kill_through(const struct LT(fa, r) *F,
                                                            const struct iset *ref(r) s, int32_t v) {
   uint32_t n = iset_size(s), keep = 0;
-  for (uint32_t i = 0; i < n; i++) {
-    struct loan L = F->loans[s->v[i]];
-    if (!(L.place >= 0 && F->places[L.place].root == v && F->places[L.place].has_deref))
+  const int32_t *lroot = F->lroot;
+  for (uint32_t i = 0; i < n; i++)
+    if (lroot[s->v[i]] != v)
       keep++;
-  }
   if (keep == n)
     return s;
   const struct iset *r = NULL;
-  for (uint32_t i = 0; i < n; i++) {
-    struct loan L = F->loans[s->v[i]];
-    if (!(L.place >= 0 && F->places[L.place].root == v && F->places[L.place].has_deref))
+  for (uint32_t i = 0; i < n; i++)
+    if (lroot[s->v[i]] != v)
       r = iset_add(F->A, r, s->v[i]);
-  }
   return r;
 }
 
@@ -2133,8 +2178,17 @@ lifetimes(r) static void kill_loans_through(struct LT(fa, r) *F,
   struct LT(vmap, r) *mut(_) maps[2] = {&S->outer, &S->inner};
   for (int m = 0; m < 2; m++) {
     struct LT(vmap, r) *vm = maps[m];
-    for (uint32_t i = 0; i < vm->n; i++)
-      vm->v[i].s = kill_through(F, vm->v[i].s, v);
+    if (F->holders_all[v]) {
+      for (uint32_t i = 0; i < vm->n; i++)
+        vm->v[i].s = kill_through(F, vm->v[i].s, v);
+      continue;
+    }
+    for (uint32_t k = 0; k < F->holders[v].n; k++) {
+      int32_t d = F->holders[v].v[k];
+      const struct iset *ls = vm_get(vm, d);
+      if (iset_size(ls))
+        vm_set(F->A, vm, d, kill_through(F, ls, v));
+    }
   }
 }
 
@@ -2186,8 +2240,8 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
       outer = kill_through(F, outer, root);
       inner = kill_through(F, inner, root);
     }
-    vm_set(F->A, &S->outer, root, outer);
-    vm_set(F->A, &S->inner, root, inner);
+    lset(F, &S->outer, root, outer);
+    lset(F, &S->inner, root, inner);
     vm_set(F->A, &S->marks, root, v->marks);
     if (is_borrow_var(F, root)) {
       // a borrow pointed elsewhere: what was known about the fields it
@@ -2199,8 +2253,8 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
         vm_set(F->A, &S->alias, root, alias_targets(F, S, v, root));
     }
   } else {
-    vm_union(F->A, &S->inner, root, outer);
-    vm_union(F->A, &S->inner, root, v->inner);
+    lunion(F, &S->inner, root, outer);
+    lunion(F, &S->inner, root, v->inner);
     // a borrow stored through a local alias lives in what it points to
     const struct iset *as = aliases(F, S, p);
     for (uint32_t i = 0; i < iset_size(as); i++) {
@@ -2208,8 +2262,8 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
       if (t == ALIAS_UNKNOWN)
         continue;
       bool top = p_depth(F, t) == 0;
-      vm_union(F->A, top ? &S->outer : &S->inner, p_root(F, t), outer);
-      vm_union(F->A, &S->inner, p_root(F, t), v->inner);
+      lunion(F, top ? &S->outer : &S->inner, p_root(F, t), outer);
+      lunion(F, &S->inner, p_root(F, t), v->inner);
     }
   }
 }
@@ -2330,9 +2384,9 @@ lifetimes(r) static void init_list(struct LT(fa, r) *F, struct LT(state, r) *S,
       }
       struct LT(absval, r) x = val(F, inits.v[i]);
       if (ann_borrow(&a))
-        vm_union(F->A, &S->inner, root,
+        lunion(F, &S->inner, root,
                  flow_borrow(F, S, &x, a.kind == LENDLE_PK_MUT, site, loc, NULL));
-      vm_union(F->A, &S->inner, root, x.inner);
+      lunion(F, &S->inner, root, x.inner);
     }
     return;
   }
@@ -2360,13 +2414,13 @@ lifetimes(r) static void init_list(struct LT(fa, r) *F, struct LT(state, r) *S,
       struct dest d = {DEST_PLACE, fp};
       set_own(F, S, fp, flow_own(F, S, &x, d, loc), 0);
     } else if (ann_borrow(&fa)) {
-      vm_union(F->A, &S->inner, root,
+      lunion(F, &S->inner, root,
                flow_borrow(F, S, &x, fa.kind == LENDLE_PK_MUT, site, loc, NULL));
-      vm_union(F->A, &S->inner, root, x.inner);
+      lunion(F, &S->inner, root, x.inner);
     } else {
       if (struct_owns(F, &fa))
         move_struct(F, S, &x, fp, fa.rec, loc);
-      vm_union(F->A, &S->inner, root, x.inner);
+      lunion(F, &S->inner, root, x.inner);
     }
   }
 }
@@ -2616,7 +2670,7 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
       for (uint32_t j = 0; j < na; j++)
         if (j != i)
           ls = iset_union(A, ls, iset_union(A, argLoans[j], av[j].outer));
-      vm_union(A, p_depth(F, q) == 0 ? &S->outer : &S->inner, p_root(F, q), ls);
+      lunion(F, p_depth(F, q) == 0 ? &S->outer : &S->inner, p_root(F, q), ls);
     }
 
   // two arguments of one call that conflict
@@ -2713,7 +2767,7 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
       lendle_id x = sig->pargs[i].v[j];
       for (uint32_t k = 0; k < byLt.n; k++)
         if (byLt.lt[k] == x)
-          vm_union(A, &S->inner, owner, byLt.set[k]);
+          lunion(F, &S->inner, owner, byLt.set[k]);
     }
   }
 
@@ -3177,7 +3231,7 @@ lifetimes(r) static void refine(struct LT(fa, r) *F, struct LT(state, r) *S,
       set_own(F, S, p, nb, o.where);
     }
   } else if (ann_borrow(&a) && isNull && p_depth(F, p) == 0) {
-    vm_set(F->A, &S->outer, p_root(F, p), NULL);
+    lset(F, &S->outer, p_root(F, p), NULL);
   }
 }
 
@@ -3194,10 +3248,10 @@ lifetimes(r) static void entry_state(struct LT(fa, r) *F, struct LT(state, r) *S
     if (struct_owns(F, &a))
       set_fields(F, S, p, a.rec, INIT, 0, 0, false);
     if (ann_borrow(&a) && i < self->np)
-      vm_union(F->A, &S->outer, p, iset_one(F->A, mk_param_loan(F, p, self->plt[i])));
+      lunion(F, &S->outer, p, iset_one(F->A, mk_param_loan(F, p, self->plt[i])));
     if (i < self->np)
       for (uint32_t j = 0; j < self->pargs[i].n; j++)
-        vm_union(F->A, &S->inner, p, iset_one(F->A, mk_param_loan(F, p, self->pargs[i].v[j])));
+        lunion(F, &S->inner, p, iset_one(F->A, mk_param_loan(F, p, self->pargs[i].v[j])));
   }
 }
 
@@ -3386,11 +3440,12 @@ lifetimes(r) static void in_of(struct LT(fa, r) *F, struct LT(state, r) *in,
     prof_add(P_JOIN, prof_now() - t0);
 }
 
-// Push the state at the end of b along its edges; whether any edge changed.
+// Push the state at the end of b along its edges; whether any edge
+// changed. A successor whose edge changed is marked dirty.
 lifetimes(r) static bool propagate(struct LT(fa, r) *F, const struct LT(state, r) *out,
                                    struct LT(state, r) *slots, const uint32_t *slot0,
                                    struct LT(state, r) *es, struct LT(state, r) *j,
-                                   int32_t b) {
+                                   int32_t b, uint8_t *dirty) {
   double t0 = F->T->profile ? prof_now() : 0;
   bool changed = false;
   struct lendle_list succs = F->blocks[b].succs;
@@ -3403,17 +3458,78 @@ lifetimes(r) static bool propagate(struct LT(fa, r) *F, const struct LT(state, r
     if (!slots[s].reached) {
       state_swap(&slots[s], es);
       changed = true;
+      dirty[succs.v[k]] = 1;
     } else {
       state_copy(F->A, j, &slots[s]);
       if (join_into(F, j, es) && !state_eq(j, &slots[s])) {
         state_swap(&slots[s], j);
         changed = true;
+        dirty[succs.v[k]] = 1;
       }
     }
   }
   if (F->T->profile)
     prof_add(P_JOIN, prof_now() - t0);
   return changed;
+}
+
+// The children of node e whose values its own evaluation reads.
+lifetimes(r) static void push_children(const struct LT(fa, r) *F, struct LT(ivec, r) *stk, int32_t e) {
+  const struct lendle_node *n = &F->nodes[e];
+  if (n->a >= 0)
+    ivec_push(F->A, stk, n->a);
+  if (n->b >= 0)
+    ivec_push(F->A, stk, n->b);
+  uint32_t first = 0, step = 1;
+  if (n->kind == LENDLE_N_CALL)
+    step = 2; // (argument, location) pairs
+  else if (n->kind == LENDLE_N_DECL) {
+    first = 1; // (variable, initializer) pairs
+    step = 2;
+  } else if (n->kind != LENDLE_N_INITLIST)
+    return;
+  for (uint32_t i = first; i < n->list.n; i += step)
+    if (n->list.v[i] >= 0)
+      ivec_push(F->A, stk, n->list.v[i]);
+}
+
+// exports[y]: the blocks that read values computed in block y (the arms
+// of c ? a : b are evaluated in blocks of their own), so they are re-run
+// when y is.
+lifetimes(r) static struct LT(ivec, r) *mut(r) compute_exports(struct LT(fa, r) *F) {
+  const struct lendle_fn *fn = F->fn;
+  const struct arena *A = F->A;
+  int32_t *eb = arena_alloc(A, (fn->nnodes + 1) * sizeof(int32_t));
+  memset(eb, 0xff, (fn->nnodes + 1) * sizeof(int32_t));
+  for (uint32_t b = 0; b < fn->nblocks; b++)
+    for (uint32_t i = 0; i < fn->blocks[b].nelems; i++)
+      if (fn->blocks[b].elems[i].kind == LENDLE_E_STMT)
+        eb[fn->blocks[b].elems[i].node] = (int32_t)b;
+  struct LT(ivec, r) *ex = arena_zalloc(A, (fn->nblocks + 1) * sizeof(struct LT(ivec, r)));
+  struct LT(ivec, r) stk = {NULL, 0, 0};
+  for (uint32_t x = 0; x < fn->nblocks; x++)
+    for (uint32_t i = 0; i < fn->blocks[x].nelems; i++) {
+      if (fn->blocks[x].elems[i].kind != LENDLE_E_STMT)
+        continue;
+      stk.n = 0;
+      push_children(F, &stk, fn->blocks[x].elems[i].node);
+      while (stk.n) {
+        int32_t c = stk.v[--stk.n];
+        if (eb[c] < 0) {
+          push_children(F, &stk, c);
+          continue;
+        }
+        int32_t y = eb[c];
+        if (y == (int32_t)x)
+          continue;
+        bool seen = false;
+        for (uint32_t k = 0; k < ex[y].n && !seen; k++)
+          seen = ex[y].v[k] == (int32_t)x;
+        if (!seen)
+          ivec_push(A, &ex[y], (int32_t)x);
+      }
+    }
+  return ex;
 }
 
 lifetimes(r) static void dataflow(struct LT(fa, r) *F) {
@@ -3432,21 +3548,35 @@ lifetimes(r) static void dataflow(struct LT(fa, r) *F) {
   memset(&j, 0, sizeof j);
 
   double t0 = prof_now();
+  struct LT(ivec, r) *exports = compute_exports(F);
+  // a worklist in reverse post-order: a block is re-run when an incoming
+  // edge (or a block whose values it reads) changed
+  uint8_t *dirty = arena_alloc(A, fn->nblocks + 1);
+  memset(dirty, 1, fn->nblocks + 1);
   bool changed = true;
   // The transfer functions only add (bits, loans), so this settles; the
   // limit is a guard, and hitting it is reported, not silently ignored.
-  uint32_t iter = 0, limit = 1000 + 4 * fn->nvars;
-  while (changed && iter++ < limit) {
+  // A fact can take one sweep per step it travels against the loop's
+  // direction, through variables, places (b->f0 = b->f1; ...) or loans,
+  // so the limit grows with all three (places and loans as they appear).
+  uint32_t iter = 0;
+  while (changed && iter++ < 1000 + 4 * fn->nvars + 2 * F->nplaces + F->nloans) {
     changed = false;
     for (uint32_t i = 0; i < F->order.n; i++) {
       int32_t b = F->order.v[i];
+      if (!dirty[b])
+        continue;
+      dirty[b] = 0;
       in_of(F, &S, slots, slot0, b, NULL, NULL);
       if (!S.reached)
         continue;
       run_block(F, &S, b, false);
-      if (propagate(F, &S, slots, slot0, &es, &j, b))
-        changed = true;
+      propagate(F, &S, slots, slot0, &es, &j, b, dirty);
+      for (uint32_t k = 0; k < exports[b].n; k++)
+        dirty[exports[b].v[k]] = 1;
     }
+    for (uint32_t i = 0; i < F->order.n && !changed; i++)
+      changed = dirty[F->order.v[i]];
   }
   double t1 = prof_now();
   if (F->T->profile)
@@ -3678,7 +3808,7 @@ lifetimes(r) void analyze_fn(const struct arena *A, const struct LT(tuctx, r) *T
   F.cplaces = fn->nvars + 64;
   F.places = arena_alloc(A, F.cplaces * sizeof(struct place));
   for (uint32_t v = 0; v < fn->nvars; v++) {
-    struct place p = {-1, (int32_t)v, -1, fn->vars[v].type, -1, 0, PK_ROOT, false};
+    struct place p = {-1, (int32_t)v, -1, fn->vars[v].type, -1, 0, PK_ROOT, false, false};
     F.places[v] = p;
   }
   F.nplaces = fn->nvars;
@@ -3687,6 +3817,8 @@ lifetimes(r) void analyze_fn(const struct arena *A, const struct LT(tuctx, r) *T
   F.vals = arena_alloc(A, (fn->nnodes + 1) * sizeof(struct LT(absval, r)));
   F.has_val = arena_zalloc(A, fn->nnodes + 1);
   F.deref_loans = arena_zalloc(A, fn->nvars + 1);
+  F.holders = arena_zalloc(A, (fn->nvars + 1) * sizeof(struct LT(ivec, r)));
+  F.holders_all = arena_zalloc(A, fn->nvars + 1);
   F.rec_owns = arena_zalloc(A, T->tu->nrecords + 1);
   F.nwords = (fn->nvars + 63) / 64 + 1;
   F.cur = arena_zalloc(A, F.nwords * sizeof(uint64_t));
