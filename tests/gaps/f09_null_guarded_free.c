@@ -16,7 +16,7 @@ static void sb_free(struct sb *own b) {
     free(b->data);
     free(b);
   }
-} // reported: owned parameter 'b' leaks // known-fp: owned parameter 'b' leaks
+} // reported: owned parameter 'b' leaks
 
 // (b) freeing a list by walking the parameter
 static void list_free(struct node *own l) {
@@ -26,7 +26,7 @@ static void list_free(struct node *own l) {
     free(l);
     l = next;
   }
-} // reported: owned parameter 'l' leaks // known-fp: owned parameter 'l' leaks
+} // reported: owned parameter 'l' leaks
 
 // the same, accepted
 static void sb_free_ok(struct sb *own b) {

@@ -3391,13 +3391,16 @@ lifetimes(r) static void dataflow(struct LT(fa, r) *F) {
     run_block(F, &S, b, true);
     if (F->T->debug)
       dump_state(F, &S, b);
-    bool toExit = false;
-    for (uint32_t k = 0; k < bb->succs.n; k++)
-      if (bb->succs.v[k] == fn->exit)
-        toExit = true;
-    if (toExit && !bb->no_return) {
+    // The checks at return see the state on the edge to the exit, with
+    // its null test applied: `if (p) { free(p); }` ending a function
+    // leaves p null on the other edge, not leaked.
+    for (uint32_t k = 0; k < bb->succs.n && !bb->no_return; k++) {
+      if (bb->succs.v[k] != fn->exit || edge_slot(F, slot0, b, k) != slot0[b] + k)
+        continue;
+      state_copy(A, &es, &S);
+      refine(F, &es, b, k);
       F->reporting = true;
-      exit_checks(F, &S, b);
+      exit_checks(F, &es, b);
       F->reporting = false;
     }
   }
