@@ -170,6 +170,38 @@ def same_code(demo_dir, name):
     return ok
 
 
+# The C checker core checks itself: every file must carry `#pragma bc
+# checked` and pass with no diagnostics at all. The unchecked blocks are
+# counted so a new one can't slip in without README's justification.
+UNCHECKED_BUDGET = 2  # both in core/arena.c; see README "Self-check"
+
+
+def self_check():
+    core = os.path.join(ROOT, "core")
+    files = sorted(f for f in os.listdir(core) if f.endswith((".c", ".h")))
+    blocks = 0
+    for f in files:
+        path = os.path.join(core, f)
+        with open(path) as fh:
+            src = fh.read()
+        code = re.sub(r"//[^\n]*|/\*.*?\*/", "", src, flags=re.S)
+        blocks += len(re.findall(r"\bunchecked\s*\{", code))
+        if "#pragma bc checked" not in src:
+            record("self/" + f, False, "missing #pragma bc checked")
+            continue
+        if not f.endswith(".c"):
+            record("self/" + f, True)
+            continue
+        p = subprocess.run([BCCHECK, path, "--", "-I" + INCLUDE, "-I" + core],
+                           capture_output=True, text=True)
+        out = p.stdout + p.stderr
+        diags = [l for l in out.splitlines() if re.search(r": (error|warning): ", l)]
+        record("self/" + f, p.returncode == 0 and not diags,
+               "; ".join(diags[:3]) or out.strip()[:300])
+    record(f"self: {blocks} unchecked blocks (budget {UNCHECKED_BUDGET})",
+           blocks <= UNCHECKED_BUDGET)
+
+
 def main():
     if not os.path.exists(BCCHECK):
         sys.exit("build bc-check first (make)")
@@ -190,6 +222,9 @@ def main():
         check_file(os.path.join(d, name + ".c"), name)
         if os.path.exists(os.path.join(d, "same-code")):
             same_code(d, name)
+    if not only or "self" in only:
+        print("self-check (core/)")
+        self_check()
     passed = sum(1 for r in results if r[1])
     failed = len(results) - passed
     print(f"\n{passed} passed, {failed} failed")
