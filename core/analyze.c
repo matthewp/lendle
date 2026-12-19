@@ -776,6 +776,24 @@ lifetimes(r) static void erase_sub(struct LT(fa, r) *mut(_) F, struct LT(state, 
   S->owned.n = k;
 }
 
+// The callee may have replaced them, but the owned fields of struct
+// storage P are still valid and owned (it can't leave them freed).
+lifetimes(r) static void own_fields_init(struct LT(fa, r) *mut(_) F,
+                                         struct LT(state, r) *mut(_) S, int32_t p, bc_loc loc) {
+  struct ann a = place_ann(F, p);
+  if (a.is_ptr || a.is_array || a.rec < 0)
+    return;
+  const struct bc_record *ref(r) rec = &F->tu->records[a.rec];
+  if (!rec->has_def)
+    return;
+  for (uint32_t i = 0; i < rec->fields.n; i++) {
+    int32_t f = rec->fields.v[i];
+    struct ann fa = type_ann(F, F->tu->fields[f].type);
+    if (ann_own(&fa))
+      set_own(F, S, p_field(F, p, f), INIT, loc);
+  }
+}
+
 // Join `from` into `into`; whether `into` changed (ignoring move/free
 // locations). A place on one side only is joined with the other side's
 // default for it.
@@ -1972,6 +1990,9 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *mut(_) F,
           erase_sub(F, S, q);
           if (p_depth(F, q) == 1)
             ivec_erase_sorted(&S->fresh, p_root(F, q));
+          // a local struct's owned fields are still owned afterwards
+          if (!p_has_deref(F, q))
+            own_fields_init(F, S, q, aloc);
         }
       }
       continue;
