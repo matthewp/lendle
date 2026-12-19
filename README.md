@@ -47,7 +47,9 @@ say `#pragma bc checked` are checked; for any other file the tool warns and
 does nothing. Errors use the normal clang format, with notes pointing at the
 borrow or move involved. A file that doesn't compile gets only its compile
 errors; the borrow checker skips it. The exit status is non-zero if there were errors.
-`--debug` dumps the dataflow state per CFG block.
+`--debug` dumps the dataflow state per CFG block, `--profile` prints where
+the time went, and `--dump-ir` prints the IR the front end hands to the
+checker core (see "How it works") instead of checking.
 
 ## The annotations
 
@@ -85,7 +87,9 @@ before a function declaration or between `struct` and the tag.
   (`n = s->head` through `struct stack *mut(_) s`) must be put back before
   you return, like `Option::take` and replace. For a fresh `malloc` the
   fields start uninitialized, so filling them in doesn't count as
-  overwriting.
+  overwriting; freeing it right away is fine, but once a field has been
+  stored, freeing the struct leaks it. After a local struct is passed by
+  `mut`, its owned fields are still owned and must be freed.
 * **Null.** `if (!p)`, `if (p == NULL)`, `while (p)` and so on are understood:
   on the null branch `p` holds nothing, so returning without freeing it is
   fine.
@@ -97,7 +101,12 @@ before a function declaration or between `struct` and the tag.
   the place can't be used at all, except through that borrow. Writing through
   a `ref` is an error. A `mut` can't be made from a `ref`. Two arguments of
   one call can't conflict (`sb_append(sb, sb_view(sb))`). Borrows of a local
-  can't outlive it, either at scope end or by being returned.
+  can't outlive it, either at scope end or by being returned. Data reached
+  through a `ref` pointer is frozen, so loans *through* it never conflict
+  with each other (`sb_view(b->s)` twice). Assigning a new value to a
+  pointer variable is a shallow write: it ends the loans of what the
+  variable used to point to, as in Rust's NLL (`p = advance(p)`; a fresh
+  borrow per loop iteration).
 * **Function signatures.** Calls are checked against signatures only. Loans
   flowing in through parameters with lifetime `a` flow out through an `a`
   result. Elision follows Rust: if there is exactly one input lifetime, an
@@ -247,31 +256,73 @@ demos/tokenize/tokenize.c:133:16: note: this region is open on one path but not 
   source textually, compile both versions with gcc and with clang at `-O2`,
   and diff `objdump -d`. They are identical.
 
-Current result: **66 passed, 0 failed** (6 demos with 30 bug variants, 6
-unit-test files).
+* **Self-check**: every file of the C checker core (`core/`) must say
+  `#pragma bc checked` and pass `bc-check` with no diagnostics at all, and
+  the number of `unchecked { }` blocks in it may not exceed 2 (see
+  "Self-check" below).
+
+Current result: **78 passed, 0 failed** (6 demos with 30 bug variants, 10
+unit-test files, 7 self-check files plus the unchecked-block budget).
 
 ## How it works
 
-* **Front end.** `tool/main.cpp` runs a `ClangTool` over the files with a
-  fixed compilation database. The `FrontendAction` registers a
+bc-check has two halves joined by a small IR in plain C structs:
+
+```
+ C source ──► front end (C++, clang) ──► IR (include/bcir.h) ──► checker core (C) ──► diagnostics
+              parse, pragmas,             types, signatures,      places, loans,          back through
+              annotations, CFG            vars, blocks, nodes     liveness, dataflow      clang's engine
+```
+
+* **Front end** (`tool/`, C++). `tool/main.cpp` runs a `ClangTool` over the
+  files with a fixed compilation database. The `FrontendAction` registers a
   `PragmaHandler` for `#pragma bc checked` / `bc unchecked` (the `unchecked`
-  macro is `_Pragma("bc unchecked")`; the block it precedes is found by source
-  position). All the work happens in an `ASTConsumer` (`bc::makeConsumer`),
-  so a `-fplugin` wrapper could reuse it unchanged.
-* **Annotations** (`tool/Annotations.cpp`). `annotate_type` attributes
-  survive as `AttributedType` sugar in the declared types. The reader peels
-  sugar level by level (typedefs included) to find which pointer level an
-  annotation belongs to. Lifetime lists and region markers are
-  `AnnotateAttr`s on the declarations.
-* **Per function** (`tool/Checker.cpp`). The tool builds `clang::CFG` with
+  macro is `_Pragma("bc unchecked")`; the block it precedes is found by
+  source position). `tool/Annotations.cpp` reads the annotations:
+  `annotate_type` attributes survive as `AttributedType` sugar, and the
+  reader peels it level by level (typedefs included) to find which pointer
+  level an annotation belongs to; lifetime lists and region markers are
+  `AnnotateAttr`s on declarations. `tool/Frontend.cpp` then lowers the
+  translation unit: it builds `clang::CFG` for each function with
   `AddLifetime` (scope-end markers on every exit path, including early
-  returns, `break` and `goto`) and `setAllAlwaysAdd`, so every subexpression
-  is its own element in evaluation order. Then:
-  1. backward **liveness** of local variables (bit vectors over dense
-     variable ids, solved with a worklist). The "borrow later used here"
-     note points at the nearest later use, found by a breadth-first search
-     forward from the conflict, the way rustc's `find_use` does;
-  2. forward **dataflow** to a fixpoint. The state holds:
+  returns, `break` and `goto`) and `setAllAlwaysAdd` (every subexpression
+  is its own element, in evaluation order), and writes it out as IR. It
+  also turns the core's diagnostics back into clang diagnostics, with the
+  same text, locations, ranges and notes as before the split.
+* **IR** (`include/bcir.h`, plain C, shared by both halves). A `bc_tu`
+  holds interned strings, types (with their pointer annotations), records
+  and fields, function signatures (lifetime lists, region markers), the
+  declarations to check, and the functions. A function is its variables
+  plus CFG blocks (successors, predecessors, a recognised null test on the
+  terminator); a block is a list of elements, each "evaluate node N" or
+  "lifetime of variable V ends". Nodes mirror clang's expressions without
+  the parentheses, plus declaration and return statements, and carry the
+  few facts about their parent that the analysis needs (null pointer
+  constant, discarded, assignment target, dereferenced, ...). Locations are
+  small integers; the front end keeps the table that maps them back to
+  `SourceLocation`s. `bc-check --dump-ir file.c` prints it:
+
+  ```
+  fn first (sig 0) params: v0  entry B2 exit B0
+    v0 p param : t1 ptr ref(_) const  @2
+    B1 succs: B0 preds: B2
+      n0 var v0  : t1 ptr ref(_) const  @3
+      n1 icast ltor n0 deref-base  : t1 ptr ref(_) const  @3
+      n3 index n1  : t2  @3
+      n4 icast ltor n3  : t0  @3
+      n5 return n4  @5
+  ```
+* **Checker core** (`core/`, C17/C23, checked by bc-check itself). It
+  does the whole analysis; each function gets an arena region
+  (`arena_mark`/`arena_release`) that is dropped when the function is done.
+  `check.c` builds signatures (libc builtins, elision) and checks
+  declarations; `analyze.c` analyses function bodies:
+  1. backward **liveness** of local variables (bit vectors over variable
+     ids, solved with a worklist). The "borrow later used here" note points
+     at the nearest later use, found by a breadth-first search forward from
+     the conflict, the way rustc's `find_use` does;
+  2. forward **dataflow** to a fixpoint, in reverse postorder. The state
+     holds:
      * the ownership state of each owned place (a may-set of uninit, init,
        moved, freed, null and unknown);
      * per variable, the set of **loans** its value may carry: "outer" for
@@ -282,24 +333,19 @@ unit-test files).
 
      Branch conditions refine null-ness on each edge.
   3. a **reporting pass** over the fixed point. A loan is *in scope* at a
-     point if some variable that is live after that point may hold it. Every
-     access is checked against the loans in scope: read, write, move, free,
-     borrow, storage end, and region release. Moves, leaks, region balance
-     and return rules are checked along the way.
+     point if some variable that is live after that point may hold it.
+     Every access is checked against the loans in scope: read, write, move,
+     free, borrow, storage end, and region release. Moves, leaks, region
+     balance and return rules are checked along the way.
+
+  `dump.c` is the `--dump-ir` printer.
 * **Places** are a local variable plus a path of field, deref and index
-  steps (`s->head` is `s, *, .head`). Two places conflict when one is a
-  prefix of the other.
+  steps (`s->head` is `s, *, .head`), interned as a trie. Two places
+  conflict when one is a prefix of the other. Loan sets are immutable
+  sorted arrays shared between states.
 
 ### Where it differs from the plan
 
-* **No separate IR.** Each CFG element is classified directly into the
-  planned operations (use, move, borrow, assign, call, mark, release,
-  storage-dead) by the transfer function. The abstract value of every
-  subexpression is kept in a map, because the consumers (a move into an
-  `own` destination, a borrow for a `ref` parameter, a deref) need the clang
-  expression tree to decide what a read means. A materialized IR would
-  mostly duplicate that tree; it would be the natural next step if the
-  analysis were to be shared with a plugin or another front end.
 * **Loan sets instead of region variables and outlives constraints.**
   Instead of inferring a region per reference and solving outlives
   constraints by graph reachability, loans are propagated along assignments
@@ -308,6 +354,122 @@ unit-test files).
   intraprocedural code this gives the same answers as NLL's location-based
   regions, with less machinery, and it makes the notes ("created here",
   "later used here") easy to produce.
+
+## Self-check
+
+The checker core is written in the dialect it checks. Every file in
+`core/` (and the IR header `include/bcir.h`) is annotated with `borrow.h`
+and says `#pragma bc checked`, and `make test` runs bc-check over each
+`core/*.c` and requires zero diagnostics:
+
+```sh
+for f in core/*.c; do build/bc-check $f -- -Iinclude; done   # silent
+```
+
+It's an honest check, not a formality. Deleting a `free(D->seen)` from
+`check.c`, using a buffer after freeing it, or leaving a pointer local or
+field unannotated all make it fail. The core is about 3,800 lines and is checked in about a
+tenth of a second per file.
+
+### `unchecked` blocks: 2
+
+Both are in `core/arena.c`, and they are the same pattern:
+
+1. `arena_release(const struct arena *ref(_) a, size_t mark)`
+2. `arena_alloc(const struct arena *ref(region) a, size_t n)`
+
+The region annotations require the arena to be passed as a shared `ref`.
+Allocations borrow the arena under the `region` lifetime, and many of them
+are alive at once. Yet both functions have to change the chunk list
+behind that shared reference. This is interior mutability (Rust's `Cell`
+or `UnsafeCell` inside a bump allocator such as `bumpalo`), and borrow.h
+has no way to say it. Each block casts the `const` away and touches only
+the chunk list. Nothing else in the core needs `unchecked`. The test runner
+counts the blocks (comments stripped), so a third one fails `make test`
+until this section is updated.
+
+### Dogfooding findings
+
+Porting about 3,800 lines of real C to the checked dialect turned up
+these. Five were checker bugs or gaps, fixed in separate commits, each
+with a unit test, and none of them changes any earlier output. The others
+are genuine aliasing that Rust rejects too, or features the annotations
+lack.
+
+**Fixed in the checker:**
+
+1. **Borrows of data behind a shared reference** (`&F->tu->records[i]`
+   kept while `F` is used mutably). *Said:* "cannot borrow '*F' as mutable
+   because it is also borrowed as shared", 32 times in `analyze.c`. A
+   reborrow through a `ref` depends only on that reference, and Rust
+   accepts it. *Fix:* loans whose place goes through a deref of a `ref`
+   pointer never conflict (`tests/unit/reborrow_fields.c`).
+2. **Returning a reborrow kept in a local struct** (`return b.s;` where
+   `b` is a local string builder whose `s` is `char *mut(r)`). *Said:*
+   "returning a reference to local variable '*b.s'". *Fix:* a deref
+   through a borrowed pointer anywhere in the path, not only first, is a
+   reborrow.
+3. **Loans that survive reassignment.** These were `p = advance(p); *p =
+   'x';` and a fresh `arena_alloc` per loop iteration stored into a
+   struct. *Said:* "cannot assign to '*args' because it is borrowed": the
+   loan from the previous iteration was still alive. *Fix:* assigning a
+   pointer variable ends the loans of places reached through its old value,
+   and a plain assignment is a shallow write, as in Rust's NLL
+   (`tests/unit/reassign.c`).
+4. **Missed leak: freeing a malloc'd struct whose fields were stored.**
+   `D = malloc(...); D->seen = malloc(...); free(D);` passed. The
+   "fresh from malloc, nothing stored yet" shortcut applied even after
+   stores. Found because deleting `free(D->seen)` from `check.c` didn't
+   fail the self-check. *Fix:* drop the shortcut
+   (`tests/unit/fresh_fields.c`).
+5. **Missed leak: a local struct passed by `mut`.** In `struct d D;
+   D.seen = malloc(4); use(&D);`, the call made D's fields "unknown", and
+   unknown fields are never reported as leaks. *Fix:* after a `mut` borrow
+   of a local struct, its direct owned fields are still owned
+   (`tests/unit/local_fields.c`). Nested structs are still not re-marked.
+
+**Genuine aliasing, rewritten (Rust rejects these too):**
+
+6. **`memmove` within one array** (`memmove(&v[i+1], &v[i], n)`). *Said:*
+   "cannot borrow '*m->v' as mutable because another argument of the same
+   call borrows it". Places are index-insensitive, and the call needs one
+   `mut` and one `ref` into the same array. Rust has `copy_within` for
+   this. *Rewritten* as element loops. *Would fix it:* a
+   `copy_within`-style builtin, or index-sensitive places.
+7. **A reborrow held across `&mut` of its owner** (`const uint64_t *cur =
+   F->cur;` then `scope_add(F)`, then reading `cur`). *Said:* "cannot
+   borrow '*F' as mutable more than once at a time". This is real: the
+   callee could replace `F->cur`. *Rewritten* to re-read `F->cur[w]`.
+8. **Passing a struct and a pointer into it** (`build_sig(&T,
+   &T.sigs[i])`). *Said:* "cannot borrow '*T->sigs' as mutable because
+   another argument of the same call borrows it". *Rewritten* to build
+   into a local array and assign `T.sigs` afterwards.
+
+**Not expressible (workarounds in the code):**
+
+9. **Interior mutability** (the arena). See the two `unchecked` blocks
+   above. *Would fix it:* a `cell` field qualifier that may be written
+   through a `ref`.
+10. **Arrays of structs with owned fields.** The usual drop loop
+    `for (i...) free(a[i].s); free(a);` is rejected with "double free of
+    'a->s'" inside the loop and "freeing 'a' leaks 'a->s', which it owns"
+    at the end. Places are index-insensitive, so every `a[i].s` is the one
+    place `a->s`. The core avoids the pattern: everything per-function lives
+    in the arena, and the one owned buffer is a plain `uint64_t` hash table.
+    *Would fix it:* per-element ownership, or an "array of owners"
+    annotation with a drop loop the checker recognises.
+11. **Owned fields of a struct held by value in a local**, such as
+    `struct diags D` with `uint64_t *own seen`. These are fully
+    leak-checked only while D's fields are handled in the function itself.
+    Nested struct members passed by `mut` are still trusted (see 5). The
+    core heap-allocates `D` (`struct diags *own`), which is fully tracked.
+    *Would fix it:* field-sensitive ownership through calls, or a `Drop`
+    equivalent.
+12. **Lifetimes are invariant and can't be related.** Everything
+    per-function takes the single arena lifetime `r`. That works because
+    all of it lives in one region, but it means a short-lived scratch
+    buffer can't be given a shorter lifetime than the state it's used
+    with. *Would fix it:* outlives bounds (`'a: 'b`).
 
 ## Performance
 
@@ -375,6 +537,32 @@ remaining time is in joining and copying N-entry states at every block.
 Sharing unchanged state between blocks (persistent maps) would be the next
 step.
 
+### The C core
+
+Rewriting the analysis in C (and checking it with itself) made it faster
+again. The main causes are the per-function arena (no per-object
+`free`), loan sets shared between states instead of copied, and sorted
+arrays in place of `std::map`s. Wall clock on homelab2, `make bench`,
+before the split (C++ checker, after the speedup above) and now (C++ front
+end plus C core, including the checker fixes from the self-check):
+
+| case | C++ checker | C core | clang -fsyntax-only |
+|---|---|---|---|
+| many:500 | 0.79s | 0.52s | 0.35s |
+| straight:400 | 0.13s | 0.09s | 0.05s |
+| straight:1600 | 0.46s | 0.27s | 0.14s |
+| straight:6400 | 1.98s | 1.11s | 0.55s |
+| loop:1600 | 0.46s | 0.28s | 0.15s |
+| loop:6400 | 1.92s | 1.11s | 0.55s |
+| switch:1600 | 0.48s | 0.29s | 0.16s |
+| switch:6400 | 2.09s | 1.20s | 0.57s |
+| wide:400 | 0.39s | 0.17s | 0.04s |
+| wide:1600 | 6.29s | 2.25s | 0.09s |
+
+The diagnostics are byte-for-byte the same as the C++ checker's on every
+unit test, demo, bug variant and bench input (48 files, compared with
+`bench/snapshot.sh` output).
+
 ## What is not checked (honest limitations)
 
 * **Intraprocedural only.** Callees are trusted to honour their signatures,
@@ -397,11 +585,14 @@ step.
 * **realloc** is modelled as consume-and-return. The real "on failure the
   old block is still yours" can't be expressed, so the demos exit on
   allocation failure.
-* **Local struct values with owned fields** are only leak-checked while
-  their fields are assigned in the function itself. Once the struct is
-  passed by `mut` to a function, its fields are trusted (there's no `Drop`).
+* **Local struct values with owned fields** are leak-checked, including
+  after the struct is passed by `mut` (its direct owned fields are then
+  assumed to be set). Owned fields of structs *nested* inside a local struct
+  are trusted once it's passed by `mut` (there's no `Drop`).
   Heap-allocated `struct T *own` objects are fully checked, which is why the
   demos use them.
+* **Interior mutability** (`Cell`) can't be expressed; the arena in
+  `core/arena.c` needs `unchecked` for it.
 * **Globals are not tracked.**
 * **Null tracking** only understands direct tests of a place (`p`, `!p`,
   `p == NULL`, through `&&`/`||`), not facts derived by other means.
@@ -417,9 +608,15 @@ step.
 
 ```
 include/borrow.h        the annotation macros
+include/bcir.h          the IR shared by front end and core (plain C)
 tool/main.cpp           command line, FrontendAction, compilation database
-tool/Checker.{h,cpp}    pragmas, ASTConsumer, CFG dataflow, diagnostics
+tool/Frontend.{h,cpp}   pragmas, CFG building, lowering to IR, diagnostics
 tool/Annotations.*      reading annotations from types and decls
+core/check.c            entry point: signatures, declaration checks, diags
+core/analyze.c          per-function analysis: places, loans, dataflow
+core/dump.c             --dump-ir
+core/sets.c, core.h     loan sets, vectors, shared definitions
+core/arena.{h,c}        the arena (the only unchecked code)
 tests/run_tests.py      the test runner (make test)
 bench/                  generators, timing table (make bench), snapshot.sh
 tests/unit/*.c          unit tests with expect-error comments
