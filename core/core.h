@@ -74,8 +74,9 @@ static inline bool ann_own(const struct ann *a) {
 // B_SCANF: writes through the pointers in its variadic part.
 // B_SEARCH: returns char * into its const char * argument (strchr).
 // B_ZALLOC: calloc, the memory is zeroed. B_MEMSET: memset.
+// B_STRTOL: strtol & co., *endptr points into the string.
 enum builtin { B_NONE, B_ALLOC, B_OWNRET, B_FREE, B_REALLOC, B_OUTOWN, B_SCANF, B_SEARCH,
-               B_ZALLOC, B_MEMSET };
+               B_ZALLOC, B_MEMSET, B_STRTOL };
 
 // A list of lifetime names the core made up (resolved elisions).
 struct lifetimes(r) idlist {

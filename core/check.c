@@ -219,8 +219,14 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
     else if (name_is(tu, n, "strchr") || name_is(tu, n, "strrchr") || name_is(tu, n, "strstr") ||
              name_is(tu, n, "strpbrk") || name_is(tu, n, "memchr") || name_is(tu, n, "memrchr") ||
              name_is(tu, n, "strchrnul") || name_is(tu, n, "rawmemchr") ||
-             name_is(tu, n, "strcasestr") || name_is(tu, n, "memmem"))
+             name_is(tu, n, "strcasestr") || name_is(tu, n, "memmem") ||
+             name_is(tu, n, "index") || name_is(tu, n, "rindex"))
       s->builtin = B_SEARCH;
+    else if (name_is(tu, n, "strtol") || name_is(tu, n, "strtoul") || name_is(tu, n, "strtoll") ||
+             name_is(tu, n, "strtoull") || name_is(tu, n, "strtod") || name_is(tu, n, "strtof") ||
+             name_is(tu, n, "strtold") || name_is(tu, n, "strtoimax") ||
+             name_is(tu, n, "strtoumax"))
+      s->builtin = B_STRTOL;
     if (s->builtin == B_ALLOC || s->builtin == B_ZALLOC || s->builtin == B_OWNRET ||
         s->builtin == B_REALLOC)
       s->ret.kind = LENDLE_PK_OWN;

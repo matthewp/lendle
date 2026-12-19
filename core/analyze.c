@@ -1214,6 +1214,11 @@ lifetimes(r) static int32_t place_of_ptr(struct LT(fa, r) *F, int32_t e, bool *a
   }
   if (n->kind == LENDLE_N_BINARY && n->op == LENDLE_B_ADDITIVE)
     return place_of_ptr(F, (nodes[n->a].flags & LENDLE_F_PTR) ? n->a : n->b, arr);
+  // *q++ = c: q's value, stepped, points where q does
+  if (n->kind == LENDLE_N_UNARY && n->op == LENDLE_U_INCDEC && (n->flags & LENDLE_F_PTR)) {
+    *arr = false;
+    return place_of(F, n->a);
+  }
   return -1;
 }
 
@@ -2583,10 +2588,20 @@ lifetimes(r) static struct LT(absval, r) assign(struct LT(fa, r) *F,
   struct ann a = node_ann(F, n->a);
   if (through_ref(F, p, p_depth(F, p)))
     err(F, n->loc, LENDLE_D_AssignThroughRef, 1, place_name(F, p), NULL);
+  else if (F->reporting) {
+    // **pq = c, with pq = &q and q a shared borrow
+    int32_t t = alias_one(aliases(F, S, p));
+    if (t >= 0 && through_ref(F, t, p_depth(F, t)))
+      err(F, n->loc, LENDLE_D_AssignThroughRef, 1, place_name(F, t), NULL);
+  }
   own_use(F, S, p, n->loc, false, false);
   access(F, S, p, A_ASSIGN, n->loc, -1);
   if (slot_prefix(F, p) >= 0)
     slot_mut_use(F, S, vm_get(&S->inner, p_root(F, p)), A_WRITE, n->loc);
+  // t[0] = strchr(s, c) with s shared: a mutable slot given a shared borrow
+  if (F->reporting && a.is_ptr && a.kind == LENDLE_PK_NONE && !a.fn_ptr && !a.pointee_const &&
+      p_depth(F, p) > 0 && !v.has_place && v.callee >= 0 && shared_source(F, n->b))
+    err(F, n->loc, LENDLE_D_MutFromRef, 1, callee_name(F, v.callee, "value"), NULL);
   store(F, S, p, &a, &v, e, n->loc);
   // (p = malloc(n)) == NULL: the value is held by p now
   v.own_temp = false;
@@ -2938,7 +2953,7 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
 
   // A trusted callee (libc) given &p for a T ** parameter may store in p a
   // pointer into its other arguments (strtol's end, strtok_r's saveptr).
-  if (n->sig >= 0 && !sig->builtin && (F->tu->sigs[n->sig].system || F->tu->sigs[n->sig].unsafe_file) &&
+  if (n->sig >= 0 && (!sig->builtin || sig->builtin == B_STRTOL) && (F->tu->sigs[n->sig].system || F->tu->sigs[n->sig].unsafe_file) &&
       !F->tu->sigs[n->sig].annotated)
     for (uint32_t i = 0; i < na; i++) {
       int32_t arg = n->list.v[2 * i];
@@ -4175,6 +4190,21 @@ lifetimes(r) static void infer_vars(struct LT(fa, r) *F) {
           F->vann[v].kind = LENDLE_PK_REF;
           inferred[v] = false;
           changed = true;
+        }
+      } else if (n->kind == LENDLE_N_CALL && n->sig >= 0 && n->list.n >= 4 &&
+                 F->sigs[n->sig].builtin == B_STRTOL && shared_source(F, n->list.v[0])) {
+        // strtol(s, &end, 10): end points into s
+        int32_t e = n->list.v[2];
+        while (e >= 0 && (nodes[e].kind == LENDLE_N_ICAST || nodes[e].kind == LENDLE_N_ECAST))
+          e = nodes[e].a;
+        if (e >= 0 && nodes[e].kind == LENDLE_N_UNARY && nodes[e].op == LENDLE_U_ADDR &&
+            nodes[nodes[e].a].kind == LENDLE_N_VAR) {
+          int32_t v = nodes[nodes[e].a].var;
+          if (v >= 0 && inferred[v]) {
+            F->vann[v].kind = LENDLE_PK_REF;
+            inferred[v] = false;
+            changed = true;
+          }
         }
       }
     }

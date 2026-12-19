@@ -1,4 +1,4 @@
-// b07 BYPASS (h13): the `char *` that strchr & co. return for a `const char *`
+// b07 BYPASS (h13, fixed): the `char *` that strchr & co. return for a `const char *`
 // argument can still be written through in several ways.
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -10,31 +10,31 @@
 static void cut(const char *s) {
   char *q = strchr(s, '=');
   if (q)
-    *q++ = '\0'; // known-gap: cannot assign through shared reference
+    *q++ = '\0'; // expect-error: cannot assign through shared reference
 }
 // (b) parked in an array element first
 static void cut_b(const char *s) {
   char *t[1];
-  t[0] = strchr(s, '=');
-  t[0][0] = '\0'; // known-gap: cannot assign through shared reference
+  t[0] = strchr(s, '='); // expect-error: cannot borrow 'strchr' as mutable: it is a shared reference
+  t[0][0] = '\0'; // (reported where the shared result is parked in the mutable slot)
 }
 // (c) strtol's end pointer points into the const string
 static void cut_c(const char *s) {
   char *end;
   strtol(s, &end, 10);
-  *end = '\0'; // known-gap: cannot assign through shared reference
+  *end = '\0'; // expect-error: cannot assign through shared reference
 }
 // (d) through a pointer to the pointer
 static void cut_d(const char *s) {
   char *q = strpbrk(s, "=");
   char **pq = &q;
-  **pq = '\0'; // known-gap: cannot assign through shared reference
+  **pq = '\0'; // expect-error: cannot assign through shared reference
 }
 // (e) lookalikes that aren't in the table: index, rindex, basename
 static void cut_e(const char *s) {
   char *q = index(s, '=');
   if (q)
-    *q = '\0'; // known-gap: cannot assign through shared reference
+    *q = '\0'; // expect-error: cannot assign through shared reference
 }
 
 int main(int argc, char **argv) {
