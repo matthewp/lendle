@@ -2605,7 +2605,14 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
       bool mutDest = pa.kind == LENDLE_PK_MUT || (pa.kind == LENDLE_PK_NONE && !pa.pointee_const);
       argLoans[i] = flow_borrow(F, S, &v, mutDest, arg, aloc, &created[i]);
       createdMut[i] = mutDest;
-      allPtrLoans = iset_union(A, allPtrLoans, argLoans[i]);
+      // &p for a T ** (strtok_r's saveptr, strtol's end): the result may
+      // point where p points, not at p itself
+      lendle_id at = nodes[arg].type;
+      if (v.has_addr && at >= 0 && F->tu->types[at].pointee >= 0 &&
+          F->tu->types[F->tu->types[at].pointee].is_ptr)
+        allPtrLoans = iset_union(A, allPtrLoans, v.inner);
+      else
+        allPtrLoans = iset_union(A, allPtrLoans, argLoans[i]);
       if (known && ann_borrow(&pa))
         lt_union(A, &byLt, sig->plt[i], argLoans[i]);
       if (known)

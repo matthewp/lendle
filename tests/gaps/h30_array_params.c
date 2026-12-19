@@ -34,7 +34,7 @@ struct sb { char *own data; size_t len, cap; };
 }
 
 // (a) frees a field of a struct it only borrows, and doesn't put it back
-static void sb_clear(struct sb b[static 1]) { free(b->data); } // known-gap: is moved out of a borrowed struct
+static void sb_clear(struct sb b[static 1]) { free(b->data); } // expect-error: is moved out of a borrowed struct
 
 // (b) rewrites the buffer; callers don't see a mutable borrow
 static void sb_grow(struct sb b[static 1]) { sb_append(b, "............................"); }
@@ -43,7 +43,7 @@ static void sb_grow(struct sb b[static 1]) { sb_append(b, ".....................
 static void first_name(const char *names[], int n) {
   char tmp[16] = "temp";
   if (n > 0)
-    names[0] = tmp; // known-gap: storing a reference to local variable 'tmp'
+    names[0] = tmp; // expect-error: storing a reference to local variable 'tmp'
 }
 
 // (d) one buffer passed as both the mutable and the shared argument
@@ -52,13 +52,13 @@ static void copy_into(char dst[], const char src[]) { strcpy(dst, src); }
 int main(void) {
   struct sb *own b = sb_new("hello");
   const char *v = sb_view(b);
-  sb_grow(b);        // (b) v dangles: the callee's mutable borrow isn't seen // known-gap: cannot borrow '*b' as mutable because it is also borrowed as shared
+  sb_grow(b);        // (b) v dangles: the callee's mutable borrow isn't seen // expect-error: cannot borrow '*b' as mutable because it is also borrowed as shared
   puts(v);           // use after free
   sb_clear(b);       // (a)
   sb_free(b);        // double free of b->data
   const char *names[1] = {"x"};
   first_name(names, 1); // (c)
   char buf[8] = "abc";
-  copy_into(buf, buf);  // (d) // known-gap: cannot borrow 'buf' as mutable because another argument
+  copy_into(buf, buf);  // (d) // expect-error: cannot borrow 'buf' as mutable because another argument
   return 0;
 }

@@ -38,6 +38,12 @@ static QualType peel(QualType T, std::vector<const AnnotateTypeAttr *> *out) {
       T = AT->getModifiedType();
       continue;
     }
+    // a parameter declared as an array (T p[], T p[N], T p[static N]) is
+    // the pointer it decays to
+    if (auto *AdT = dyn_cast<AdjustedType>(ty)) {
+      T = AdT->getAdjustedType();
+      continue;
+    }
     if (auto *ET = dyn_cast<ElaboratedType>(ty)) {
       T = ET->getNamedType();
       continue;

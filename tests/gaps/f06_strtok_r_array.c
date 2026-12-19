@@ -9,7 +9,7 @@
 static int split(char *line, char *words[8]) {
   int n = 0;
   char *save = NULL;
-  for (char *t = strtok_r(line, " ", &save); t && n < 8; t = strtok_r(NULL, " ", &save)) // known-fp: cannot borrow 'save' as mutable more than once at a time
+  for (char *t = strtok_r(line, " ", &save); t && n < 8; t = strtok_r(NULL, " ", &save))
     words[n++] = t; // reported on the strtok_r above: cannot borrow 'save' as mutable more than once
   return n;
 }
