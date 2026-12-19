@@ -18,7 +18,7 @@ void via_pp(void) {
   {
     char tmp[4] = "abc";
     *pr = tmp;
-  } // known-gap: 'tmp' does not live long enough
+  } // expect-error: 'tmp' does not live long enough
   puts(r); // tmp is gone
 }
 

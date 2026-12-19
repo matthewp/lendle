@@ -93,3 +93,30 @@ int view_through_alias(void) {
   } // expect-error: 'tmp' does not live long enough
   return v.p[0];
 }
+
+// an unannotated pointer stored in an array element borrows (shared)
+const char *table_of_local(const char *s) {
+  (void)s;
+  char buf[8] = "abc";
+  const char *tab[2] = {NULL, NULL};
+  tab[1] = buf;
+  return tab[1]; // expect-error: returning a reference to local variable 'buf'
+}
+
+void table_then_free(void) {
+  char *a = strdup("a");
+  char *b = strdup("b");
+  char *args[3];
+  args[0] = a;
+  args[1] = a; // several pointers into one buffer are fine
+  args[2] = b;
+  free(b); // expect-error: cannot free 'b' because it is borrowed
+  (void)args[2];
+  free(a);
+}
+
+void const_dropped(const char *s) {
+  char *tab[1];
+  tab[0] = (char *)s; // expect-error: cannot borrow 's' as mutable: it is a shared reference
+  (void)tab;
+}

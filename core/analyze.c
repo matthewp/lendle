@@ -1942,10 +1942,22 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
   if (struct_owns(F, a))
     move_struct(F, S, v, p, a->rec, loc);
   const struct iset *outer = NULL;
-  if (ann_borrow(a))
+  if (ann_borrow(a)) {
     outer = flow_borrow(F, S, v, a->kind == LENDLE_PK_MUT, site, loc, NULL);
-  else if (!ann_own(a) && (a->is_ptr || a->rec >= 0 || a->is_array))
+  } else if (a->is_ptr && a->kind == LENDLE_PK_NONE && !a->fn_ptr && p_depth(F, p) > 0 &&
+             !v->own_temp) {
+    // An unannotated pointer in memory (an element of a local array, *pp,
+    // a field of a system struct) borrows what is stored in it, so that
+    // can't be freed or go out of scope while it's held. The borrow is
+    // shared: such tables often hold several pointers into one buffer.
+    // (A fresh owned pointer stored there is taken as given away, as
+    // before: one pointer level is tracked.)
+    if (!a->pointee_const && v->has_place && v->ann.is_ptr && v->ann.kind == LENDLE_PK_REF)
+      err(F, loc, LENDLE_D_MutFromRef, 1, place_name(F, v->place), NULL);
+    outer = flow_borrow(F, S, v, false, site, loc, NULL);
+  } else if (!ann_own(a) && (a->is_ptr || a->rec >= 0 || a->is_array)) {
     outer = v->outer;
+  }
   check_store_escape(F, p, a, outer, v, loc);
   if (p_depth(F, p) == 0 && !a->is_array) {
     const struct iset *inner = v->inner;

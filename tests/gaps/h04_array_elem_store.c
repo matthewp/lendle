@@ -11,7 +11,7 @@ void dangling_elem(void) {
   {
     char tmp[8] = "tmp";
     names[0] = tmp;
-  } // known-gap: 'tmp' does not live long enough
+  } // expect-error: 'tmp' does not live long enough
   puts(names[0]);
 }
 
@@ -23,7 +23,7 @@ void freed_elem(void) {
   char *args[3];
   args[0] = cmd;
   args[1] = NULL;
-  free(cmd); // known-gap: cannot free 'cmd' because it is borrowed
+  free(cmd); // expect-error: cannot free 'cmd' because it is borrowed
   puts(args[0]);
 }
 
@@ -34,5 +34,5 @@ char *first_word(char *s) {
   strncpy(buf, s, sizeof buf - 1);
   buf[sizeof buf - 1] = 0;
   tab[0] = buf;
-  return tab[0]; // known-gap: returning a reference to local variable 'buf'
+  return tab[0]; // expect-error: returning a reference to local variable 'buf'
 }
