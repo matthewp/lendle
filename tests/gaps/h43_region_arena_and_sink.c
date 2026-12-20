@@ -5,6 +5,9 @@
 // struct holds a pointer that isn't region memory at all.
 // Rust: fn set_name<'r>(p: &mut Person<'r>, s: &'r str) -> &'r str needs
 // s to live for 'r whatever the function returns.
+// FIXED (restructure): the contract settles it on the body's side. Such a
+// parameter is the arena, which callers may pass as a local, so the body
+// may not keep it; the calls below stay legal.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,7 +24,7 @@ typedef struct {
 // keeps s, and returns a region copy of the old name
 char *mut(region) rename_to(person *p, const char *ref(region) s) {
   char *old = cg_strdup(p->name ? p->name : "");
-  p->name = s; // accepted: s is 'region
+  p->name = s; // expect-error: 's' is the arena this function's 'region result comes from, not region memory, so it can't be kept here
   return old;
 }
 
@@ -30,14 +33,14 @@ void set_name(person *p, const char *ref(region) s) { p->name = s; }
 
 void stack_name(person *p) {
   char buf[8] = "bob";
-  puts(rename_to(p, buf)); // known-gap: a 'region' borrow is needed here, but this one borrows local variable 'buf'
+  puts(rename_to(p, buf)); // fine: buf is the arena (rename_to may not keep it)
 } // p->name points into a dead frame
 
 void heap_name(person *p) {
   char *own h = strdup("carol");
   if (!h)
     return;
-  puts(rename_to(p, h)); // known-gap: a 'region' borrow is needed here
+  puts(rename_to(p, h)); // fine, as above
   free(h); // p->name dangles
 }
 

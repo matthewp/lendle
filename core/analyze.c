@@ -2674,6 +2674,8 @@ lifetimes(r) static void lt_mismatch(struct LT(fa, r) *F, lendle_loc loc, int ki
 // into memory the caller can see, must have one of the allowed lifetimes.
 enum { ESC_STORE, ESC_RETURN, ESC_STATIC, ESC_REGION, ESC_REGION_OUT, ESC_OUT };
 
+lifetimes(r) static bool region_result(const struct LT(fa, r) *F, const struct LT(sig, r) *s);
+
 lifetimes(r) static void check_escape(struct LT(fa, r) *F, const struct iset *ls,
                                       const lendle_id *allowed, uint32_t nallowed,
                                       lendle_loc loc, int how) {
@@ -2704,6 +2706,13 @@ lifetimes(r) static void check_escape(struct LT(fa, r) *F, const struct iset *ls
       return;
     }
     if (L.param >= 0) {
+      // a 'region parameter of a function with a 'region result is the
+      // arena the result comes from (callers may pass a local one): the
+      // contract doesn't let the body keep it (h43)
+      if (rg && L.lt == F->T->s_region && region_result(F, self)) {
+        err(F, loc, LENDLE_D_RegionArenaKept, 1, var_name(F, L.param), NULL);
+        return;
+      }
       if (L.lt != s_static && !lt_in(allowed, nallowed, L.lt) &&
           !(L.lt == F->T->s_region && region_outlives_any(F, allowed, nallowed))) {
         lt_mismatch(F, loc, kLt, L.lt, first);
