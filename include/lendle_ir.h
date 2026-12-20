@@ -182,6 +182,7 @@ enum lendle_node_flag {
   LENDLE_F_DEREF_BASE = 16, // only used as the base of *p, p->f or p[i]
   LENDLE_F_DISCARDED = 32, // CALL: the result is thrown away
   LENDLE_F_ICONST = 64,    // an integer constant expression: its value is ival
+  LENDLE_F_NONNEG = 128,   // an integer that is not negative by its type ((ssize_t)n, n a size_t)
 };
 
 struct lendle_node {

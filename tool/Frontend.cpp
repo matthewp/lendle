@@ -1109,6 +1109,22 @@ private:
         ival = ER.Val.getInt().getExtValue();
       }
     }
+    // a value of unsigned type, converted: a count, never a negative status
+    if (E->getType()->isIntegerType() && !(flags & LENDLE_F_ICONST)) {
+      const Expr *L = E;
+      for (int d = 0; L && d < 16; d++) {
+        L = L->IgnoreParens();
+        QualType LT = L->getType();
+        if (LT->isUnsignedIntegerType() && !LT->isBooleanType()) {
+          flags |= LENDLE_F_NONNEG;
+          break;
+        }
+        auto *CE = dyn_cast<CastExpr>(L);
+        if (!CE || !CE->getSubExpr()->getType()->isIntegerType())
+          break;
+        L = CE->getSubExpr();
+      }
+    }
     lendle_node &n = nodes[id];
     n.kind = kind;
     n.op = op;

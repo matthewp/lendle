@@ -4434,6 +4434,14 @@ lifetimes(r) static int32_t ret_outcome(struct LT(fa, r) *F, const struct LT(sta
   const struct lendle_node *rn = &F->nodes[a];
   if (rn->flags & LENDLE_F_ICONST)
     return self_outcome(F, LENDLE_REL_EQ, rn->ival);
+  // a count (an unsigned value, converted): under ok_unless(-1), a success
+  // (f11)
+  if (rn->flags & LENDLE_F_NONNEG) {
+    struct rset nn = {false, 0, INT64_MAX};
+    uint8_t o = status_outcome(nn, F->self->ok_rel, F->self->ok_k);
+    if (o != OUT_UNKNOWN)
+      return o;
+  }
   struct LT(absval, r) v = val(F, a);
   if (v.k == V_NULL)
     return self_outcome(F, LENDLE_REL_EQ, 0);

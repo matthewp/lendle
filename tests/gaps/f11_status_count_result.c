@@ -25,7 +25,7 @@ ok_unless(-1) ssize_t slurp(const char *path, char *own *uninit on_ok out) {
   size_t n = fread(buf, 1, 4096, f);
   fclose(f);
   *out = buf;
-  return (ssize_t)n; // known-fp: '*out' holds an owned pointer on a return that fails
+  return (ssize_t)n; // a count: a success (FIXED in the restructure)
 }
 
 int main(int argc, char **argv) {

@@ -630,7 +630,6 @@ KNOWN_GAPS = {
 # (cell, substring of the line, message, "ok" or "bad")
 UNINIT_X = "use of uninitialized owned pointer 'x'"
 KNOWN_FPS = [
-    ("status_return__count", "return (ssize_t)n;", "holds an owned pointer on a return that fails", "ok"),
     # a status turned into a flag isn't followed (f12)
     ("status_test__flag", "use(x);", UNINIT_X, "ok"),
     ("status_test__flag", "free(x);", UNINIT_X, "ok"),
