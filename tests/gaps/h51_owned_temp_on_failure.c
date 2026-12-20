@@ -26,7 +26,7 @@ ok_if(true) bool list_add(struct list *l, char *own on_ok s) {
 }
 
 void add_copy(struct list *l, const char *s) {
-  if (!list_add(l, strdup(s))) // known-gap: leaks the owned pointer returned by 'strdup'
+  if (!list_add(l, strdup(s))) // expect-error: leaks the owned pointer returned by 'strdup'
     fprintf(stderr, "list full\n");
 }
 
@@ -38,7 +38,7 @@ void add_copy_var(struct list *l, const char *s) {
 } // expect-error: 'd' may leak
 
 char *own grow_copy(const char *s) {
-  char *own q = realloc(strdup(s), (size_t)-1 / 2); // fails; the copy leaks // known-gap: leaks the owned pointer returned by 'strdup'
+  char *own q = realloc(strdup(s), (size_t)-1 / 2); // fails; the copy leaks // expect-error: leaks the owned pointer returned by 'strdup'
   return q;
 }
 

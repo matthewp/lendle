@@ -606,6 +606,22 @@ def status_cells():
          ['*out = strdup("x");', "return (ssize_t)n; //?"],
          "'*out' holds an owned pointer on a return that fails",
          bad_params="char *own *uninit on_ok out, size_t n", ret="ok_unless(-1) ssize_t")
+    # an owned temporary given to a parameter taken on one outcome only
+    for ctx, decl, call in [("on_ok", "ok_if(0) int keep(char *own on_ok s);", "keep(%s) != 0"),
+                            ("on_err", "ok_if(0) int keep(char *own on_err s);", "keep(%s) == 0"),
+                            ("realloc", "", "!realloc(%s, 64)")]:
+        bad_call = call % 'strdup("x")'
+        ok_call = call % "d"
+        if ctx == "realloc":
+            cell("status_temp", ctx, decl + "\n",
+                 ["char *own q = realloc(strdup(\"x\"), 64); //!", "free(q);"],
+                 ["char *own d = strdup(\"x\");", "char *own q = realloc(d, 64);", "if (!q) {", "  free(d);", "  return;", "}", "free(q);"],
+                 "leaks the owned pointer returned by 'strdup'")
+        else:
+            cell("status_temp", ctx, decl + "\n",
+                 ["if (" + bad_call + ") {} //!"],
+                 ["char *own d = strdup(\"x\");", "if (" + ok_call + ")", "  free(d);"],
+                 "leaks the owned pointer returned by 'strdup'")
 
 
 def build():

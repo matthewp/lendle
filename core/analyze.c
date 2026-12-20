@@ -4175,6 +4175,13 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
         } else {
           flow_own(F, S, &v, d, aloc);
         }
+        // a temporary taken on one outcome only: on the other nobody owns
+        // it, as nothing names it (list_add(l, strdup(s)), h51)
+        if (known && v.own_temp && F->reporting &&
+            (sig->eff[i].self[OK_SIDE] == POST_UNTOUCHED ||
+             sig->eff[i].self[ERR_SIDE] == POST_UNTOUCHED))
+          err(F, aloc, LENDLE_D_OwnTempTakenOnOne, 2, callee_name(F, v.callee, ""),
+              callee_name(F, sig->name, "the callee"));
         moved = true;
         for (uint32_t j = 0; j < sig->pargs[i].n; j++)
           lt_union(A, &byLt, sig->pargs[i].v[j], v.inner);
