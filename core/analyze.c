@@ -2999,6 +2999,20 @@ enum { ESC_STORE, ESC_RETURN, ESC_STATIC, ESC_REGION, ESC_REGION_OUT, ESC_OUT };
 
 lifetimes(r) static bool arena_param(struct LT(fa, r) *F, const struct LT(sig, r) *s, int32_t i);
 
+// The arena parameter that a loan in LS borrows memory inside of (a place
+// reached through it), or -1.
+lifetimes(r) static int32_t arena_interior(struct LT(fa, r) *F, const struct iset *ls) {
+  for (uint32_t i = 0; i < iset_size(ls); i++) {
+    struct loan L = F->loans[ls->v[i]];
+    if (L.place < 0 || p_depth(F, L.place) == 0 || p_proj(F, L.place, 0) != PK_DEREF)
+      continue;
+    int32_t root = p_root(F, L.place);
+    if (is_param(F, root) && arena_param(F, F->self, F->vars[root].param))
+      return root;
+  }
+  return -1;
+}
+
 lifetimes(r) static void check_escape(struct LT(fa, r) *F, const struct iset *ls,
                                       const lendle_id *allowed, uint32_t nallowed,
                                       lendle_loc loc, int how) {
@@ -3130,6 +3144,17 @@ lifetimes(r) static void check_lt_dest(struct LT(fa, r) *F, lendle_id lt,
       arena_param(F, F->self, F->vars[p_root(F, v->place)].param)) {
     err(F, loc, LENDLE_D_RegionArenaKept, 1, var_name(F, p_root(F, v->place)), NULL);
     return;
+  }
+  // ...nor anything in it: a field's address, an array field, what an
+  // owned field points to (h62). Callers may pass a local arena, so
+  // memory inside it is the caller's, not region memory. What is
+  // allocated from it (a 'region result of a call given it) is.
+  if (lt == F->T->s_region) {
+    int32_t ar = arena_interior(F, ls);
+    if (ar >= 0) {
+      err(F, loc, LENDLE_D_RegionArenaKept, 1, var_name(F, ar), NULL);
+      return;
+    }
   }
   if (lt == F->T->s_static)
     check_static(F, ls, loc);
@@ -3633,6 +3658,12 @@ lifetimes(r) static struct LT(absval, r) read_place(struct LT(fa, r) *F,
       v.inner = drop_base_region(F, drop_placeholder(F, v.inner, root));
     }
     v.inner_owner = root;
+    // A pointer read out of an arena parameter (cfg->motd): what it points
+    // to belongs to the arena's owner, not the region, so it borrows the
+    // field it was read from (h62). ('region fields hold region memory.)
+    if (a.is_ptr && !(ann_borrow(&a) && a.lt == F->T->s_region) && is_param(F, root) &&
+        p_proj(F, p, 0) == PK_DEREF && arena_param(F, F->self, F->vars[root].param))
+      v.outer = iset_add(F->A, v.outer, mk_loan(F, e, n->loc, p, false));
     // A mut pointer read through a borrow is a reborrow and can't outlive
     // it. A shared one is copied out with its own lifetime.
     // (Region memory isn't borrowed exclusively: a mut(region) pointer is
@@ -3741,15 +3772,17 @@ lifetimes(r) static struct LT(absval, r) assign(struct LT(fa, r) *F,
   // (p = malloc(n)) == NULL: the value is held by p now, and the value of
   // the assignment is p's: `a = b = strdup(s)` moves b into a, and
   // `take(a = strdup(s))` moves a (h71)
+  // (a borrow or raw pointer is the same value in both: `a = b = x`
+  // copies x into each, as before)
   v.own_temp = false;
   v.own_struct = false;
-  v.fresh = v.zeroed = false;
-  v.has_place = true;
-  v.place = p;
-  v.ann = a;
-  v.arm_a = v.arm_b = -1;
-  v.untracked = UT_NONE;
-  if (ann_own(&a)) {
+  if (ann_own(&a) && !a.is_array) {
+    v.fresh = v.zeroed = false;
+    v.has_place = true;
+    v.place = p;
+    v.ann = a;
+    v.arm_a = v.arm_b = -1;
+    v.untracked = UT_NONE;
     v.k = V_OWN;
     v.has_addr = false;
     v.derived = false;

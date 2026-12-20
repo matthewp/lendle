@@ -15,6 +15,13 @@
 // Matrix: no cell for the arena rule. Missing row: "arena parameter kept"
 // x what is kept (itself, an interior pointer, a field's value, a call
 // result) x where (field, global, sink argument, result).
+// FIXED: the body may keep nothing inside an arena parameter either: a
+// field's address, an array field, a pointer read out of it (what an
+// owned field points to), whether stored in a field, a global, a local
+// that is kept, or given to a sink. All borrow the arena's storage, which
+// callers may own as a local. What is allocated from the arena (a 'region
+// result of a call given it, f13) is region memory and may be kept, so the
+// callers below stay correct: the callees that kept pointers are rejected.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,18 +54,18 @@ void keep_config(struct holder *h, const struct config *ref(region) cfg) {
 
 // ...but pointers into it are kept without a word
 void person_from(person *p, const struct config *ref(region) cfg) {
-  p->name = cfg->name;        // known-gap: 'cfg' is an arena
-  p->verbose = &cfg->verbose; // known-gap: 'cfg' is an arena
+  p->name = cfg->name;        // expect-error: 'cfg' is an arena
+  p->verbose = &cfg->verbose; // expect-error: 'cfg' is an arena
 }
 void person_motd(person *p, const struct config *ref(region) cfg) {
-  p->name = cfg->motd; // the owned buffer it points to // known-gap: 'cfg' is an arena
+  p->name = cfg->motd; // the owned buffer it points to // expect-error: 'cfg' is an arena
 }
 void remember(const struct config *ref(region) cfg) {
-  last_name = cfg->name; // known-gap: 'cfg' is an arena
+  last_name = cfg->name; // expect-error: 'cfg' is an arena
 }
 void set_name(person *p, const char *ref(region) s) { p->name = s; }
 void person_via_sink(person *p, const struct config *ref(region) cfg) {
-  set_name(p, cfg->name); // known-gap: 'cfg' is an arena
+  set_name(p, cfg->name); // expect-error: 'cfg' is an arena
 }
 
 // callers: a local or heap config is accepted, because it is "an arena"
