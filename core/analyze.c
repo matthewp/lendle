@@ -1260,10 +1260,16 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
   // (or a decided one and a constant), make the test pending again
   // (repend): each side's bits are that outcome's. The same outcome twice
   // stays decided (jst).
-  int32_t jvar = -1, jm = 0, jx = 0, jy = 0, jst = 0;
-  uint8_t jxo = 0, jyo = 0;
-  bool repend = false;
-  for (uint32_t i = 0; i < into->status.n && jvar < 0; i++) {
+  // (Each status variable is joined so, up to JMAX of them: two statuses
+  // carried round a loop, f16.)
+  enum { JMAX = 4 };
+  struct {
+    int32_t var, m, x, y, st;
+    uint8_t xo, yo;
+    bool repend;
+  } J[JMAX];
+  uint32_t nj = 0;
+  for (uint32_t i = 0; i < into->status.n && nj < JMAX; i++) {
     const struct iset *sa = into->status.v[i].s;
     const struct iset *sb = vm_get(&from->status, into->status.v[i].var);
     if (iset_size(sa) != 1 || iset_size(sb) != 1)
@@ -1271,6 +1277,9 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
     int32_t x = sa->v[0], y = sb->v[0];
     if (x == y || x == 0 || y == 0)
       continue;
+    int32_t jm = 0, jx = 0, jy = 0, jst = 0;
+    uint8_t jxo = 0, jyo = 0;
+    bool repend = false;
     if (x > 0 && y > 0) {
       if (!same_pred(F, x, y))
         continue;
@@ -1298,13 +1307,28 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
         repend = true;
       }
     }
-    jvar = into->status.v[i].var;
+    // (a site another variable's join already uses: leave this one)
+    bool clash = false;
+    for (uint32_t k = 0; k < nj; k++)
+      clash |= (jx && J[k].x == jx) || (jy && J[k].y == jy) || (jm && J[k].m == jm) ||
+               (repend && J[k].repend);
+    if (clash)
+      continue;
+    J[nj].var = into->status.v[i].var;
+    J[nj].m = jm;
+    J[nj].x = jx;
+    J[nj].y = jy;
+    J[nj].st = jst;
+    J[nj].xo = jxo;
+    J[nj].yo = jyo;
+    J[nj].repend = repend;
+    nj++;
   }
   // No variable, but each side's only pending call site has the same test
   // (the arms of `c ? f(&b) : g(&b)`): merge them too. Nothing else can
   // refer to either site alone afterwards, as neither ran on the other
   // side.
-  if (jvar < 0 && F->nsites > 1) {
+  if (nj == 0 && F->nsites > 1) {
     int32_t x = 0, y = 0;
     bool one = true;
     for (uint32_t i = 0; i < into->owned.n && one; i++)
@@ -1314,11 +1338,20 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
       if (from->owned.v[i].ver)
         one = !y || y == from->owned.v[i].ver, y = from->owned.v[i].ver;
     if (one && x && y && x != y && same_pred(F, x, y)) {
-      jm = x < y ? x : y;
-      jx = x;
-      jy = y;
+      J[0].var = -1;
+      J[0].m = x < y ? x : y;
+      J[0].x = x;
+      J[0].y = y;
+      J[0].st = 0;
+      J[0].xo = J[0].yo = 0;
+      J[0].repend = false;
+      nj = 1;
     }
   }
+  int32_t krep = -1;
+  for (uint32_t k = 0; k < nj && krep < 0; k++)
+    if (J[k].repend)
+      krep = (int32_t)k;
   struct LT(ownvec, r) out = F->jscratch;
   out.n = 0;
   own_reserve(F->A, &out, into->owned.n + from->owned.n);
@@ -1350,21 +1383,31 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
     m.bits = e.bits | f.bits;
     if (!m.where)
       m.where = f.where;
-    bool ta = jm && e.ver && e.ver == jx, tb = jm && f.ver && f.ver == jy;
-    if (ta || tb || (repend && e.bits != f.bits)) {
-      m.ver = (uint8_t)jm;
+    int32_t kx = -1, ky = -1;
+    for (uint32_t k = 0; k < nj; k++) {
+      if (J[k].m && e.ver && e.ver == J[k].x)
+        kx = (int32_t)k;
+      if (J[k].m && f.ver && f.ver == J[k].y)
+        ky = (int32_t)k;
+    }
+    bool ta = kx >= 0, tb = ky >= 0;
+    int32_t kk = ta ? kx : tb ? ky : krep >= 0 && e.bits != f.bits ? krep : -1;
+    if (ta && tb && kx != ky)
+      kk = -1; // tagged by two different joins: neither
+    if (kk >= 0) {
+      m.ver = (uint8_t)J[kk].m;
       m.okb = m.errb = 0;
       if (ta) {
         m.okb |= e.okb;
         m.errb |= e.errb;
       } else {
-        fold_out(&m, jxo, e.bits);
+        fold_out(&m, J[kk].xo, e.bits);
       }
       if (tb) {
         m.okb |= f.okb;
         m.errb |= f.errb;
       } else {
-        fold_out(&m, jyo, f.bits);
+        fold_out(&m, J[kk].yo, f.bits);
       }
     } else if (!ina && !inb && e.ver && e.ver == f.ver) {
       m.okb |= f.okb;
@@ -1428,8 +1471,9 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
   for (uint32_t i = 0; i < from->status.n; i++) {
     const struct iset *old = vm_get(&into->status, from->status.v[i].var);
     const struct iset *u = iset_union(F->A, old ? old : iset_one(F->A, 0), from->status.v[i].s);
-    if (from->status.v[i].var == jvar)
-      u = iset_one(F->A, jst ? jst : jm); // see above
+    for (uint32_t k = 0; k < nj; k++)
+      if (from->status.v[i].var == J[k].var)
+        u = iset_one(F->A, J[k].st ? J[k].st : J[k].m); // see above
     if (!iset_eq(u, old)) {
       vm_set(F->A, &into->status, from->status.v[i].var, u);
       changed = true;

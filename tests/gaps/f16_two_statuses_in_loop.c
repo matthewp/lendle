@@ -5,6 +5,8 @@
 // edge don't: one of the out-parameters "may leak" and is "passed as
 // uninit while it still holds an owned pointer".
 // Rust: two Option<String> slots refilled each turn.
+// FIXED (restructure): a join merges every status variable's sides, not
+// only the first one's. (BUG_KEEP_R: the leak is still caught.)
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,11 +34,13 @@ void poll(int rounds) {
       l = NULL;
     }
     lrc = next_line(0, &l);
+#ifndef BUG_KEEP_R
     if (rrc == 0) {
       free(r);
       r = NULL;
     }
-    rrc = next_line(1, &r); // known-fp: passing 'r' as uninit leaks 'r', which still holds an owned pointer
+#endif
+    rrc = next_line(1, &r); // expect-error(BUG_KEEP_R): passing 'r' as uninit leaks 'r', which still holds an owned pointer
     if (lrc == 0 && rrc == 0)
       printf("%s %s\n", l, r);
   }
@@ -44,7 +48,7 @@ void poll(int rounds) {
     free(l);
   if (rrc == 0)
     free(r);
-} // known-fp: 'r' may leak
+} // expect-error(BUG_KEEP_R): 'r' may leak
 
 int main(void) {
   poll(7);
