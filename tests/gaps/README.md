@@ -53,7 +53,7 @@ mutable slot, not at the later write.
 ## The cgull trial
 
 Lendle's first real-world trial (2026-12-20, report `lendle-on-cgull.md`,
-cgull's runtime, Book, template and test fixture) added 12 more, named
+cgull's runtime, Book, template and test fixture) added 12 more (plus `c13`, found while fixing `c12`), named
 `cNN_*`, from its repros:
 
 * `c01` two leaks at one `}` gave one error (the dedupe key lacked the
@@ -74,11 +74,16 @@ cgull's runtime, Book, template and test fixture) added 12 more, named
   `ok_if` and `on_ok`);
 * `c10` a pointer that owns its memory only sometimes (`known-fp`, open);
 * `c11` a region left open on purpose (`known-fp`, open);
-* `c12` a `region` borrow read from a parameter's field carries no region
-  (`known-gap`, open; found while fixing `c02`/`c03`).
+* `c12` a `region` borrow read from a parameter's field carried no region
+  (was `known-gap`, found while fixing `c02`/`c03`; fixed by treating
+  `region` as an implicit lifetime of every function, see the top-level
+  README's "Regions as an implicit lifetime");
+* `c13` a borrow handed back through an out-parameter (`T *ref(a) *out`)
+  gives the caller's pointer no loans (`known-gap`, open; found while
+  fixing `c12`, not specific to regions).
 
-Status: `c01`-`c09` are fixed; `c10`-`c12` are open, and the top-level
-README's "Known gaps" says why.
+Status: `c01`-`c09` and `c12` are fixed; `c10`, `c11` and `c13` are open,
+and the top-level README's "Known gaps" says why.
 
 ## The curl trial
 

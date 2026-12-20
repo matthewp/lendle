@@ -78,7 +78,7 @@ checker core (see "How it works") instead of checking.
 | `ok_if(K) int f(...)` / `ok_unless(K)` | before a function: it succeeds when its result is (isn't) `K`. A pointer result means success when it is non-NULL without saying so; a `bool` result is normalised (`true` = ok) |
 | `T *own on_ok p`, `T *own *uninit on_ok out`, `T *clear on_err p` | after a parameter's other annotations: its effect (`own`: taken; an out-parameter: written; `drop`/`clear`: released; `uninit`: filled) happens only when the call succeeds (`on_ok`) or fails (`on_err`); otherwise the argument is as it was. Rust's `Result<T, E>`: failure gives you nothing, or gives the value back |
 | `alloc_like` / `zalloc_like` / `realloc_like` / `dealloc_like` | before a function: it behaves like `malloc` / `calloc` / `realloc` / `free` (named after Rust's `GlobalAlloc`), whatever else it takes (`__FILE__`, `__LINE__`, a context) |
-| `ref(region)` / `mut(region)` | belongs to the innermost open region (see below); a `ref(region)` field, or a parameter the function keeps, takes only region memory (or `'static`), never a local |
+| `ref(region)` / `mut(region)` | belongs to the innermost open region (see below); a `ref(region)` field, or a parameter the function keeps, takes only region memory (or `'static`), never a local. `region` is an implicit lifetime of every function: region memory read out of a parameter's struct belongs to it |
 | `lifetimes(a, b) T f(...)` | declares the lifetime names a function uses |
 | `struct lifetimes(a) iter { const int *ref(a) cur; };` | a struct with a lifetime parameter |
 | `struct LT(iter, a) it` | a struct type with its lifetime argument(s) |
@@ -358,11 +358,7 @@ works.
   `region_release(m)` call is an error if anything allocated in `m` or a
   later region is still going to be used. At a control-flow join the open
   regions must agree (a `continue` between mark and release is caught), and
-  none may be open at return. With no region open in the function and no
-  arena argument, a `region` result borrows the caller's region: it can be
-  returned as `ref(region)`/`mut(region)`, but not under an elided or named
-  lifetime (`char *upper(const char *s) { return cg_sprintf(...); }` is an
-  error), nor kept in a `'static` place. A `ref(region)` field or
+  none may be open at return. A `ref(region)` field or
   variable, and a `ref(region)` parameter of a function that returns no
   `region` borrow (so the function may keep it), take only region memory,
   `ref(region)` or `'static` borrows passed in, string literals and
@@ -370,6 +366,53 @@ works.
   released. A `ref(region)` parameter of a function that does return a
   `region` borrow is the arena the result comes from, and the result
   borrows it, so a local arena is fine there.
+* **`region` is an implicit lifetime of every function**, like a hidden
+  Rust generic `'r` (gap `c12`). Inside the function it is a placeholder,
+  as a declared lifetime is:
+  * Region memory the function didn't open a region for has lifetime
+    `region`: a `region` result from a call with no region open (and no
+    arena argument), a kept `ref(region)` parameter, and anything read
+    out of a `ref(region)`/`mut(region)` field of a parameter's struct
+    (`p->name`, `j->items[i]`, `&r->cells[k]`, also nested and through
+    owned arrays). A field with another lifetime holds that lifetime's
+    loans, not `region`.
+  * `'static` outlives `region`, not the reverse: region memory can't go
+    in a `'static` place (`saved = p->name` is an error).
+  * It can be returned as `ref(region)`/`mut(region)`, and also under the
+    lifetime of a parameter whose struct reaches a `region` field: Rust's
+    implied bound (`p: &'a T<'r>` gives `'r: 'a`), so `const char
+    *name_of(const pr *p) { return p->name; }` checks. No other lifetime
+    may take it (`char *upper(const char *s) { return cg_sprintf(...); }`
+    is still an error, as in `c03`).
+  * Region memory isn't borrowed exclusively: a `mut(region)` pointer read
+    through a borrowed parameter is copied out with the region's lifetime,
+    not reborrowed from the parameter (the region's pointers already
+    alias freely; Rust's arena handles such as `&'r Cell<T>`).
+* **At a call, the callee's `region` is the caller's current region**: the
+  innermost region open at the call, else the caller's own `region`. So a
+  `region` result borrows that region, a result under the lifetime of a
+  parameter that reaches region memory borrows it too (`n =
+  name_of(&x); cg_release(m); use(n)` is caught), and so does a struct
+  result that reaches a `region` field (`pr make(void)`). Region memory a
+  call is given (a kept `ref(region)` argument, or what a struct argument
+  reaches) flows into the struct arguments it may be stored in
+  (`set_name(&x, cg_sprintf(...))` makes `x` hold it).
+* **Nested regions.** A function that opens a region has two kinds of
+  region memory alive: its own `region` (from its parameters and callers,
+  the outer region) and the regions it opened (inner). Inner memory can't
+  outlive the release (above), can't be returned, and can't be stored
+  where the caller can see it: through a parameter's pointer or a local
+  alias of one (`p->name = cg_sprintf(...)`, `*p = x`), in a global, or
+  through a call that stores it into such a struct (`set_name(p,
+  cg_sprintf(...))`): "storing memory from a region opened in this
+  function where the caller can see it". Outer memory may go anywhere a
+  `region` borrow may, before or after the release. A local struct may
+  hold inner memory: the release check catches a later use. Loops that
+  mark and release per iteration work as before; each iteration's
+  memory is the inner region of that iteration.
+* **Annotated globals.** A store into a `ref(static)`/`ref(region)`
+  global (or a field of one) is checked like a store into caller-visible
+  memory. Unannotated globals still aren't tracked (`k01`).
 * **Unannotated pointers** take the defaults (see "Defaults"). Struct
   fields are the exception: an unannotated pointer field is an error.
   An unannotated pointer stored in memory (an element of a local array,
@@ -564,7 +607,7 @@ demos/tokenize/tokenize.c:132:16: note: this region is open on one path but not 
   "Self-check" below).
 
 * **Gap cases** (`tests/gaps/*.c`): the 71 cases of two reviews against
-  Rust's rules, the 12 of the cgull trial and 11 of the curl trial
+  Rust's rules, the 13 of the cgull trial and 11 of the curl trial
   (`tests/gaps/README.md`), the
   perf cases among them. Besides `expect-error:`, these use two
   markers that flip: `// known-gap: <text>` (Rust rejects this, lendle
@@ -577,9 +620,9 @@ Every lendle run in the tests is capped at 1500 MB of address space
 (`TEST_MEM_MB`) and 120 seconds, so a runaway analysis fails its test
 instead of taking the machine down.
 
-Current result: **215 passed, 0 failed** (6 demos with 30 bug variants, 43
+Current result: **217 passed, 0 failed** (6 demos with 30 bug variants, 44
 unit-test files, 2 of them also built without lendle, 7 self-check files
-plus the unsafe-block budget, and 94 gap cases with 28 known gaps and 3
+plus the unsafe-block budget, and 95 gap cases with 29 known gaps and 3
 known false positives left).
 The runner also fails a test whose lendle run runs out of memory, crashes
 or times out.
@@ -1032,7 +1075,9 @@ cases are `tests/gaps/c01`-`c12`. Fixed:
 
 * **Soundness.** `ref(region)` fields and kept parameters took stack
   locals (`c02`); a `region` result returned through an elided lifetime
-  lost its region (`c03`). See "Regions" under Rules.
+  lost its region (`c03`). See "Regions" under Rules. (`c12`, found
+  while fixing these, is fixed too: see "Regions as an implicit
+  lifetime" below.)
 * **Diagnostics.** Errors were deduplicated by location and kind, so a
   second leak at the same `}` went unreported (`c01`); now the arguments
   count too, and `-ferror-limit=0` is the default. Annotated
@@ -1228,6 +1273,85 @@ baseline errors; `c ? f(&b) : 0`; out-parameters that are always nulled
 on failure (cgull's `call`, which could drop the `= NULL`s);
 `T *own *mut` in/out parameters with `on_ok` (urlapi's `encode_sep`).
 
+### Regions as an implicit lifetime (gap c12)
+
+`c12` was a soundness hole found while fixing `c02`/`c03`: a `region`
+borrow read out of a parameter's struct carried no loans at all, so it
+could be kept in a `'static` place. The same gap forced cgull to wrap the
+JSON getters and D1's `find_cell` in `unsafe` (they return `j->items[i]`
+and `&r->cells[...]` as `mut(region)`). The fix treats `region` as an
+implicit lifetime parameter of every function (see "Regions" and the two
+bullets after it under Rules; unit test `region_param.c`).
+
+Design calls (the most Rust-like option each time):
+
+* **One implicit `'r` per function, with a placeholder loan per
+  parameter** whose struct reaches a `region` field (directly, in a member,
+  or through a pointer), next to the base-region loan `c03` introduced for
+  `region` results with no region open. They are all "the function's
+  `region`", which outlives the call.
+* **Implied bounds, not declared ones.** `'r` outlives a parameter's
+  lifetime exactly when that parameter's struct reaches `region` memory,
+  as `&'a T<'r>` gives Rust `'r: 'a`. Nothing to write; returning
+  `p->name` under `p`'s elided lifetime keeps working.
+* **The callee's `'r` is the caller's current region** (innermost open,
+  else its own), consistent with `c03`'s base-region loan. Memory that
+  came from an outer region but is passed while an inner one is open is
+  then treated as inner: Rust's variance would do the same (a longer
+  region coerces to the shorter one), so this can only be stricter, never
+  unsound.
+* **Region memory is shared, also when `mut`.** Reading a `mut(region)`
+  pointer out of a borrowed struct copies it with the region's lifetime
+  instead of reborrowing the struct (the cgull trial had called the
+  reborrow "Rust-faithful" and used `unsafe`). Region loans were never
+  exclusive in Lendle (two allocations in a region can alias), so this
+  matches the model: the closest Rust is an arena of `Cell`s.
+* **Inner regions are shorter than `'r`.** Their memory can't go where the
+  caller can see it, even before the release, because the caller would
+  get it after the release. Local structs may hold it.
+* **Annotated globals are caller-visible places**: a `ref(static)` global
+  needs `'static`, a `ref(region)` one (cgull's `last_error`) takes the
+  function's `region` but not an inner region. This was needed for the
+  `c12` case itself, whose `saved = p->name` went through the unchecked
+  global store path.
+
+cgull re-trial (local commit `591bb4b` on `lendle-trial`, not pushed;
+counted as before):
+
+| | before (`e5d38e6`) | after |
+|---|---|---|
+| annotated diagnostics | 0 | 0 (8 files, wasm and host) |
+| annotations | 229 (55 per KLOC) | 231 (56 per KLOC) |
+| `unsafe` sites (lines inside) | 11 (31) | 7 (27) |
+| planted bugs caught | 11 / 12 | 11 / 12, and 3 / 3 new ones in the de-`unsafe`d functions |
+| `npm test` | 90 / 90 | 90 / 90 |
+
+The four `unsafe` blocks in `find_cell`, `cg_json_at`, `cg_json_get` and
+`cg_json_path` are gone. `cg_json_path` returns its argument, so its
+parameter became `CG_REGION_MUT` (Rust needs `j: &'r` there too); that is
+the two extra annotations. The remaining seven are the region list in
+`cg_release`, `keep()` (Rust's `Box::leak`), two `xfree` of region
+strings, the maybe-owned buffer (`c10`), `sbrk`, and the fixture's region
+left open (`c11`). (Earlier reports counted the lines inside as 32 for
+the same 11 sites.) The planted bugs: the old miss is still inside
+`unsafe`; the new ones are `cg_json_at` returning its parent,
+`find_cell` returning a stack copy, and `cg_json_get` caching the hit in
+a `ref(static)` static.
+
+The curl slice (local `eaeecde`) gives byte-identical output with the old
+and new binary, 0 diagnostics in the slice, 13 / 14 planted bugs.
+
+No earlier test, demo or bug variant changed output except `c12` itself.
+`make bench` is unchanged except `wide:1600`, 2.03 s to 2.08 s (+2%,
+consistent). Its profile grows only in join/copy/compare, code this change
+doesn't touch, on an input without structs; built with
+`-falign-functions=64 -falign-loops=64` the two binaries differ by under
+1% (2.04 s vs 2.06 s), so it is mostly code alignment.
+
+Still open: `c11` (a region left open on purpose needs a "maybe open"
+mark whose memory joins the enclosing region; it didn't fall out of this
+work) and the new `c13` (borrowed out-parameters).
+
 ## What is not checked (honest limitations)
 
 * **Intraprocedural only.** Callees are trusted to honour their
@@ -1243,7 +1367,9 @@ on failure (cgull's `call`, which could drop the `= NULL`s);
   only parameter loans are filtered by the field's lifetime. That can give
   false positives with several lifetimes on one struct inside one function.
 * **No outlives relations between named lifetimes** (Rust's `'a: 'b`).
-  Different names are unrelated.
+  Different names are unrelated. The one exception is implied: the
+  implicit `region` outlives the lifetime of a parameter whose struct
+  reaches a `region` field (see Rules).
 * **Writes into caller-visible memory are only partly checked.**
   `param->field = borrow`, `param->a.b = borrow` and `*param = struct
   value` are checked against the struct's lifetimes in the caller, also
@@ -1270,7 +1396,8 @@ on failure (cgull's `call`, which could drop the `= NULL`s);
   which is why the demos use them.
 * **Interior mutability** (`Cell`) can't be expressed; the arena in
   `core/arena.c` needs `unsafe` for it.
-* **Globals are not tracked.**
+* **Globals are not tracked**, except that a store into a global
+  annotated `ref(static)` or `ref(region)` is checked.
 * **Null tracking** only understands direct tests of a place (`p`, `!p`,
   `p == NULL`, through `&&`/`||` and `__builtin_expect`) and of a borrow
   holding an owner's exact value, not facts derived by other means.
@@ -1313,13 +1440,18 @@ on failure (cgull's `call`, which could drop the `= NULL`s);
   * `b08` (c): a compound literal with an owned field
     (`show(&(struct str){strdup(s), n})`) leaks unseen: like `h18`, the
     literal's lifetime isn't ended at its block.
-  * From the cgull trial (`c10`-`c12`): a pointer that owns its memory
-    only sometimes (a small-buffer optimisation, Rust's `Cow`), a region
-    left open on purpose, and a `region` borrow read out of a parameter's
-    struct field, which carries no region (so it can be kept in a
-    `'static` place). These are rare enough for `unsafe`. (`c09`, a
-    status that says whether an out-parameter was filled, is fixed with
-    `ok_if` and `on_ok`.)
+  * From the cgull trial (`c10`, `c11`): a pointer that owns its memory
+    only sometimes (a small-buffer optimisation, Rust's `Cow`), and a
+    region left open on purpose (it would need a mark that may stay
+    open, whose memory then joins the enclosing region). These are rare
+    enough for `unsafe`. (`c09`, a status that says whether an
+    out-parameter was filled, is fixed with `ok_if` and `on_ok`; `c12`,
+    a `region` borrow read out of a parameter's field, by the implicit
+    `region` lifetime.)
+  * `c13`: a borrow handed back through an out-parameter (`T *ref(a)
+    *out`, also `ref(region)`) gives the caller's pointer no loans, so
+    `get(&s, b); free(b); use(s)` isn't caught. The callee's `*out = x`
+    is checked.
   * A nested call in the *condition* of a `?:` argument (`f(view(b),
     bump(b) ? 1 : 0)`) isn't seen as a later argument of `f`.
   * Writes through a pointer read out of an unannotated slot use every
