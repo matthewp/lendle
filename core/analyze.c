@@ -142,6 +142,7 @@ struct lifetimes(r) absval {
   const struct iset *ref(r) status; // the call sites it is the status of (see state)
   uint8_t okc; // OUT_OK / OUT_ERR: as this function's result, success or failure
   uint8_t untracked; // UT_*: read from (or the address of) storage with no place
+  bool decayed;      // has_addr: an array decayed to a pointer (to its elements)
 };
 
 // Outcomes of a status (enum lendle_rel tests, see outcome()).
@@ -2623,7 +2624,7 @@ lifetimes(r) static const struct iset *ref(r) targets(struct LT(fa, r) *F,
   int32_t q = -1;
   if (!v->derived) {
     if (v->has_addr)
-      q = v->addr;
+      q = v->decayed ? p_index(F, v->addr) : v->addr; // a = t->arr: its elements
     else if (v->has_place && v->ann.is_ptr && v->ann.kind != LENDLE_PK_NONE)
       q = p_deref(F, v->place);
   }
@@ -3388,7 +3389,7 @@ lifetimes(r) static void kill_loans_through(struct LT(fa, r) *F,
 // Place p is memory the caller can see: reached through a parameter's
 // pointer (directly, or through a local alias of it).
 lifetimes(r) static bool visible_place(struct LT(fa, r) *F, const struct LT(state, r) *S, int32_t p) {
-  for (int k = 0; k < 2 && p >= 0; k++) {
+  for (int k = 0; k < 8 && p >= 0; k++) {
     if (is_param(F, p_root(F, p)) && p_depth(F, p) > 0 && p_proj(F, p, 0) == PK_DEREF)
       return true;
     int32_t t = alias_one(aliases(F, S, p));
@@ -3464,7 +3465,7 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
   {
     // ...and through a local alias of the parameter (w = out; w->p = x,
     // or pp = &out->p; *pp = x)
-    int32_t t = alias_one(aliases(F, S, p));
+    int32_t t = canon(F, S, p);
     if (t >= 0 && t != p) {
       struct ann ta = place_ann(F, t);
       check_store_escape(F, t, &ta, outer, v, loc);
@@ -4299,7 +4300,7 @@ lifetimes(r) static void out_store(struct LT(fa, r) *F, struct LT(state, r) *S,
     struct LT(absval, r) x = av_unknown();
     x.k = V_BORROW;
     check_store_escape(F, q, &qa, ls, &x, loc);
-    int32_t t = alias_one(aliases(F, S, q));
+    int32_t t = canon(F, S, q);
     if (t >= 0 && t != q) {
       struct ann ta = place_ann(F, t);
       check_store_escape(F, t, &ta, ls, &x, loc);
@@ -5129,6 +5130,7 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
       if (p >= 0) {
         v.k = V_BORROW;
         v.has_addr = true;
+        v.decayed = true;
         v.addr = p;
         v.inner = vm_get(&S->inner, p_root(F, p));
         v.inner_owner = p_root(F, p);

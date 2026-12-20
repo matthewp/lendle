@@ -48,13 +48,13 @@ void three_levels(struct view *x) {
   char buf[16] = "three levels";
   const char **pp = &x->p;
   const char ***ppp = &pp;
-  **ppp = buf; // known-gap: storing a reference to local variable 'buf' where the caller can see it
+  **ppp = buf; // expect-error: storing a reference to local variable 'buf' where the caller can see it
 }
 
 void decayed_alias(struct table *t) {
   char buf[16] = "decayed";
   struct view *a = t->arr;
-  a->p = buf; // known-gap: storing a reference to local variable 'buf' where the caller can see it
+  a->p = buf; // expect-error: storing a reference to local variable 'buf' where the caller can see it
 }
 
 static void smash(void) { // reuse the dead frame
