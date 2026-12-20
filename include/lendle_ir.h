@@ -187,7 +187,7 @@ struct lendle_node {
   lendle_loc loc;    // where it begins
   lendle_id a, b;
   lendle_id var;
-  lendle_id field;
+  lendle_id field;   // MEMBER: the field; COND: the test, when it is a status (a local or a call)
   lendle_id sig;
   lendle_id free_sig; // ICAST LTOR: signature of the call it is an argument of
   struct lendle_list list;

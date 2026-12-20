@@ -934,6 +934,17 @@ private:
       kind = LENDLE_N_COND;
       a = node(CO->getTrueExpr());
       b = node(CO->getFalseExpr());
+      // the test, if a status (`rc ? 1 : 0`): the read of rc, whose value
+      // carries rc's status, or the call
+      if (statusNode(CO->getCond()) >= 0) {
+        const Expr *Cnd = CO->getCond()->IgnoreParens();
+        while (auto *IC = dyn_cast<ImplicitCastExpr>(Cnd)) {
+          if (IC->getCastKind() == CK_LValueToRValue)
+            break;
+          Cnd = IC->getSubExpr()->IgnoreParens();
+        }
+        field = node(Cnd);
+      }
     } else if (auto *SE = dyn_cast<StmtExpr>(E)) {
       // ({ ...; x; }) has the value of its last expression statement
       const CompoundStmt *CS = SE->getSubStmt();
@@ -1250,6 +1261,16 @@ private:
     if (!Cd)
       return;
     Cd = Cd->IgnoreParenImpCasts();
+    // `if (a && f(&out))`: the block that branches on the whole condition
+    // is the one that evaluated its last operand (the earlier operands
+    // branch in blocks of their own, on the operator), so its outcome is
+    // that operand's
+    if (!isa<BinaryOperator>(Tm) || !cast<BinaryOperator>(Tm)->isLogicalOp())
+      while (auto *LO = dyn_cast<BinaryOperator>(Cd)) {
+        if (!LO->isLogicalOp())
+          break;
+        Cd = LO->getRHS()->IgnoreParenImpCasts();
+      }
     bool neg = false;
     for (;;) {
       if (auto *UO = dyn_cast<UnaryOperator>(Cd); UO && UO->getOpcode() == UO_LNot) {

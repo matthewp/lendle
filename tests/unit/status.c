@@ -124,10 +124,11 @@ void double_give(char *own p) {
     free(p); // expect-error: use of moved value 'p'
 } // expect-error: owned parameter 'p' leaks
 
+enum code other(void);
 void stale(void) {
   char *own d;
   enum code rc = get(1, &d);
-  rc = OK; // the status is lost
+  rc = other(); // the status is lost
   if (rc)
     return; // expect-error: 'd' leaks
   free(d); // expect-error: use of uninitialized owned pointer 'd'
@@ -140,6 +141,113 @@ void addr_taken(void) {
   if (*prc)
     return; // expect-error: 'd' leaks
   free(d); // expect-error: use of uninitialized owned pointer 'd'
+}
+
+// a chain of calls through one status variable (curl's `result =
+// curlx_dyn_add(..); if(!result) result = curlx_dyn_add(..); if(result)
+// goto fail;`): a decided failure joins the next call's outcome
+struct dyn {
+  char *own bufr;
+  size_t len;
+};
+void dyn_init(struct dyn *uninit s);
+ok_if(0) int dyn_add(struct dyn *clear on_err s, const char *str);
+char *own dyn_take(struct dyn *clear s);
+
+char *own chain(const char *a, int amp) {
+  struct dyn d;
+  int result;
+  dyn_init(&d);
+  result = dyn_add(&d, a);
+  if (!result && amp)
+    result = dyn_add(&d, "&");
+  if (!result)
+    result = dyn_add(&d, a);
+  if (result)
+    goto nomem;
+  return dyn_take(&d);
+nomem:
+  return NULL;
+}
+
+char *own chain_not_status(const char *a, int x) {
+  struct dyn d;
+  int result;
+  dyn_init(&d);
+  result = dyn_add(&d, a);
+  if (!result)
+    result = x; // not a status
+  if (result)
+    return NULL; // expect-error: 'd.bufr' leaks
+  return dyn_take(&d);
+}
+
+ok_if(0) int chain_forward(struct dyn *clear on_err d, const char *a) {
+  int result = dyn_add(d, a);
+  if (!result)
+    result = dyn_add(d, a);
+  return result;
+}
+
+// the call as the last operand of && or ||
+char *own logical(const char *a, int n) {
+  struct dyn d;
+  dyn_init(&d);
+  if (dyn_add(&d, a))
+    return NULL;
+  if (n && dyn_add(&d, "/"))
+    return NULL;
+  if (!n || dyn_add(&d, "x"))
+    return NULL; // expect-error: 'd.bufr' leaks
+  return dyn_take(&d);
+}
+
+// c ? f(&b) : g(&b) with the same test
+ok_if(0) int dyn_addc(struct dyn *clear on_err s, char c);
+char *own conditional(const char *p, char sep) {
+  struct dyn d;
+  dyn_init(&d);
+  for (; *p; p++) {
+    int result = (*p == sep) ? dyn_add(&d, "%2F") : dyn_addc(&d, *p);
+    if (result)
+      return NULL;
+  }
+  return dyn_take(&d);
+}
+
+void constant(void) {
+  char *own d;
+  enum code rc = get(1, &d);
+  rc = OK;
+  if (rc)
+    return; // never taken: rc is OK
+  free(d); // expect-error: use of uninitialized owned pointer 'd'
+}
+
+// a loop that appends until it fails, and `return result ? 1 : 0`
+// (curl's dedotdotify)
+size_t dyn_len(const struct dyn *s);
+void dyn_free(struct dyn *clear s);
+ok_if(0) int dedot(const char *in, int n, char *own *uninit on_ok outp) {
+  struct dyn out;
+  int result = 0;
+  *outp = NULL;
+  dyn_init(&out);
+  while (n && !result) {
+    result = dyn_add(&out, in);
+    n--;
+  }
+  if (!result) {
+    if (dyn_len(&out))
+      *outp = dyn_take(&out);
+    else {
+      dyn_free(&out);
+      *outp = strdup("");
+      if (!*outp)
+        return 1;
+    }
+  }
+  return result ? 1 : 0;
 }
 
 // --- callee side

@@ -231,6 +231,7 @@ struct lifetimes(r) fa {
   // and back, and how each block's return ends (OUT_*, or a call site
   // whose status it returns as its own, negated)
   uint8_t *mut(r) site_of;
+  uint8_t *mut(r) stvar; // per variable: has held a call's status
   int32_t *mut(r) site_node;
   uint32_t nsites;
   int32_t *mut(r) ret_out;
@@ -1066,6 +1067,60 @@ lifetimes(r) static bool join_fresh_fields(struct LT(fa, r) *F, struct LT(state,
   return join_rec_fields(F, into, from, p_deref(F, v), a.rec, 0);
 }
 
+// A status a branch has decided: what call site SITE's test said (the
+// status map keeps it, negated, in place of the site), so that a chain
+// `rc = f(&b); if (!rc) rc = g(&b); if (rc) goto fail;` still knows at
+// the last test what failing means for b.
+// A status variable holding a constant (`CURLcode result = CURLE_OK;`)
+// is kept as konst(k), below the decided ones, for small k.
+#define KONST_BASE (-1024)
+#define KONST_MAX (1 << 20)
+static int32_t decided(int32_t site, uint8_t out) { return -(site * 2 + (out == OUT_OK)); }
+static bool is_decided(int32_t x) { return x < 0 && x > KONST_BASE; }
+static int32_t decided_site(int32_t d) { return -d / 2; }
+static uint8_t decided_out(int32_t d) { return ((-d) & 1) ? OUT_OK : OUT_ERR; }
+static int32_t konst(int64_t k) { return KONST_BASE - (int32_t)k; }
+static bool is_konst(int32_t x) { return x <= KONST_BASE; }
+static int64_t konst_val(int32_t x) { return KONST_BASE - x; }
+lifetimes(r) static uint8_t site_outcome(const struct LT(fa, r) *F, int32_t site, int64_t k);
+
+// Node E is an integer constant (through casts): its value.
+lifetimes(r) static bool const_of(const struct LT(fa, r) *F, int32_t e, int64_t *k) {
+  while (e >= 0 && (F->nodes[e].kind == LENDLE_N_ICAST || F->nodes[e].kind == LENDLE_N_FULL) &&
+         !(F->nodes[e].flags & LENDLE_F_ICONST))
+    e = F->nodes[e].a;
+  if (e < 0 || !(F->nodes[e].flags & LENDLE_F_ICONST))
+    return false;
+  *k = F->nodes[e].ival;
+  return true;
+}
+
+// What a status value X that is not a pending site says under site
+// SITE's test, if anything.
+lifetimes(r) static uint8_t settled_out(const struct LT(fa, r) *F, int32_t x, int32_t site);
+
+lifetimes(r) static bool same_pred(const struct LT(fa, r) *F, int32_t s1, int32_t s2) {
+  const struct LT(sig, r) *a = &F->sigs[F->nodes[F->site_node[s1]].sig];
+  const struct LT(sig, r) *b = &F->sigs[F->nodes[F->site_node[s2]].sig];
+  return a->ok_rel == b->ok_rel && a->ok_k == b->ok_k;
+}
+
+// Bits of a side where the status's outcome is OUT (or either, 0).
+static void fold_out(struct ownent *e, uint8_t out, uint8_t bits) {
+  if (out != OUT_ERR)
+    e->okb |= bits;
+  if (out != OUT_OK)
+    e->errb |= bits;
+}
+
+lifetimes(r) static uint8_t settled_out(const struct LT(fa, r) *F, int32_t x, int32_t site) {
+  if (is_decided(x))
+    return same_pred(F, decided_site(x), site) ? decided_out(x) : OUT_UNKNOWN;
+  if (is_konst(x))
+    return site_outcome(F, site, konst_val(x));
+  return OUT_UNKNOWN;
+}
+
 // Join `from` into `into`; whether `into` changed (ignoring move/free
 // locations). A place on one side only is joined with the other side's
 // default for it.
@@ -1078,58 +1133,136 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
     return true;
   }
   bool changed = false;
+  // One status variable whose two sides can be told apart by one test,
+  // though they differ: two call sites with the same test (both join as
+  // site jm), or a pending site on one side and a decided outcome or a
+  // constant on the other (the side that can only come out one way counts
+  // its places as that outcome's). Tags at jx (into) and jy (from) become
+  // jm; an untagged side's bits join the outcomes it can have (jxo, jyo:
+  // OK, ERR, or 0 for either).
+  // Two outcomes already decided under the same test, opposite ones
+  // (or a decided one and a constant), make the test pending again
+  // (repend): each side's bits are that outcome's. The same outcome twice
+  // stays decided (jst).
+  int32_t jvar = -1, jm = 0, jx = 0, jy = 0, jst = 0;
+  uint8_t jxo = 0, jyo = 0;
+  bool repend = false;
+  for (uint32_t i = 0; i < into->status.n && jvar < 0; i++) {
+    const struct iset *sa = into->status.v[i].s;
+    const struct iset *sb = vm_get(&from->status, into->status.v[i].var);
+    if (iset_size(sa) != 1 || iset_size(sb) != 1)
+      continue;
+    int32_t x = sa->v[0], y = sb->v[0];
+    if (x == y || x == 0 || y == 0)
+      continue;
+    if (x > 0 && y > 0) {
+      if (!same_pred(F, x, y))
+        continue;
+      jm = x < y ? x : y;
+      jx = x;
+      jy = y;
+    } else if (x > 0) {
+      if (!(jyo = settled_out(F, y, x)))
+        continue;
+      jm = jx = x;
+    } else if (y > 0) {
+      if (!(jxo = settled_out(F, x, y)))
+        continue;
+      jm = jy = y;
+    } else {
+      // both settled: one needs to be decided, to give the test
+      int32_t r = is_decided(x) ? decided_site(x) : is_decided(y) ? decided_site(y) : 0;
+      if (!r || !(jxo = settled_out(F, x, r)) || !(jyo = settled_out(F, y, r)))
+        continue;
+      if (jxo == jyo) {
+        jst = decided(r, jxo);
+        jxo = jyo = 0;
+      } else {
+        jm = r;
+        repend = true;
+      }
+    }
+    jvar = into->status.v[i].var;
+  }
+  // No variable, but each side's only pending call site has the same test
+  // (the arms of `c ? f(&b) : g(&b)`): merge them too. Nothing else can
+  // refer to either site alone afterwards, as neither ran on the other
+  // side.
+  if (jvar < 0 && F->nsites > 1) {
+    int32_t x = 0, y = 0;
+    bool one = true;
+    for (uint32_t i = 0; i < into->owned.n && one; i++)
+      if (into->owned.v[i].ver)
+        one = !x || x == into->owned.v[i].ver, x = into->owned.v[i].ver;
+    for (uint32_t i = 0; i < from->owned.n && one; i++)
+      if (from->owned.v[i].ver)
+        one = !y || y == from->owned.v[i].ver, y = from->owned.v[i].ver;
+    if (one && x && y && x != y && same_pred(F, x, y)) {
+      jm = x < y ? x : y;
+      jx = x;
+      jy = y;
+    }
+  }
   struct LT(ownvec, r) out = F->jscratch;
   out.n = 0;
   own_reserve(F->A, &out, into->owned.n + from->owned.n);
   uint32_t a = 0, b = 0;
   while (a < into->owned.n || b < from->owned.n) {
-    // (a status tag survives a join only if both sides have it)
-    if (b == from->owned.n || (a < into->owned.n && into->owned.v[a].ord < from->owned.v[b].ord)) {
-      struct ownent e = into->owned.v[a];
-      uint8_t nb = e.bits | lookup_own(F, from, ord_place(F, e.ord)).bits;
-      if (nb != e.bits) {
-        e.bits = nb;
-        changed = true;
-      }
-      if (e.ver) {
-        e.ver = e.okb = e.errb = 0;
-        changed = true;
-      }
-      out.v[out.n++] = e;
-      a++;
-    } else if (a == into->owned.n || from->owned.v[b].ord < into->owned.v[a].ord) {
-      struct ownent e = from->owned.v[b];
-      struct owninfo d = lookup_own(F, into, ord_place(F, e.ord));
-      e.bits = d.bits | e.bits;
-      if (d.where)
-        e.where = d.where;
+    // (a status tag survives a join only if both sides have it, or the
+    // other side has decided that status)
+    bool ina = b == from->owned.n || (a < into->owned.n && into->owned.v[a].ord < from->owned.v[b].ord);
+    bool inb = !ina && (a == into->owned.n || from->owned.v[b].ord < into->owned.v[a].ord);
+    struct ownent e, f;
+    if (ina) {
+      e = into->owned.v[a];
+      f = e;
+      f.bits = lookup_own(F, from, ord_place(F, e.ord)).bits;
+      f.where = 0;
+      f.ver = f.okb = f.errb = 0;
+    } else if (inb) {
+      f = from->owned.v[b];
+      struct owninfo d = lookup_own(F, into, ord_place(F, f.ord));
+      e = f;
+      e.bits = d.bits;
+      e.where = d.where;
       e.ver = e.okb = e.errb = 0;
-      out.v[out.n++] = e;
-      changed = true;
-      b++;
     } else {
-      struct ownent e = into->owned.v[a];
-      struct ownent f = from->owned.v[b];
-      uint8_t nb = e.bits | f.bits;
-      if (nb != e.bits) {
-        e.bits = nb;
-        changed = true;
-      }
-      if (!e.where)
-        e.where = f.where;
-      if (e.ver != f.ver) {
-        if (e.ver)
-          changed = true;
-        e.ver = e.okb = e.errb = 0;
-      } else if (e.ver && ((e.okb | f.okb) != e.okb || (e.errb | f.errb) != e.errb)) {
-        e.okb |= f.okb;
-        e.errb |= f.errb;
-        changed = true;
-      }
-      out.v[out.n++] = e;
-      a++;
-      b++;
+      e = into->owned.v[a];
+      f = from->owned.v[b];
     }
+    struct ownent o = e, m = e;
+    m.bits = e.bits | f.bits;
+    if (!m.where)
+      m.where = f.where;
+    bool ta = jm && e.ver && e.ver == jx, tb = jm && f.ver && f.ver == jy;
+    if (ta || tb || (repend && e.bits != f.bits)) {
+      m.ver = (uint8_t)jm;
+      m.okb = m.errb = 0;
+      if (ta) {
+        m.okb |= e.okb;
+        m.errb |= e.errb;
+      } else {
+        fold_out(&m, jxo, e.bits);
+      }
+      if (tb) {
+        m.okb |= f.okb;
+        m.errb |= f.errb;
+      } else {
+        fold_out(&m, jyo, f.bits);
+      }
+    } else if (!ina && !inb && e.ver && e.ver == f.ver) {
+      m.okb |= f.okb;
+      m.errb |= f.errb;
+    } else {
+      m.ver = m.okb = m.errb = 0;
+    }
+    if (inb || m.bits != o.bits || m.ver != o.ver || m.okb != o.okb || m.errb != o.errb)
+      changed = true;
+    out.v[out.n++] = m;
+    if (!inb)
+      a++;
+    if (!ina)
+      b++;
   }
   F->jscratch = into->owned;
   into->owned = out;
@@ -1173,6 +1306,8 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
   for (uint32_t i = 0; i < from->status.n; i++) {
     const struct iset *old = vm_get(&into->status, from->status.v[i].var);
     const struct iset *u = iset_union(F->A, old ? old : iset_one(F->A, 0), from->status.v[i].s);
+    if (from->status.v[i].var == jvar)
+      u = iset_one(F->A, jst ? jst : jm); // see above
     if (!iset_eq(u, old)) {
       vm_set(F->A, &into->status, from->status.v[i].var, u);
       changed = true;
@@ -1254,6 +1389,11 @@ static uint8_t outcome(struct rset e, struct rset p) {
 }
 
 // What `x REL k` says about this function's own result, as a status.
+lifetimes(r) static uint8_t site_outcome(const struct LT(fa, r) *F, int32_t site, int64_t k) {
+  const struct LT(sig, r) *cs = &F->sigs[F->nodes[F->site_node[site]].sig];
+  return outcome(rel_set(LENDLE_REL_EQ, k), rel_set(cs->ok_rel, cs->ok_k));
+}
+
 lifetimes(r) static uint8_t self_outcome(const struct LT(fa, r) *F, uint8_t rel, int64_t k) {
   if (!F->self->status)
     return OUT_UNKNOWN;
@@ -2639,7 +2779,8 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
     vm_set(F->A, &S->marks, root, v->marks);
     // a status, and what it would mean returned (not for a variable
     // whose address is taken: it may change behind the analysis's back)
-    if (v->status && !F->vars[root].addr_taken)
+    if (v->status && !F->vars[root].addr_taken &&
+        (F->stvar[root] || iset_size(v->status) != 1 || !is_konst(v->status->v[0])))
       vm_set(F->A, &S->status, root, v->status);
     else
       vm_erase(&S->status, root);
@@ -3556,11 +3697,14 @@ lifetimes(r) static int32_t ret_outcome(struct LT(fa, r) *F, const struct LT(sta
   if (F->self->ret.is_ptr && v.has_place && ann_own(&v.ann) && !v.derived &&
       lookup_own(F, S, v.place).bits == NUL)
     return self_outcome(F, LENDLE_REL_EQ, 0);
-  if (iset_size(v.status) == 1 && v.status->v[0] > 0) {
-    int32_t site = v.status->v[0];
+  if (iset_size(v.status) == 1 && is_konst(v.status->v[0]))
+    return self_outcome(F, LENDLE_REL_EQ, konst_val(v.status->v[0]));
+  if (iset_size(v.status) == 1 && v.status->v[0] != 0) {
+    int32_t x = v.status->v[0];
+    int32_t site = x > 0 ? x : decided_site(x);
     const struct LT(sig, r) *cs = &F->sigs[F->nodes[F->site_node[site]].sig];
     if (cs->ok_rel == F->self->ok_rel && cs->ok_k == F->self->ok_k)
-      return -site;
+      return x > 0 ? -site : decided_out(x);
   }
   return OUT_UNKNOWN;
 }
@@ -3880,7 +4024,27 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
     v.outer = iset_union(A, v.outer, b.outer);
     v.inner = iset_union(A, v.inner, b.inner);
     v.marks = iset_union(A, v.marks, b.marks);
+    // `c ? f(&b) : g(&b)` with the same test: the join merged the two
+    // call sites' effects as the first one's (see join_into)
     v.status = NULL;
+    if (iset_size(a.status) == 1 && iset_size(b.status) == 1 && a.status->v[0] > 0 &&
+        b.status->v[0] > 0 && same_pred(F, a.status->v[0], b.status->v[0]))
+      v.status = iset_one(F->A, a.status->v[0] < b.status->v[0] ? a.status->v[0] : b.status->v[0]);
+    // `rc ? 1 : 0` (constants that fail and succeed as rc does): rc's
+    // status as the test read it (the joins since kept its effects
+    // pending; see join_into)
+    int64_t ka = 0, kb = 0;
+    if (n->field >= 0 && const_of(F, n->a, &ka) && const_of(F, n->b, &kb)) {
+      const struct iset *ts = val(F, n->field).status;
+      if (iset_size(ts) == 1 && ts->v[0] > 0) {
+        int32_t site = ts->v[0];
+        const struct LT(sig, r) *cs = &F->sigs[F->nodes[F->site_node[site]].sig];
+        struct rset P = rel_set(cs->ok_rel, cs->ok_k);
+        uint8_t ot = outcome(rel_set(LENDLE_REL_NE, 0), P), of = outcome(rel_set(LENDLE_REL_EQ, 0), P);
+        if (ot && of && site_outcome(F, site, ka) == ot && site_outcome(F, site, kb) == of)
+          v.status = ts;
+      }
+    }
     v.okc = a.okc == b.okc ? a.okc : OUT_UNKNOWN;
     v.own_temp = a.own_temp || b.own_temp;
     if (a.k == V_NULL && b.k == V_NULL)
@@ -3922,9 +4086,11 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
   if ((n->flags & LENDLE_F_NPC) && !(n->flags & LENDLE_F_INT))
     v.k = V_NULL;
   // CURLE_OK, -1, NULL: as this function's result, a success or not
-  if (n->flags & LENDLE_F_ICONST)
+  if (n->flags & LENDLE_F_ICONST) {
     v.okc = self_outcome(F, LENDLE_REL_EQ, n->ival);
-  else if (v.k == V_NULL)
+    if (n->ival >= 0 && n->ival < KONST_MAX)
+      v.status = iset_one(F->A, konst(n->ival));
+  } else if (v.k == V_NULL)
     v.okc = self_outcome(F, LENDLE_REL_EQ, 0);
   F->vals[e] = v;
   F->has_val[e] = 1;
@@ -4295,6 +4461,62 @@ static uint8_t edge_outcome(const struct lendle_block *bb, uint32_t succ, uint8_
   return outcome(rel_set(rel, bb->cond_k), P);
 }
 
+// Whether the edge to successor SUCC of block BB can be taken when its
+// tested value is K.
+static bool konst_edge(const struct lendle_block *bb, uint32_t succ, int64_t k) {
+  if (bb->case_kind) {
+    uint8_t kind = bb->case_kind[succ];
+    if (kind == 1)
+      return bb->case_k[succ] == k;
+    if (kind != 2)
+      return true;
+    for (uint32_t j = 0; j < bb->succs.n; j++)
+      if (bb->case_kind[j] == 1 && bb->case_k[j] == k)
+        return false;
+    return true;
+  }
+  if (bb->succs.n != 2 || bb->cond_rel == LENDLE_REL_NONE)
+    return true;
+  uint8_t rel = succ == 0 ? bb->cond_rel : neg_rel(bb->cond_rel);
+  return outcome(rel_set(LENDLE_REL_EQ, k), rel_set(rel, bb->cond_k)) != OUT_ERR;
+}
+
+// Node E (through casts and ?:) is a call with status-correlated effects.
+lifetimes(r) static bool status_call(const struct LT(fa, r) *F, int32_t e) {
+  while (e >= 0 && (F->nodes[e].kind == LENDLE_N_ICAST || F->nodes[e].kind == LENDLE_N_FULL))
+    e = F->nodes[e].a;
+  if (e < 0)
+    return false;
+  const struct lendle_node *n = &F->nodes[e];
+  if (n->kind == LENDLE_N_COND)
+    return status_call(F, n->a) || status_call(F, n->b);
+  return n->kind == LENDLE_N_CALL && n->sig >= 0 && F->sigs[n->sig].status;
+}
+
+// The status variables: locals assigned such a call's result, and, in a
+// function with a status of its own, the locals it returns (so a constant
+// kept in one says which outcome the return is). Only these keep a constant
+// as their status; elsewhere a constant would just weigh down the states.
+lifetimes(r) static void find_status_vars(struct LT(fa, r) *F) {
+  for (uint32_t e = 0; e < F->fn->nnodes; e++) {
+    const struct lendle_node *n = &F->nodes[e];
+    if (n->kind == LENDLE_N_RETURN && F->self->status && n->a >= 0) {
+      int32_t r = n->a;
+      while (r >= 0 && (F->nodes[r].kind == LENDLE_N_ICAST || F->nodes[r].kind == LENDLE_N_FULL))
+        r = F->nodes[r].a;
+      if (r >= 0 && F->nodes[r].kind == LENDLE_N_VAR && F->nodes[r].var >= 0)
+        F->stvar[F->nodes[r].var] = 1;
+    }
+    if (n->kind == LENDLE_N_BINARY && n->op == LENDLE_B_ASSIGN && n->a >= 0 &&
+        F->nodes[n->a].kind == LENDLE_N_VAR && F->nodes[n->a].var >= 0 && status_call(F, n->b))
+      F->stvar[F->nodes[n->a].var] = 1;
+    if (n->kind == LENDLE_N_DECL)
+      for (uint32_t i = 0; i + 1 < n->list.n; i += 2)
+        if (n->list.v[i] >= 0 && status_call(F, n->list.v[i + 1]))
+          F->stvar[n->list.v[i]] = 1;
+  }
+}
+
 // The effects of call site SITE as they are when it succeeded (failed).
 lifetimes(r) static void apply_site(struct LT(fa, r) *F, struct LT(state, r) *S, int32_t site,
                                     uint8_t out) {
@@ -4338,13 +4560,32 @@ lifetimes(r) static void refine_status(struct LT(fa, r) *F, struct LT(state, r) 
     if (o)
       vm_set(F->A, &S->okv, var, iset_one(F->A, o));
   }
+  // a constant, or an outcome decided under the same test: an edge the
+  // test can't take isn't taken (so `rc = 0; while (!rc) ...` doesn't
+  // carry its first pass's rc along the failure edge)
+  if (iset_size(st) == 1 && is_konst(st->v[0])) {
+    if (!konst_edge(bb, succ, konst_val(st->v[0])))
+      S->reached = false;
+    return;
+  }
+  if (iset_size(st) == 1 && is_decided(st->v[0])) {
+    int32_t ds = decided_site(st->v[0]);
+    const struct LT(sig, r) *dsig = &F->sigs[F->nodes[F->site_node[ds]].sig];
+    uint8_t eo = edge_outcome(bb, succ, dsig->ok_rel, dsig->ok_k);
+    if (eo && eo != decided_out(st->v[0]))
+      S->reached = false;
+    return;
+  }
   if (iset_size(st) != 1 || st->v[0] <= 0)
     return;
   int32_t site = st->v[0];
   const struct LT(sig, r) *cs = &F->sigs[F->nodes[F->site_node[site]].sig];
   uint8_t o = edge_outcome(bb, succ, cs->ok_rel, cs->ok_k);
-  if (o)
-    apply_site(F, S, site, o);
+  if (!o)
+    return;
+  apply_site(F, S, site, o);
+  if (var >= 0)
+    vm_set(F->A, &S->status, var, iset_one(F->A, decided(site, o)));
 }
 
 lifetimes(r) static void refine(struct LT(fa, r) *F, struct LT(state, r) *S,
@@ -4400,8 +4641,13 @@ lifetimes(r) static void prune(struct LT(fa, r) *F, struct LT(state, r) *S,
   for (uint32_t i = S->same.n; i-- > 0;)
     if (!live_in_has(F, b, S->same.v[i].var))
       vm_erase(&S->same, S->same.v[i].var);
+  // a dead status variable that has held a call's status keeps what it
+  // says while that is one thing: the joins after its last test need it
+  // to keep the paths' effects apart (see join_into)
   for (uint32_t i = S->status.n; i-- > 0;)
-    if (!live_in_has(F, b, S->status.v[i].var))
+    if (!live_in_has(F, b, S->status.v[i].var) &&
+        !(F->stvar[S->status.v[i].var] && iset_size(S->status.v[i].s) == 1 &&
+          S->status.v[i].s->v[0] != 0))
       vm_erase(&S->status, S->status.v[i].var);
   for (uint32_t i = S->okv.n; i-- > 0;)
     if (!live_in_has(F, b, S->okv.v[i].var))
@@ -4482,11 +4728,22 @@ lifetimes(r) static void run_block(struct LT(fa, r) *F, struct LT(state, r) *S,
   F->reporting = false;
 }
 
-lifetimes(r) static void dump_state(struct LT(fa, r) *F,
-                                    const struct LT(state, r) *S, int32_t b) {
-  fprintf(stderr, "  [B%d] out:", b);
-  for (uint32_t i = 0; i < S->owned.n; i++)
-    fprintf(stderr, " %s=%d", place_name(F, ord_place(F, S->owned.v[i].ord)), S->owned.v[i].bits);
+lifetimes(r) static void dump_state(struct LT(fa, r) *F, const struct LT(state, r) *S,
+                                    int32_t b, const char *what) {
+  fprintf(stderr, "  [B%d] %s:", b, what);
+  for (uint32_t i = 0; i < S->owned.n; i++) {
+    const struct ownent *o = &S->owned.v[i];
+    fprintf(stderr, " %s=%d", place_name(F, ord_place(F, o->ord)), o->bits);
+    if (o->ver) // tagged by a call site: bits on success/failure
+      fprintf(stderr, "@%d(%d/%d)", o->ver, o->okb, o->errb);
+  }
+  for (uint32_t i = 0; i < S->status.n; i++) {
+    fprintf(stderr, " %s#{", var_name(F, S->status.v[i].var));
+    const struct iset *s = S->status.v[i].s;
+    for (uint32_t k = 0; k < iset_size(s); k++)
+      fprintf(stderr, "%d,", s->v[k]);
+    fprintf(stderr, "}");
+  }
   for (uint32_t i = 0; i < S->outer.n; i++) {
     fprintf(stderr, " %s:{", var_name(F, S->outer.v[i].var));
     const struct iset *s = S->outer.v[i].s;
@@ -4747,9 +5004,11 @@ lifetimes(r) static void dataflow(struct LT(fa, r) *F) {
              "this region is open on one path but not the other");
       F->reporting = false;
     }
+    if (F->T->debug)
+      dump_state(F, &S, b, "in");
     run_block(F, &S, b, true);
     if (F->T->debug)
-      dump_state(F, &S, b);
+      dump_state(F, &S, b, "out");
     // The checks at return see the state on the edge to the exit, with
     // its null test applied: `if (p) { free(p); }` ending a function
     // leaves p null on the other edge, not leaked.
@@ -5004,9 +5263,11 @@ lifetimes(r) void analyze_fn(const struct arena *A, const struct LT(tuctx, r) *T
   F.block_stamp = arena_zalloc(A, (fn->nblocks + 1) * sizeof(uint32_t));
   F.var_stamp = arena_zalloc(A, (fn->nvars + 1) * sizeof(uint32_t));
   F.site_of = arena_zalloc(A, fn->nnodes + 1);
+  F.stvar = arena_zalloc(A, fn->nvars + 1);
   F.site_node = arena_zalloc(A, 256 * sizeof(int32_t));
   F.ret_out = arena_zalloc(A, (fn->nblocks + 1) * sizeof(int32_t));
 
+  find_status_vars(&F);
   double t0 = prof_now();
   compute_use_def(&F);
   compute_call_parents(&F);
