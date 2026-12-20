@@ -2964,8 +2964,12 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
       // &p passed for a T *own * parameter (getline's lineptr, an out
       // parameter): the callee may free or replace *p and leaves it owning
       // a value, so p must be valid before and is owned afterwards.
-      if (pa.inner_kind == LENDLE_PK_OWN && v.has_addr) {
-        int32_t q = v.addr;
+      // ...or an out-parameter passed on (call_keep(args, data) with data
+      // a T *own * itself): *data
+      if (pa.inner_kind == LENDLE_PK_OWN &&
+          (v.has_addr || (v.has_place && !v.derived && v.ann.is_ptr &&
+                          v.ann.inner_kind == LENDLE_PK_OWN && ann_borrow(&v.ann)))) {
+        int32_t q = v.has_addr ? v.addr : p_deref(F, v.place);
         struct ann qa = place_ann(F, q);
         if (ann_own(&qa) && !qa.is_array) {
           // T *own *uninit: out only. The callee sets *p without reading
@@ -3806,6 +3810,11 @@ lifetimes(r) static void refine(struct LT(fa, r) *F, struct LT(state, r) *S,
       refine_own(F, S, t->v[0], isNull);
     if (isNull)
       lset(F, &S->outer, p_root(F, p), NULL);
+    // a null T *own *uninit out has no *out to set (Rust: None)
+    if (isNull && a.is_uninit && a.inner_kind == LENDLE_PK_OWN && is_param(F, p)) {
+      erase_sub(F, S, p_deref(F, p));
+      set_own(F, S, p_deref(F, p), NUL, 0);
+    }
   }
 }
 

@@ -60,3 +60,22 @@ void forgets_to_free(void) {
   char *own d;
   get(&d);
 } // expect-error: 'd' leaks
+
+// an optional out-parameter: nothing to set when it is null
+int get_opt(char *own *uninit out) {
+  if (out)
+    *out = strdup("x");
+  return 0;
+}
+
+// passed on to another out-parameter
+int get_fwd(char *own *uninit out) {
+  int r = get(out);
+  return r;
+}
+
+int get_fwd_free(char *own *uninit out) {
+  get(out);
+  free(*out);
+  return 0; // expect-error: '*out' is moved out of a borrowed struct and not replaced before returning
+}
