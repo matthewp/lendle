@@ -49,3 +49,32 @@ owned field (its lifetime isn't ended at its block, as in `h18`), and
 the new `uninit` annotation: its plain-`T *` version is still an error by
 design. `b07` (b) is reported where the shared pointer is parked in the
 mutable slot, not at the later write.
+
+## The cgull trial
+
+Lendle's first real-world trial (2026-12-20, report `lendle-on-cgull.md`,
+cgull's runtime, Book, template and test fixture) added 12 more, named
+`cNN_*`, from its repros:
+
+* `c01` two leaks at one `}` gave one error (the dedupe key lacked the
+  arguments);
+* `c02` `ref(region)` fields and parameters took stack locals
+  (soundness);
+* `c03` a `region` borrow returned through an elided lifetime lost its
+  region (soundness);
+* `c04` annotated redeclarations (`char *ref(static) getenv(...)`) were
+  ignored;
+* `c05` a destructor taking a pointer to a caller-owned struct
+  (`sb_free(&b)`) left a "leak": fixed with `T *drop p`;
+* `c06` out-only `T *own *` parameters: fixed with `T *own *uninit`;
+* `c07` a user allocator's `void *own` result wasn't fresh memory;
+* `c08` two messages (an unannotated global moved into an owner, a
+  shared call result lent mutably);
+* `c09` status-correlated out-parameters (`known-fp`, open);
+* `c10` a pointer that owns its memory only sometimes (`known-fp`, open);
+* `c11` a region left open on purpose (`known-fp`, open);
+* `c12` a `region` borrow read from a parameter's field carries no region
+  (`known-gap`, open; found while fixing `c02`/`c03`).
+
+Status: `c01`-`c08` are fixed; `c09`-`c12` are open, and the top-level
+README's "Known gaps" says why.

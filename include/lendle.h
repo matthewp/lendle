@@ -6,6 +6,10 @@
 //   #pragma lendle unsafe(file)   the whole file: not checked, trusted
 //   unsafe int f(...) { ... }      one function: body not checked, signature trusted
 //   unsafe { ... }                 one block: no diagnostics inside
+//
+// T *uninit p    an init function's parameter: it fills every owned field
+// T *drop p      a destructor's parameter: it frees every owned field
+// T *own *uninit an out-only owned out-parameter
 #ifdef __LENDLE__
   #define own        [[clang::annotate_type("lendle.own")]]
   #define ref(a)     [[clang::annotate_type("lendle.ref", #a)]]

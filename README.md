@@ -54,6 +54,10 @@ system directories, `-isystem` paths, and anything with `#pragma clang
 system_header`). System headers are trusted, not checked. Errors use the normal clang format, with notes pointing at the
 borrow or move involved. A file that doesn't compile gets only its compile
 errors; the borrow checker skips it. The exit status is non-zero if there were errors.
+Every error is reported: lendle passes `-ferror-limit=0` (a later
+`-ferror-limit=N` among the flags still wins), and two errors at one place
+are both reported when they name different variables (two leaks at one
+`}`).
 `--debug` dumps the dataflow state per CFG block, `--profile` prints where
 the time went, and `--dump-ir` prints the IR the front end hands to the
 checker core (see "How it works") instead of checking.
@@ -68,7 +72,9 @@ checker core (see "How it works") instead of checking.
 | `ref(_)` / `mut(_)` | anonymous lifetime (elided) |
 | `ref(static)` | lives forever (string literals, globals) |
 | `struct sb *uninit b` | a mutable borrow of memory not set up yet: the function must fill in every owned field before returning (an init function; Rust's `&mut MaybeUninit<T>`) |
-| `ref(region)` / `mut(region)` | belongs to the innermost open region (see below) |
+| `struct sb *drop b` | a mutable borrow of a struct the caller owns, whose owned fields the function releases: it must free, move out or null every one before returning, and afterwards the caller's fields are moved out (a destructor; Rust's `drop_in_place`) |
+| `char *own *uninit out` | an out-only owned out-parameter: the function sets `*out` on every path (unless `out` is null) without reading it; the caller's pointer needn't hold anything first |
+| `ref(region)` / `mut(region)` | belongs to the innermost open region (see below); a `ref(region)` field, or a parameter the function keeps, takes only region memory (or `'static`), never a local |
 | `lifetimes(a, b) T f(...)` | declares the lifetime names a function uses |
 | `struct lifetimes(a) iter { const int *ref(a) cur; };` | a struct with a lifetime parameter |
 | `struct LT(iter, a) it` | a struct type with its lifetime argument(s) |
@@ -86,7 +92,10 @@ inputs, or a struct holds a borrow; `ref(static)`; regions.
 
 Type annotations go **right after the `*` they qualify**: `char *own p`,
 `void *mut(r) f(...)`. Clang rejects `own char *p`. A lifetime list goes
-before a function declaration or between `struct` and the tag.
+before a function declaration or between `struct` and the tag. The macros
+take their names: code that includes `lendle.h` can't have identifiers
+called `own`, `ref`, `mut`, `uninit`, `drop`, `unsafe`, `lifetimes` or `LT`
+(a library header can wrap them, as cgull's `CG_REGION` does).
 
 ### Defaults
 
@@ -102,7 +111,7 @@ Checking is on for every file, and an unannotated pointer means this:
 | `malloc`/`calloc`/`realloc`/`strdup`/... result | `own` |
 | struct field | still needs `own`, `ref(a)` or `mut(a)` (an error otherwise) |
 | `struct holder`, declared `struct lifetimes(a) holder` | `struct LT(holder, _)` (Rust's elided lifetimes): fresh lifetimes in a signature, inferred in a body; in a struct field, an error asking for `LT(holder, a)` |
-| global | not tracked, so nothing is needed |
+| global | not tracked, so nothing is needed, unless owned memory is moved in and out of it: then `static T *own g;` |
 
 * **Locals.** A local is `own` if it is initialized or assigned from a call
   that returns `own` (`char *p = malloc(n);`, `p = strdup(s);`, `struct sb
@@ -126,7 +135,33 @@ Checking is on for every file, and an unannotated pointer means this:
   arguments for the duration of the call (mutably if the parameter points
   to non-const), and the result may borrow from all of them. libc's
   allocation functions have built-in signatures on top of that (see
-  "Rules"). A redeclaration with annotations overrides both.
+  "Rules"). A redeclaration with annotations overrides both (see
+  "Redeclarations").
+
+### Redeclarations
+
+A function's calls are checked against one declaration: its definition if
+that has annotations, else the first annotated declaration in the file
+(one outside the system headers before one inside), else the first
+declaration. So `char *ref(static) getenv(const char *name);` after
+`<stdlib.h>` makes `getenv` return a `'static` borrow, and a function
+declared plainly first and with annotations later gets the annotations.
+
+* **libc.** An annotated redeclaration of a function first declared in a
+  system header is the user's signature: it replaces the built-in table
+  entry, and its unannotated pointers take the checked defaults (it is the
+  user's declaration). What annotations can't say is kept when the
+  annotations agree with the table: `free`/`fclose` with an `own` first
+  parameter still free (rather than move), `malloc`'s memory is still
+  fresh and `calloc`'s zeroed with an `own` result, `realloc` (`own` in and
+  out) still keeps what was stored in the block, `getline` with a `T *own *`
+  first parameter still fills it. `strchr`'s shared result, `strtol`'s
+  `endptr`, `scanf`'s outputs and `memset`'s zeroing give way to the user's
+  signature. An unannotated redeclaration changes nothing.
+* **Headers.** A prototype in another file (a header) whose annotations
+  differ from its annotated definition's is an error: other files see only
+  the header, and are checked against it. (Forward declarations in the
+  same file needn't repeat the annotations.)
 
 ### unsafe
 
@@ -168,8 +203,20 @@ works.
   you return, like `Option::take` and replace. For a fresh `malloc` the
   fields start uninitialized, so filling them in doesn't count as
   overwriting; freeing it right away is fine, but once a field has been
-  stored, freeing the struct leaks it. After a local struct is passed by
-  `mut`, its owned fields are still owned and must be freed. `calloc`
+  stored, freeing the struct leaks it. A call whose result is `void
+  *own` and that was given no owner (each `own` parameter got `NULL`, or
+  there are none: `xmalloc(n)`, `xrealloc(NULL, n)`) returns fresh memory
+  too, since nothing typed can be in a `void *` nobody handed over; in
+  exchange a checked function may not return a pointer whose owned fields
+  hold values as `void *own`. After a local struct is passed by
+  `mut`, its owned fields are still owned and must be freed, unless it is
+  passed to a destructor that takes `T *drop p`: the callee frees, moves
+  out or nulls every owned field before it returns (checked at each
+  return), the fields must hold values (or null) at the call, and
+  afterwards they are moved out. Using one, or lending the struct, is then
+  an error ("use of moved value", "cannot borrow 'b' while 'b.s' is moved
+  out", a second drop included) until it is set up again by assignments or
+  an init function, which may refill dropped fields. `calloc`
   memory and a struct cleared with `memset(p, 0, n)` have null owned
   fields (so `goto fail; ... free(p->a)` on a half-built object is fine).
   An init function takes `T *uninit p`: inside, the owned fields start
@@ -211,7 +258,11 @@ works.
   in/out: `&p` passed for it must hold a valid owner (or null) and holds
   one afterwards, so the caller must free it. Inside the function, `*out`
   is unknown, so it can be replaced but not leaked. `*out = tmp` with an
-  unannotated `*out` can't point at the function's locals.
+  unannotated `*out` can't point at the function's locals. `T *own
+  *uninit out` is out only: `&p` may hold nothing (but not an owner, which
+  would leak), and inside, `*out` starts uninitialized and must be set (or
+  null) on every path where `out` isn't null. Passing `out` itself on to
+  another out-parameter fills `*out`.
 * **Null.** `if (!p)`, `if (p == NULL)`, `if ((p = malloc(n)) == NULL)`,
   `while (p)`, `if (unlikely(!p))` (`__builtin_expect`) and so on are
   understood: on the null branch `p` holds nothing, so returning without
@@ -263,7 +314,18 @@ works.
   `region_release(m)` call is an error if anything allocated in `m` or a
   later region is still going to be used. At a control-flow join the open
   regions must agree (a `continue` between mark and release is caught), and
-  none may be open at return.
+  none may be open at return. With no region open in the function and no
+  arena argument, a `region` result borrows the caller's region: it can be
+  returned as `ref(region)`/`mut(region)`, but not under an elided or named
+  lifetime (`char *upper(const char *s) { return cg_sprintf(...); }` is an
+  error), nor kept in a `'static` place. A `ref(region)` field or
+  variable, and a `ref(region)` parameter of a function that returns no
+  `region` borrow (so the function may keep it), take only region memory,
+  `ref(region)` or `'static` borrows passed in, string literals and
+  globals; a local is an error, since it may be gone before the region is
+  released. A `ref(region)` parameter of a function that does return a
+  `region` borrow is the arena the result comes from, and the result
+  borrows it, so a local arena is fine there.
 * **Unannotated pointers** take the defaults (see "Defaults"). Struct
   fields are the exception: an unannotated pointer field is an error.
   An unannotated pointer stored in memory (an element of a local array,
@@ -454,7 +516,8 @@ demos/tokenize/tokenize.c:132:16: note: this region is open on one path but not 
   "Self-check" below).
 
 * **Gap cases** (`tests/gaps/*.c`): the 71 cases of two reviews against
-  Rust's rules (`tests/gaps/README.md`), the perf cases among them. Besides `expect-error:`, these use two
+  Rust's rules and the 12 of the cgull trial (`tests/gaps/README.md`), the
+  perf cases among them. Besides `expect-error:`, these use two
   markers that flip: `// known-gap: <text>` (Rust rejects this, lendle
   doesn't yet; the test fails once lendle reports it, so the marker gets
   changed to `expect-error`) and `// known-fp: <text>` (lendle wrongly
@@ -465,9 +528,10 @@ Every lendle run in the tests is capped at 1500 MB of address space
 (`TEST_MEM_MB`) and 120 seconds, so a runaway analysis fails its test
 instead of taking the machine down.
 
-Current result: **183 passed, 0 failed** (6 demos with 30 bug variants, 34
+Current result: **201 passed, 0 failed** (6 demos with 30 bug variants, 40
 unit-test files, 2 of them also built without lendle, 7 self-check files
-plus the unsafe-block budget, and 71 gap cases with 27 known gaps left).
+plus the unsafe-block budget, and 83 gap cases with 28 known gaps and 4
+known false positives left).
 The runner also fails a test whose lendle run runs out of memory, crashes
 or times out.
 
@@ -696,7 +760,8 @@ lack.
     Nested struct members passed by `mut` are still trusted (see 5). The
     core heap-allocates `D` (`struct diags *own`), which is fully tracked.
     *Would fix it:* field-sensitive ownership through calls, or a `Drop`
-    equivalent.
+    equivalent. (`T *drop p` exists now, since the cgull trial; the core
+    keeps the heap-allocated `D`, which needs no destructor function.)
 12. **Lifetimes are invariant and can't be related.** Everything
     per-function takes the single arena lifetime `r`. That works because
     all of it lives in one region, but it means a short-lived scratch
@@ -909,6 +974,100 @@ another across two elided lifetimes (as `mem::swap` of `State<'x>` and
 `State<'y>` would in Rust); it now takes one lifetime. The core still
 checks clean with two `unsafe` blocks.
 
+### The cgull trial
+
+Lendle's first real-world trial, on cgull (Matthew's C framework for
+Cloudflare Workers, 4,141 lines), found two soundness holes, two
+diagnostic bugs and six false positives (report `lendle-on-cgull.md`). The
+cases are `tests/gaps/c01`-`c12`. Fixed:
+
+* **Soundness.** `ref(region)` fields and kept parameters took stack
+  locals (`c02`); a `region` result returned through an elided lifetime
+  lost its region (`c03`). See "Regions" under Rules.
+* **Diagnostics.** Errors were deduplicated by location and kind, so a
+  second leak at the same `}` went unreported (`c01`); now the arguments
+  count too, and `-ferror-limit=0` is the default. Annotated
+  redeclarations were ignored (`c04`): clang drops the sugar on a C
+  redeclaration's merged result type, so lendle now reads the type as
+  written (see "Redeclarations"). A header prototype that disagrees with
+  its definition is now an error; the re-trial found three in cgull's
+  header, which hid the region contract of `cg_fetch_set_body` from user
+  code. Two messages were reworded (`c08`).
+* **False positives.** `T *drop p` for destructors of caller-owned
+  structs (`c05`, the most common one), `T *own *uninit` out-only
+  parameters (`c06`), fresh memory from user allocators (`c07`).
+  Status-correlated out-parameters, maybe-owned buffers and regions left
+  open stay open (`c09`-`c11`, `known-fp`).
+
+Re-running the trial with these fixes (local branch `lendle-trial` in
+cgull): `unsafe` sites went from 15 to 11 (lines inside from 36 to 32),
+the `strbuf` passed by value at 19 call sites went back to `&a` with
+`drop`, and nine `= NULL` initialisations went away with `uninit`.
+Annotations went from 214 to 224 (52 to 54 per KLOC): `drop` and `uninit`
+replace code changes with annotations, and the soundness fixes asked for
+four `ref(region)` parameters in the header and one `mut(region)` result,
+all real contracts. Unannotated, cgull gives 384 errors (210 unique)
+instead of 381 (207): the three extra were hidden by the old dedupe.
+
+`make bench` before and after (homelab2, same session):
+
+| case | before | after | clang -fsyntax-only |
+|---|---|---|---|
+| many:500 | 0.53s | 0.53s | 0.35s |
+| straight:1600 | 0.27s | 0.27s | 0.15s |
+| straight:6400 | 1.10s | 1.11s | 0.56s |
+| loop:1600 | 0.28s | 0.28s | 0.16s |
+| loop:6400 | 1.11s | 1.09s | 0.55s |
+| switch:1600 | 0.29s | 0.29s | 0.15s |
+| switch:6400 | 1.18s | 1.18s | 0.56s |
+| wide:400 | 0.16s | 0.16s | 0.04s |
+| wide:1600 | 1.99s | 2.02s | 0.10s |
+
+Design calls:
+
+* **`drop`, not a destructor attribute on the type.** Rust runs `Drop`
+  implicitly; C calls destructors explicitly, so the annotation goes on
+  the parameter, as `uninit` does, and the call site is where the fields
+  become moved-out. After a drop the fields are *moved*, not uninit, so a
+  use or a second drop says "moved here"; an init function (`uninit`) or
+  assignments set the struct up again, like assigning to a moved-from
+  variable in Rust. A drop through a plain `T *` leaves the caller's
+  struct emptied, which is an error at return (Rust can't move out of
+  `&mut` either); through another `drop` parameter it is fine.
+* **A `ref(region)` parameter is an arena if the function returns a
+  `region` borrow, otherwise it is kept.** The arena defines the region's
+  lifetime at the call (Rust: `fn alloc<'a>(&'a self) -> &'a T`), a sink
+  needs it (`fn set(&mut self, x: &'r T)`). This keeps `pool_alloc(&pool,
+  n)` on a local pool working.
+* **The caller's region is a named lifetime.** A `region` result with no
+  region open in the function is a borrow with lifetime `region` from
+  outside the function, not "no loans" (which acted like `'static`).
+  Since lifetimes aren't related, it can only leave as `region`.
+* **A user's annotated redeclaration beats the libc table**, keeping only
+  the behaviour annotations can't express, when they agree with it.
+* **Fresh memory from the signature, not the name.** A `void *own`
+  result from a call given no owner is fresh: `void *` holds nothing
+  typed, and ownership guarantees nothing else can see it. Checked bodies
+  can't return typed owners through `void *own`, so the rule stays honest.
+  (A `void *mut(region)` result is a borrow and could point at anything,
+  so it isn't fresh.)
+* **`T *own *uninit` is out only**, the natural reading of `uninit` on an
+  out-parameter, and a null `out` has nothing to set (Rust's
+  `Option<&mut MaybeUninit<T>>`).
+* **Status-correlated out-parameters stay a known gap**: doing them
+  soundly needs an annotation for the success value plus path facts that
+  follow the status through variables (cgull's `call` returns the `state`
+  its helper gave it), which is more machinery than the seven call sites
+  justify; freeing on the failure path is a no-op and reads like dropping
+  `None`.
+
+No diagnostic on an earlier unit test, demo or bug variant changed except:
+`p04` now expects all 99 conflicts (the error limit used to stop it at 19),
+`null_borrow.c` line 55 reports both leaks (`q` and `p`; one was hidden by
+the dedupe), `b07`'s message now says "the result of 'strchr'", and
+`tests/unit/fnptr.c` renames a struct field called `drop` (the new macro;
+its output is unchanged).
+
 ## What is not checked (honest limitations)
 
 * **Intraprocedural only.** Callees are trusted to honour their
@@ -938,9 +1097,10 @@ checks clean with two `unsafe` blocks.
   allocation failure.
 * **Local struct values with owned fields** are leak-checked, including
   after the struct is passed by `mut` (its owned fields, nested ones
-  included, are then assumed to be set; there's no `Drop`).
-  Heap-allocated `struct T *own` objects are fully checked, which is why the
-  demos use them.
+  included, are then assumed to be set). A destructor says so with `T
+  *drop p`; it is called explicitly, as in C (there's no implicit drop at
+  scope end). Heap-allocated `struct T *own` objects are fully checked,
+  which is why the demos use them.
 * **Interior mutability** (`Cell`) can't be expressed; the arena in
   `core/arena.c` needs `unsafe` for it.
 * **Globals are not tracked.**
@@ -986,6 +1146,17 @@ checks clean with two `unsafe` blocks.
   * `b08` (c): a compound literal with an owned field
     (`show(&(struct str){strdup(s), n})`) leaks unseen: like `h18`, the
     literal's lifetime isn't ended at its block.
+  * From the cgull trial (`c09`-`c12`): a status code that says whether
+    an out-parameter was filled (`if (call(&a, &data) != CALL_DONE)
+    return -1;` "leaks" `data`; free it on that path, a no-op, or test
+    `data` itself), a pointer that owns its memory only sometimes (a
+    small-buffer optimisation, Rust's `Cow`), a region left open on
+    purpose, and a `region` borrow read out of a parameter's struct
+    field, which carries no region (so it can be kept in a `'static`
+    place). The first would need the status tied to the out-parameter in
+    caller and callee (an annotation for the "filled" result, and path
+    facts that follow it through variables); the others are rare enough
+    for `unsafe`.
   * A nested call in the *condition* of a `?:` argument (`f(view(b),
     bump(b) ? 1 : 0)`) isn't seen as a later argument of `f`.
   * Writes through a pointer read out of an unannotated slot use every
