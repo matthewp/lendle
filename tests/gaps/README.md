@@ -116,3 +116,48 @@ new annotations, which is clean.
 Not here: `r02` (a field known NULL after an init function, which needs
 facts from the code rather than tests) and the context-object pattern
 `f(data, data->x)`; both are next steps in the top-level README.
+
+## Round 3 and the restructure
+
+The third review (2026-12-20, report `lendle-rust-gaps-3.md`) added 32
+more, in the round-2 naming (`h42`-`h59`, `b09`-`b11`, `f10`-`f16`,
+`p05`, `k08`, `d03`, `d04`). It showed that holes kept up with features:
+most were one feature working on one side of a call, or for one kind of
+place. These cases were fixed by restructuring rather than case by case.
+Every function has one contract, used for its calls and its body, built
+from a few primitives that work on every kind of place (`docs/core.md`).
+`tools/matrix.py` generates a cell for each primitive in each context and
+runs it with the tests.
+
+Fixed (each file says how, under "FIXED" or in its markers):
+
+* contract on both sides: `h47` (annotations only on the prototype),
+  `h50` (allocator attributes weren't checked in the body), `h48`
+  (`on_ok` owner fields), `h55`, `h58`, `h54` (a status enum is closed in
+  the body too), `h46` (function pointers compare region behaviour);
+* places: `b09` (uninit struct lent through a field), `b10` (stores
+  through array fields), `h49` (`c ? &a : &b`), `h53` (stores through a
+  slot), `f14` (moves into owned globals);
+* regions: `h42` (a callee fills a struct with its region), `h43` (arena
+  or kept: an arena is a `'region` borrow of a struct with no region
+  memory in it), `h44` (owners carrying region memory), `h45` (region
+  memory under a named lifetime), `h56` (a callee storing into a
+  `ref(region)` global), `f13` (a local arena given to an out-parameter);
+* status: `f10` (`n < 0`), `f11` (counts), `f12` (flags), `f16` (two
+  statuses round a loop), `h51` (a temporary taken on one outcome only);
+* usability and diagnostics: `f15` (`unsafe` through a macro), `h52`
+  (`unsafe` before a macro-generated function), `b11` (every leaking
+  field reported);
+* performance: `p05` (region loop 750: over 120 s, now 2.6 s).
+
+Still open (markers kept, reasons in the files):
+
+* `h57`: borrowed fields of an `uninit` struct have no "uninitialized"
+  state. Only owned places do, so extending the state to borrows is the
+  next step.
+* `h59`: `realloc(p, 0)` may free and return NULL. Requiring a nonzero
+  size at every call would be noisy.
+* `k08`: the 255 call-site cap per function. It fails closed, by design.
+* `d03`, `d04`: by design (a libc redeclaration replaces the table entry;
+  GNU line markers start system headers). Both are worth a warning
+  someday.

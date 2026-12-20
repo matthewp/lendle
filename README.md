@@ -150,12 +150,19 @@ Checking is on for every file, and an unannotated pointer means this:
 
 ### Redeclarations
 
-A function's calls are checked against one declaration: its definition if
-that has annotations, else the first annotated declaration in the file
-(one outside the system headers before one inside), else the first
-declaration. So `char *ref(static) getenv(const char *name);` after
-`<stdlib.h>` makes `getenv` return a `'static` borrow, and a function
-declared plainly first and with annotations later gets the annotations.
+A function has one contract, which its calls are checked against and its
+body is held to (`docs/core.md`). It is merged from its declarations slot
+by slot. The result and each parameter come from the definition if the
+definition annotates that slot, else from the first declaration that does
+(one outside the system headers before one inside), else from the first
+declaration. Each attribute (`ok_if`, `alloc_like`, ...) comes from the
+first declaration that writes it. So `char *ref(static) getenv(const char
+*name);` after `<stdlib.h>` makes `getenv` return a `'static` borrow. A
+function declared plainly first and with annotations later gets the
+annotations. A header prototype can carry the annotations for a plain
+definition, and the body is checked against them (`h47`). A declaration
+that writes a slot or an attribute differently from the contract is an
+error.
 
 * **libc.** An annotated redeclaration of a function first declared in a
   system header is the user's signature: it replaces the built-in table
@@ -385,9 +392,16 @@ works.
   `region` borrow (so the function may keep it), take only region memory,
   `ref(region)` or `'static` borrows passed in, string literals and
   globals; a local is an error, since it may be gone before the region is
-  released. A `ref(region)` parameter of a function that does return a
-  `region` borrow is the arena the result comes from, and the result
-  borrows it, so a local arena is fine there.
+  released. The exception is an **arena**: a `ref(region)` borrow of a
+  struct that holds no region memory itself (`const struct arena
+  *ref(region) a`), which is what region memory is allocated from. Callers
+  may pass a local arena; whatever the call allocates from it (a result,
+  an out-parameter, a struct it fills) borrows it, and the body may keep
+  what it allocates but not the arena itself ("'a' is an arena ... can't be
+  kept here"). Any other `ref(region)` parameter (a string, a struct with
+  `region` fields) is region memory, which callers must pass and the
+  callee may keep, whether or not it returns a `region` borrow (`h43`,
+  `f13`; cgull's `cg_fetch_new` keeps its `method`).
 * **`region` is an implicit lifetime of every function**, like a hidden
   Rust generic `'r` (gap `c12`). Inside the function it is a placeholder,
   as a declared lifetime is:
@@ -418,7 +432,13 @@ works.
   result that reaches a `region` field (`pr make(void)`). Region memory a
   call is given (a kept `ref(region)` argument, or what a struct argument
   reaches) flows into the struct arguments it may be stored in
-  (`set_name(&x, cg_sprintf(...))` makes `x` hold it).
+  (`set_name(&x, cg_sprintf(...))` makes `x` hold it), and so does memory
+  the callee allocates from its own `region`, the current one (`h42`).
+  A function that stores into a `ref(region)` global (or calls one that
+  does, in the same file, without opening a region of its own) may store
+  the current region's memory there, so calling it with a region opened
+  in the caller open is an error (`h56`; the front end works this out
+  from the bodies, so a callee without a body in the file isn't known to).
 * **Nested regions.** A function that opens a region has two kinds of
   region memory alive: its own `region` (from its parameters and callers,
   the outer region) and the regions it opened (inner). Inner memory can't
@@ -434,7 +454,10 @@ works.
   memory is the inner region of that iteration.
 * **Annotated globals.** A store into a `ref(static)`/`ref(region)`
   global (or a field of one) is checked like a store into caller-visible
-  memory. Unannotated globals still aren't tracked (`k01`).
+  memory. A store into an owned global (`static T *own g;`) moves the
+  owner (`f14`), and an owner whose struct holds region memory can't go
+  there or anywhere else the caller can see (`h44`). Otherwise globals
+  still aren't flow-tracked (`k01`).
 * **Unannotated pointers** take the defaults (see "Defaults"). Struct
   fields are the exception: an unannotated pointer field is an error.
   An unannotated pointer stored in memory (an element of a local array,
@@ -631,7 +654,7 @@ demos/tokenize/tokenize.c:132:16: note: this region is open on one path but not 
   function, and the number of `unsafe { }` blocks may not exceed 2 (see
   "Self-check" below).
 
-* **Gap cases** (`tests/gaps/*.c`): the 71 cases of two reviews against
+* **Gap cases** (`tests/gaps/*.c`): the 103 cases of three reviews against
   Rust's rules, the 13 of the cgull trial and 11 of the curl trial
   (`tests/gaps/README.md`), the
   perf cases among them. Besides `expect-error:`, these use two
@@ -641,14 +664,24 @@ demos/tokenize/tokenize.c:132:16: note: this region is open on one path but not 
   reports it; the test fails once it stops). The runner prints how many of
   each are left. `python3 tests/run_tests.py gaps` runs just these.
 
+* **The matrix** (`tools/matrix.py`, also `make matrix`): 147 generated
+  cells, one per primitive or annotation per context (local, field,
+  nested field, heap, parameter, owned parameter, out-parameter, global,
+  array element, `c ? &a : &b`; definition vs prototype; each way C tests
+  a status), each a bad function that must report the expected error and
+  an ok function that must be clean. 29 have Rust twins, which `make
+  matrix` compiles with `rustc` to check the verdict is Rust's. Known
+  wrong cells (9 known gaps: globals and array elements) carry a reason
+  and flip like the gap markers. See `docs/core.md`.
+
 Every lendle run in the tests is capped at 1500 MB of address space
 (`TEST_MEM_MB`) and 120 seconds, so a runaway analysis fails its test
 instead of taking the machine down.
 
-Current result: **218 passed, 0 failed** (6 demos with 30 bug variants, 45
+Current result: **399 passed, 0 failed** (6 demos with 30 bug variants, 45
 unit-test files, 2 of them also built without lendle, 7 self-check files
-plus the unsafe-block budget, and 95 gap cases with 27 known gaps and 3
-known false positives left).
+plus the unsafe-block budget, 128 gap cases (131 runs) with 31 known gaps
+and 6 known false positives left, and 147 matrix cells with 9 known gaps).
 The runner also fails a test whose lendle run runs out of memory, crashes
 or times out.
 
@@ -1471,6 +1504,44 @@ the elision rule) name the lifetime, and `redecl_header` catches a
 pointee-lifetime mismatch. `make bench` is flat (largest change
 `loop:6400` 1.14 s to 1.17 s; `wide:1600` 2.08 s to 2.09 s).
 
+### The restructure (round 3)
+
+The third review against Rust (32 cases, `tests/gaps/README.md`) found
+holes almost only in features added since round 2. Each annotation had
+been wired into each context by hand: the call site but not the
+definition's body, struct fields but not array elements, returns but not
+struct arguments. So the feature x context matrix had holes that hunts
+kept finding. The fix was a restructure, not 32 patches (`docs/core.md`):
+
+* **One contract per function.** The declarations are merged slot by slot
+  into one `struct sig`, which calls apply and the body is held to:
+  preconditions at entry, postconditions per outcome at each return, and
+  what an owned result's memory is (`ret_mem`: fresh, zeroed). Prototype
+  annotations now bind the body (`h47`), and allocator attributes are
+  checked in it (`h50`).
+* **A few primitives on every kind of place.** Each parameter's
+  annotations lower to a `struct effect` (self, pre, post on success and
+  on failure). Calls apply it with one set of operations (`arg_effect`:
+  contents, check, set, weak update), whether the argument names a local,
+  a field, a nested field, an element, a global, an out-parameter or
+  `c ? &a : &b`.
+* **The matrix** (`tools/matrix.py`, 147 cells, 29 Rust twins that agree
+  with rustc) checks each primitive in each context. Building it turned
+  up two holes and a false positive the hunts had missed: a local stored
+  into a `ref(static)` global, a global store through a pointer that made
+  no loan, and an FP after a drop through `c ? &a : &b`. All three are
+  fixed. 9 cells are known gaps (globals and array elements, both listed
+  below).
+
+Round 3: 27 of 32 fixed. `h57` and `h59` stay known gaps, `k08` a known
+false positive (by design), and `d03`/`d04` by design. Each file says
+why. The cgull re-trial found a crash and 61 false positives in the
+first build (the first `h43` rule, and per-variable inner loans mixing a
+struct's fields), all fixed before landing. After: cgull 0 diagnostics,
+7 unsafe sites, 14/15 planted bugs caught. The curl slice is unchanged:
+0 diagnostics, 15 unsafe sites, 15/16 caught. `make bench` is within
+noise of ee8b6a2. `p05` (region loop 750) went from over 120 s to 2.6 s.
+
 ## What is not checked (honest limitations)
 
 * **Intraprocedural only.** Callees are trusted to honour their
@@ -1516,7 +1587,9 @@ pointee-lifetime mismatch. `make bench` is flat (largest change
 * **Interior mutability** (`Cell`) can't be expressed; the arena in
   `core/arena.c` needs `unsafe` for it.
 * **Globals are not tracked**, except that a store into a global
-  annotated `ref(static)` or `ref(region)` is checked.
+  annotated `ref(static)` or `ref(region)` is checked and a store into an
+  owned global is a move (a use after free of a global, or a global
+  borrowed while written, isn't caught: the matrix's six global cells).
 * **Null tracking** only understands direct tests of a place (`p`, `!p`,
   `p == NULL`, through `&&`/`||` and `__builtin_expect`) and of a borrow
   holding an owner's exact value, not facts derived by other means.
@@ -1649,5 +1722,7 @@ tests/run_tests.py      the test runner (make test)
 bench/                  generators, timing table (make bench), snapshot.sh
 tests/unit/*.c, *.h     unit tests with expect-error comments (headers: see Tests)
 tests/gaps/*.c          the Rust-review cases, with known-gap markers that flip
+tools/matrix.py         the primitive x context matrix generator (make matrix)
+docs/core.md            the contract and the primitives the core is built from
 demos/<name>/           the demo programs and their run fixtures
 ```
