@@ -18,7 +18,7 @@ int show(const char *path) {
   char *own text;
   ssize_t n = slurp(path, &text);
   if (n < 0)
-    return -1; // known-fp: 'text' leaks
+    return -1;
   fwrite(text, 1, (size_t)n, stdout);
   free(text);
   return 0;

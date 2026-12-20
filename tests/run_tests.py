@@ -310,6 +310,15 @@ def main():
         print("gap cases (tests/gaps)")
     for f in gapfiles:
         check_file(os.path.join(gapdir, f), "gaps/" + f)
+    # The primitive x place-kind matrix (tools/matrix.py, docs/core.md)
+    if not only or "matrix" in only:
+        mdir = os.path.join(ROOT, "build", "matrix")
+        subprocess.run([sys.executable, os.path.join(ROOT, "tools", "matrix.py"), "--out", mdir],
+                       check=True, capture_output=True)
+        print("matrix cells (tools/matrix.py)")
+        for f in sorted(os.listdir(mdir)):
+            if f.endswith(".c"):
+                check_file(os.path.join(mdir, f), "matrix/" + f)
     demos = os.path.join(ROOT, "demos")
     for name in sorted(os.listdir(demos)):
         d = os.path.join(demos, name)

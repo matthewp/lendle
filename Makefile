@@ -14,10 +14,16 @@ $(BUILD)/lendle: $(BUILD)/Makefile $(wildcard tool/*.cpp tool/*.h core/*.c core/
 test: all
 	python3 tests/run_tests.py
 
+# The primitive x place-kind matrix (also run by make test), and its Rust
+# twins checked with rustc
+matrix: all
+	python3 tools/matrix.py --rust
+	python3 tests/run_tests.py matrix
+
 bench: all
 	python3 bench/run.py --timeout $${BENCH_TIMEOUT:-60}
 
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all test bench clean
+.PHONY: all test matrix bench clean

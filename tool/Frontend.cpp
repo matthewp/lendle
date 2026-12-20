@@ -127,6 +127,7 @@ static const DiagSpec kDiags[] = {
     {DiagnosticsEngine::Error, "owned parameter '%0' is moved or freed, but the caller keeps it on a return that %1"},
     {DiagnosticsEngine::Error, "'%0' holds an owned pointer on a return that %1, but the caller doesn't take it then: free it or set it to NULL"},
     {DiagnosticsEngine::Error, "'%0' is set on a return that %1, but the caller takes it to be left alone then"},
+    {DiagnosticsEngine::Error, "'%0' returns %1, but with ok_unless of a negative value a status is that value or not negative (the POSIX convention callers' tests rely on)"},
     {DiagnosticsEngine::Error, "passing '%0' as uninit leaks '%1', which still holds an owned pointer"},
     {DiagnosticsEngine::Error, "'%0' doesn't match the function pointer type it is converted to: %1"},
     {DiagnosticsEngine::Error, "cannot store a borrowed pointer in owned '%0'"},

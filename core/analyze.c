@@ -1508,6 +1508,22 @@ static uint8_t outcome(struct rset e, struct rset p) {
   return e.lo == p.lo ? OUT_OK : OUT_UNKNOWN;
 }
 
+// outcome(), for a value known to be in E, of a status that succeeds when
+// it is (not) pk. ok_unless(K) with K negative is read as the POSIX
+// convention: the status is K or not negative (return_stmt holds a body to
+// it), so `n < 0` tests failure exactly (f10).
+static uint8_t status_outcome(struct rset e, uint8_t prel, int64_t pk) {
+  struct rset p = rel_set(prel, pk);
+  if (prel == LENDLE_REL_NE && pk < 0 && !e.ne) {
+    bool has_k = e.lo <= pk && pk <= e.hi, has_pos = e.hi >= 0;
+    if (has_k && !has_pos)
+      return OUT_ERR;
+    if (!has_k && has_pos)
+      return OUT_OK;
+  }
+  return outcome(e, p);
+}
+
 // What `x REL k` says about this function's own result, as a status.
 lifetimes(r) static uint8_t site_outcome(const struct LT(fa, r) *F, int32_t site, int64_t k) {
   const struct LT(sig, r) *cs = &F->sigs[F->nodes[F->site_node[site]].sig];
@@ -3296,8 +3312,11 @@ lifetimes(r) static struct LT(absval, r) assign(struct LT(fa, r) *F,
     // a global (or memory a call returned) with a 'static or 'region
     // annotation: the caller can see it
     struct ann ga = node_ann(F, n->a);
-    if (ann_borrow(&ga))
-      check_lt_dest(F, ga.lt, iset_union(F->A, v.outer, v.inner), n->loc, true);
+    if (ann_borrow(&ga)) {
+      // (the borrow flows into it: &local or an array's address makes a loan)
+      const struct iset *ls = flow_borrow(F, S, &v, ga.kind == LENDLE_PK_MUT, e, n->loc, NULL);
+      check_lt_dest(F, ga.lt, iset_union(F->A, ls, v.inner), n->loc, true);
+    }
     return v;
   }
   struct ann a = lval_ann(F, n->a, p);
@@ -4414,6 +4433,14 @@ lifetimes(r) static void return_stmt(struct LT(fa, r) *F, struct LT(state, r) *S
     return;
   if (F->self->status && F->cur_block >= 0)
     F->ret_out[F->cur_block] = ret_outcome(F, S, n->a);
+  // ok_unless(-1): the status is -1 or not negative (status_outcome)
+  if (F->reporting && F->self->ok_rel == LENDLE_REL_NE && F->self->ok_k < 0 &&
+      (nodes[n->a].flags & LENDLE_F_ICONST) && nodes[n->a].ival < 0 &&
+      nodes[n->a].ival != F->self->ok_k) {
+    char buf[32];
+    snprintf(buf, sizeof buf, "%lld", (long long)nodes[n->a].ival);
+    err(F, n->loc, LENDLE_D_StatusConvention, 2, F->tu->strs[F->fn->name], buf);
+  }
   struct LT(absval, r) v = val(F, n->a);
   const struct LT(sig, r) *self = F->self;
   struct ann r = self->ret;
@@ -5194,7 +5221,7 @@ static uint8_t edge_outcome(const struct lendle_block *bb, uint32_t succ, uint8_
   if (bb->succs.n != 2 || bb->cond_rel == LENDLE_REL_NONE)
     return OUT_UNKNOWN;
   uint8_t rel = succ == 0 ? bb->cond_rel : neg_rel(bb->cond_rel);
-  return outcome(rel_set(rel, bb->cond_k), P);
+  return status_outcome(rel_set(rel, bb->cond_k), prel, pk);
 }
 
 // Whether the edge to successor SUCC of block BB can be taken when its
@@ -5391,7 +5418,10 @@ lifetimes(r) static void prune(struct LT(fa, r) *F, struct LT(state, r) *S,
   for (uint32_t i = 0; i < S->owned.n; i++) {
     int32_t op = ord_place(F, S->owned.v[i].ord);
     int32_t v = p_root(F, op);
+    // (a variable whose address is taken may still be reached through a
+    // borrow a temporary holds: c ? &a : &b as an argument)
     if (is_param(F, v) || live_in_has(F, b, v) || (S->owned.v[i].bits & INIT) ||
+        F->vars[v].addr_taken ||
         ((S->owned.v[i].bits & (MOVED | FREED)) && moved_through(F, S, op)))
       F->var_stamp[v] = F->vstamp;
   }
