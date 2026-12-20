@@ -4,6 +4,8 @@
 // value that isn't an enumerator is classified as a failure in the callee
 // (so `*out` may stay unset) and as the success case in the caller.
 // Rust: enums are closed; a foreign code has to be converted first.
+// FIXED (restructure): the closed enum is part of the contract, so the
+// body may only return enumerators.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,7 +18,7 @@ static int backend_lookup(const char *key) { return key[0] == '?' ? 7 : 0; } // 
 ok_if(OK) enum code lookup(const char *key, char *own *uninit on_ok out) {
   int rc = backend_lookup(key);
   if (rc)
-    return (enum code)7; // a failure: *out left alone, as on_ok allows
+    return (enum code)7; // expect-error: 'lookup' returns a value converted to 'enum code' that isn't one of its enumerators
   *out = strdup(key);
   if (!*out)
     return E_NOMEM;
@@ -30,7 +32,7 @@ void show(const char *key) {
   case E_MISSING:
     return;
   default: // "must be OK"
-    puts(v); // uninitialized when lookup returned 7 // known-gap: use of uninitialized owned pointer 'v'
+    puts(v); // uninitialized when lookup returned 7 (now rejected in lookup)
     free(v);
   }
 }

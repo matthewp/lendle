@@ -1702,9 +1702,12 @@ public:
           onConv(BO->getRHS(), BO->getLHS()->getType());
         return true;
       }
+      std::function<void(const ReturnStmt *, const FunctionDecl *)> onReturn;
       bool VisitReturnStmt(ReturnStmt *RS) {
-        if (curFn && RS->getRetValue())
+        if (curFn && RS->getRetValue()) {
           onConv(RS->getRetValue(), curFn->getReturnType());
+          onReturn(RS, curFn);
+        }
         return true;
       }
       bool VisitCStyleCastExpr(CStyleCastExpr *CE) {
@@ -1758,6 +1761,37 @@ public:
     // result are annotated differently (an `own` parameter where the type
     // lends it): recorded for the checker to compare the two signatures.
     // A parameter of a system header's function is trusted, as its calls are.
+    // A status enum is closed for its callers (a switch's default that is
+    // left one enumerator is that one), so a body may only return its
+    // enumerators: not (enum code)7 or (enum code)rc (h54).
+    unsigned enumRetId = C.getDiagnostics().getCustomDiagID(
+        DiagnosticsEngine::Error,
+        "'%0' returns a value converted to 'enum %1' that %select{isn't|may not be}2 one of its "
+        "enumerators: its callers take its status for one of them");
+    vis.onReturn = [&](const ReturnStmt *RS, const FunctionDecl *FD) {
+      if (!isChecked(RS->getBeginLoc()) || T.markedUnsafe(FD))
+        return;
+      auto *ET = FD->getReturnType()->getAs<EnumType>();
+      if (!ET || T.contractAttrs(FD).ok_rel == LENDLE_REL_NONE)
+        return;
+      auto *CE = dyn_cast<ExplicitCastExpr>(RS->getRetValue()->IgnoreParens());
+      if (!CE)
+        return;
+      const Expr *Sub = CE->getSubExpr()->IgnoreParenImpCasts();
+      if (Sub->getType()->getAs<EnumType>() == ET)
+        return;
+      Expr::EvalResult ER;
+      bool konst = Sub->getType()->isIntegralOrEnumerationType() && !Sub->isValueDependent() &&
+                   Sub->EvaluateAsInt(ER, C);
+      if (konst) {
+        int64_t k = ER.Val.getInt().getExtValue();
+        for (auto *EC : ET->getDecl()->enumerators())
+          if (EC->getInitVal().getExtValue() == k)
+            return;
+      }
+      C.getDiagnostics().Report(CE->getBeginLoc(), enumRetId)
+          << FD->getName() << ET->getDecl()->getName() << (konst ? 0 : 1);
+    };
     vis.onConv = [&](const Expr *E, QualType Dst) {
       const Expr *X = E->IgnoreParenImpCasts();
       if (auto *UO = dyn_cast<UnaryOperator>(X); UO && UO->getOpcode() == UO_AddrOf)
