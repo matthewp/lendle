@@ -15,7 +15,7 @@ static void cut(const char *s) {
 // (b) parked in an array element first
 static void cut_b(const char *s) {
   char *t[1];
-  t[0] = strchr(s, '='); // expect-error: cannot borrow 'strchr' as mutable: it is a shared reference
+  t[0] = strchr(s, '='); // expect-error: cannot borrow the result of 'strchr' as mutable: it is a shared reference
   t[0][0] = '\0'; // (reported where the shared result is parked in the mutable slot)
 }
 // (c) strtol's end pointer points into the const string

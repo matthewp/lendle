@@ -2050,7 +2050,8 @@ lifetimes(r) static uint8_t flow_own(struct LT(fa, r) *F, struct LT(state, r) *S
   }
   if (v->k == V_RAW) {
     if (F->reporting)
-      err(F, loc, LENDLE_D_OwnFromRaw, 1, callee_name(F, v->callee, "?"), NULL);
+      err(F, loc, v->callee == CALLEE_NONE ? LENDLE_D_OwnFromUnannotated : LENDLE_D_OwnFromRaw, 1,
+          callee_name(F, v->callee, "?"), NULL);
     return INIT;
   }
   return UNKNOWN;
@@ -2160,7 +2161,8 @@ lifetimes(r) static const struct iset *ref(r) flow_borrow(struct LT(fa, r) *F,
     return v->outer;
   }
   if (mut_dest && v->k == V_BORROW && v->ann.kind == LENDLE_PK_REF && F->reporting)
-    err(F, loc, LENDLE_D_MutFromRef, 1, callee_name(F, v->callee, "value"), NULL);
+    err(F, loc, v->callee >= 0 ? LENDLE_D_MutFromRefResult : LENDLE_D_MutFromRef, 1,
+        callee_name(F, v->callee, "value"), NULL);
   return v->outer;
 }
 
@@ -2669,7 +2671,8 @@ lifetimes(r) static struct LT(absval, r) assign(struct LT(fa, r) *F,
   // t[0] = strchr(s, c) with s shared: a mutable slot given a shared borrow
   if (F->reporting && a.is_ptr && a.kind == LENDLE_PK_NONE && !a.fn_ptr && !a.pointee_const &&
       p_depth(F, p) > 0 && !v.has_place && v.callee >= 0 && shared_source(F, n->b))
-    err(F, n->loc, LENDLE_D_MutFromRef, 1, callee_name(F, v.callee, "value"), NULL);
+    err(F, n->loc, v.callee >= 0 ? LENDLE_D_MutFromRefResult : LENDLE_D_MutFromRef, 1,
+        callee_name(F, v.callee, "value"), NULL);
   store(F, S, p, &a, &v, e, n->loc);
   // (p = malloc(n)) == NULL: the value is held by p now
   v.own_temp = false;
