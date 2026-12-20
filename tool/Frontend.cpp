@@ -16,6 +16,7 @@
 #include "clang/Analysis/CFG.h"
 #include "clang/Basic/Builtins.h"
 #include "clang/Basic/DiagnosticIDs.h"
+#include "clang/Lex/Lexer.h"
 #include "clang/Lex/Pragma.h"
 #include "clang/Lex/Preprocessor.h"
 #include "llvm/ADT/DenseMap.h"
@@ -87,8 +88,16 @@ public:
       return;
     if (rest.size() >= 3 && rest[0] == "(" && rest[1] == "file" && rest[2] == ")")
       PI->unsafeFiles.insert(SM.getFileID(L));
-    else
+    else {
       PI->unsafeLocs.push_back(L);
+      // through a project's own macro: the name written in the source is
+      // the outermost macro's
+      if (Intro.Loc.isMacroID()) {
+        unsigned n = Lexer::MeasureTokenLength(L, SM, PP.getLangOpts());
+        if (n)
+          PI->unsafeLen[L.getRawEncoding()] = n;
+      }
+    }
   }
 };
 } // namespace
@@ -282,7 +291,8 @@ struct TUBuilder {
       return 6;
     if (word("unchecked", 9))
       return 9;
-    return 0;
+    auto it = PI.unsafeLen.find(U.getRawEncoding());
+    return it != PI.unsafeLen.end() ? it->second : 0;
   }
 
   // Offset of the first character after the macro name at U that isn't

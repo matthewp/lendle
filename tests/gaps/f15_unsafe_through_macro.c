@@ -7,6 +7,8 @@
 // codebase that must compile without lendle.h on some platforms has to
 // spell the bare word `unsafe`.
 // Rust: macro_rules! can expand to an unsafe block.
+// FIXED (restructure): the pragma handler notes the name of the macro that
+// expanded to it.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,7 +21,7 @@ struct stats {
   int hits;
 };
 void hit(const struct stats *s) {
-  MY_UNSAFE { ((struct stats *)s)->hits++; } // known-fp: cannot assign
+  MY_UNSAFE { ((struct stats *)s)->hits++; }
 }
 
 int main(void) {

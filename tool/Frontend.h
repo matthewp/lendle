@@ -9,6 +9,7 @@
 #include "clang/Lex/Preprocessor.h"
 
 #include <memory>
+#include <map>
 #include <set>
 #include <vector>
 
@@ -19,6 +20,9 @@ namespace lendle {
 struct PragmaInfo {
   std::set<clang::FileID> unsafeFiles;            // #pragma lendle unsafe(file)
   std::vector<clang::SourceLocation> unsafeLocs;  // the unsafe / unchecked macros
+  // length of the macro name written there, when it isn't unsafe or
+  // unchecked itself (#define MY_UNSAFE unsafe: f15)
+  std::map<unsigned, unsigned> unsafeLen;
 };
 
 struct Options {
