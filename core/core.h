@@ -133,6 +133,7 @@ struct lifetimes(r) sig {
   struct LT(idlist, r) *mut(r) pargs; // resolved struct lifetime arguments
   struct ann ret;
   lendle_id rlt;
+  lendle_id rilt; // a pointer result that points to a borrow: that borrow's lifetime
   struct LT(idlist, r) rargs;
   bool variadic, mark, release, elision_failed;
   uint8_t builtin;

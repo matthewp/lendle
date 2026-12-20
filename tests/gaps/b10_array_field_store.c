@@ -18,16 +18,16 @@ struct lifetimes(a) argv_buf {
 void add_number(struct argv_buf *t, int x) {
   char buf[16];
   snprintf(buf, sizeof buf, "%d", x);
-  t->v[t->n++] = buf; // known-gap: storing a reference to local variable 'buf' where the caller can see it
+  t->v[t->n++] = buf; // expect-error: storing a reference to local variable 'buf' where the caller can see it
 } // t->v[..] points into a dead frame
 
 lifetimes(a, b) void add_arg(struct LT(argv_buf, a) *t, const char *ref(b) s) {
-  t->v[t->n++] = s; // known-gap: stored borrow has lifetime 'b' but the field needs 'a'
+  t->v[t->n++] = s; // expect-error: stored borrow has lifetime 'b' but the field needs 'a'
 }
 
 void set_first(struct argv_buf *t) {
   char buf[4] = "x";
-  *t->v = buf; // known-gap: storing a reference to local variable 'buf' where the caller can see it
+  *t->v = buf; // expect-error: storing a reference to local variable 'buf' where the caller can see it
 }
 
 // a plain field is checked (b06)

@@ -28,11 +28,11 @@ lifetimes(a, b) const char *ref(a) *mut(b) names_slot(struct LT(names, a) *mut(b
 void add_default(struct names *t) {
   char buf[16];
   snprintf(buf, sizeof buf, "anon%d", t->n);
-  *names_slot(t) = buf; // known-gap: storing a reference to local variable 'buf' where the caller can see it
+  *names_slot(t) = buf; // expect-error: storing a reference to local variable 'buf' where the caller can see it
 } // t->first points into a dead frame
 
 lifetimes(a, b) void add_other(struct LT(names, a) *t, const char *ref(b) s) {
-  *names_slot(t) = s; // known-gap: stored borrow has lifetime 'b' but the field needs 'a'
+  *names_slot(t) = s; // expect-error: stored borrow has lifetime 'b' but the field needs 'a'
 }
 
 // the direct stores are caught

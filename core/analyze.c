@@ -2927,14 +2927,19 @@ lifetimes(r) static void check_store_escape(struct LT(fa, r) *F, int32_t p,
   // (*out)->p, with out a struct LT(view, a) **: the fields start one
   // dereference further in
   uint32_t base = n >= 3 && p_proj(F, p, 1) == PK_DEREF ? 2 : 1;
+  // (an element of an array field, t->v[i] or *t->v, is in that field:
+  // places are index-insensitive, so a store into one is a weak update of
+  // the array, checked as a store into the field)
   for (uint32_t k = base; k < n; k++)
-    if (p_proj(F, p, k) != PK_FIELD)
+    if (p_proj(F, p, k) != PK_FIELD && p_proj(F, p, k) != PK_INDEX)
       return;
   // map the field's lifetime out through the structs that contain it:
   // w->v.p, with v a struct LT(view, a) in struct LT(wrap, a)
   lendle_id lt = a->lt;
   for (uint32_t d = n; d > base; d--) {
     int32_t fp = p_prefix(F, p, d);
+    if (F->places[fp].pk == PK_INDEX)
+      continue; // an element has its array's lifetimes
     struct lendle_list declared = F->tu->records[F->tu->fields[F->places[fp].field].rec].lts;
     uint32_t k = 0;
     while (k < declared.n && declared.v[k] != lt)
@@ -3265,6 +3270,28 @@ lifetimes(r) static struct LT(absval, r) assign(struct LT(fa, r) *F,
                            : "");
       sb_add(F->A, &b, "(...)");
       err(F, n->loc, LENDLE_D_AssignThroughRef, 1, b.s, NULL);
+    }
+    // *slot(t) = x: through a pointer a call returned, into what it
+    // points to, which holds borrows of the loans its pointee lifetime
+    // took in (sig->rilt). Into the caller's memory (a parameter's loans
+    // among them), x must live as long as those lifetimes, as a store into
+    // the parameter's field would.
+    if (F->reporting && storage_node(t) && !(t->kind == LENDLE_N_MEMBER && t->op == 0)) {
+      struct LT(absval, r) bv = val(F, t->a);
+      lendle_id *allowed = arena_alloc(F->A, (iset_size(bv.inner) + 1) * sizeof(lendle_id));
+      uint32_t na = 0;
+      for (uint32_t k = 0; k < iset_size(bv.inner); k++) {
+        struct loan L = F->loans[bv.inner->v[k]];
+        if (L.param >= 0 && L.lt != F->T->s_static && L.lt != F->T->s_region &&
+            !lt_in(allowed, na, L.lt))
+          allowed[na++] = L.lt;
+      }
+      if (na) {
+        struct ann da = node_ann(F, n->a);
+        const struct iset *ls =
+            da.is_ptr ? flow_borrow(F, S, &v, da.kind == LENDLE_PK_MUT, e, n->loc, NULL) : v.outer;
+        check_return_loans(F, iset_union(F->A, ls, v.inner), allowed, na, n->loc, false);
+      }
     }
     // a global (or memory a call returned) with a 'static or 'region
     // annotation: the caller can see it
@@ -3754,9 +3781,16 @@ lifetimes(r) static void cond_effect(struct LT(fa, r) *F, struct LT(state, r) *S
   }
 }
 
-static const struct sig no_sig = {CALLEE_FNPTR, 0, NULL, NULL, NULL, NULL, {false, false, false, false, 0, 0, LT_NONE, -1, {NULL, 0}, false, false, false, 0},
-                                  LT_NONE, {NULL, 0}, false, false, false, false, B_NONE, false, RET_OK,
-                                  false, -1, -1, -1, 0, 0, RM_NONE, NULL};
+static const struct sig no_sig = {.name = CALLEE_FNPTR,
+                                  .ret = {.lt = LT_NONE, .rec = -1},
+                                  .rlt = LT_NONE,
+                                  .rilt = LT_NONE,
+                                  .builtin = B_NONE,
+                                  .ret_fail = RET_OK,
+                                  .take = -1,
+                                  .out_i = -1,
+                                  .out_src = -1,
+                                  .ret_mem = RM_NONE};
 
 // The callee's implicit 'region outlives lifetime x: a borrowed parameter
 // with lifetime x reaches a 'region field (p: &'a T<'r> gives 'r: 'a), so
@@ -4297,6 +4331,9 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
         if (sig_region_outlives(F, sig, sig->rargs.v[j]))
           res.inner = iset_add(A, res.inner, current_region_loan(F, S, e));
       }
+      // T *ref(a) *mut(b) result: what it points to holds borrows of a
+      if (sig->rilt != LT_NONE && sig->rilt != F->T->s_static && sig->rilt != F->T->s_region)
+        res.inner = iset_union(A, res.inner, lt_get(A, &byLt, sig->rilt));
     } else {
       res.k = V_RAW;
       res.outer = allPtrLoans;

@@ -468,6 +468,17 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
     rargs[j] = resolve_out(T, &inputs, &failed, s->ret.args.v[j]);
   s->rargs.v = rargs;
   s->rargs.n = s->ret.args.n;
+  // T *ref(a) *f(...): the lifetime of the borrow the result points to
+  s->rilt = LT_NONE;
+  lendle_id rpt = b->ret >= 0 && s->ret.is_ptr && !s->ret.fn_ptr ? tu->types[b->ret].pointee : -1;
+  if (rpt >= 0 && tu->types[rpt].is_ptr && !tu->types[rpt].fn_ptr) {
+    struct ann ia = ann_of(T, rpt);
+    bool f2 = false;
+    if (ann_borrow(&ia))
+      s->rilt = resolve_out(T, &inputs, &f2, ia.lt);
+    if (f2)
+      s->rilt = LT_NONE;
+  }
   s->elision_failed = failed;
 
   // Status-correlated effects: what success is. A pointer result succeeds
