@@ -30,7 +30,7 @@ ok_if(true) bool enqueue(struct queue *q, struct msg *own on_ok m) {
     return false;
   if (q->slot) {
     free(m->text);
-    return false; // m->text dangles, and the caller keeps m // known-gap: 'm->text' is moved out
+    return false; // m->text dangles, and the caller keeps m // expect-error: 'm->text' is moved out
   }
   q->slot = m;
   return true;

@@ -31,7 +31,7 @@ int main(void) {
   sb_init(&b);
   free(b.data);
   struct sb c;
-  sb_init_plain(&c);
+  sb_init_plain(&c); // expect-error: use of uninitialized owned pointer 'c.data'
   free(c.data);
   return 0;
 }

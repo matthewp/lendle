@@ -187,6 +187,47 @@ lifetimes(r) static lendle_id resolve_out(const struct LT(tuctx, r) *T,
   return LT_FAILED;
 }
 
+// One parameter's annotations, lowered to the contract's primitives
+// (struct effect). `checked`: a checked declaration, whose unannotated
+// pointers are borrows that need valid contents (a trusted libc pointer to
+// non-const may be an output: memcpy's dest).
+static struct effect lower_param(const struct ann *a, lendle_id ilt, bool checked) {
+  struct effect e = {{POST_NONE, POST_NONE}, PRE_NONE, {POST_NONE, POST_NONE}, false};
+  if (!a->is_ptr || a->fn_ptr)
+    return e;
+  uint8_t happens = POST_NONE;
+  if (a->kind == LENDLE_PK_OWN && !a->is_array) {
+    // own: the parameter itself moves into the callee, whole
+    e.self[0] = e.self[1] = POST_TAKEN;
+    e.pre = PRE_VALID;
+    if (a->when == LENDLE_WHEN_OK)
+      e.self[1] = POST_UNTOUCHED;
+    else if (a->when == LENDLE_WHEN_ERR)
+      e.self[0] = POST_UNTOUCHED;
+    return e;
+  }
+  e.out = a->inner_kind == LENDLE_PK_OWN || (a->is_uninit && ilt != LT_NONE);
+  if (a->is_uninit) {
+    e.pre = PRE_EMPTY;
+    happens = POST_FILLED;
+  } else {
+    e.pre = checked || a->pointee_const || a->kind != LENDLE_PK_NONE || e.out ? PRE_VALID
+                                                                              : PRE_NONE;
+    happens = a->is_drop                                   ? POST_RELEASED
+              : a->is_clear                                ? POST_NULLED
+              : a->inner_kind == LENDLE_PK_OWN             ? POST_FILLED
+              : a->kind == LENDLE_PK_REF || (a->kind == LENDLE_PK_NONE && a->pointee_const)
+                  ? POST_NONE
+                  : POST_KEEP;
+  }
+  e.post[0] = e.post[1] = happens;
+  if (a->when == LENDLE_WHEN_OK)
+    e.post[1] = POST_UNTOUCHED;
+  else if (a->when == LENDLE_WHEN_ERR)
+    e.post[0] = POST_UNTOUCHED;
+  return e;
+}
+
 lifetimes(r) static void build_sig(const struct arena *ref(r) A,
                                    const struct LT(tuctx, r) *T,
                                    const struct lendle_sig *b,
@@ -449,6 +490,7 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
   for (uint32_t i = 0; i < s->np; i++)
     if (s->params[i].when != LENDLE_WHEN_ALWAYS)
       s->status = true;
+  s->eff = arena_alloc(A, (s->np + 1) * sizeof(struct effect));
   if (s->status && s->ok_rel == LENDLE_REL_NONE) {
     if (s->ret.is_ptr) {
       s->ok_rel = LENDLE_REL_NE;
@@ -459,6 +501,8 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
         s->params[i].when = LENDLE_WHEN_ALWAYS;
     }
   }
+  for (uint32_t i = 0; i < s->np; i++)
+    s->eff[i] = lower_param(&s->params[i], s->ilt[i], checked);
 }
 
 // ---------------------------------------------------------------------------

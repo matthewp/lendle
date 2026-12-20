@@ -7,7 +7,7 @@
 
 struct d { int *own seen; int n; };
 void use(struct d *mut(_) d);
-void init(struct d *mut(_) d);
+void init(struct d *uninit d); // (plain `struct d *` needs an initialized struct, as &mut T does)
 
 void leaked_after_call(void) {
   struct d D;

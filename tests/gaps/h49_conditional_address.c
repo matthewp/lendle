@@ -35,7 +35,7 @@ void pick_out(int second) {
   char *own a;
   char *own b = NULL;
   fetch(second ? &a : &b);
-  free(a); // uninitialized when !second // known-gap: use of uninitialized owned pointer 'a'
+  free(a); // uninitialized when !second // expect-error: use of uninitialized owned pointer 'a'
   free(b);
 }
 
@@ -45,8 +45,8 @@ void pick_drop(int first) {
   sb_init(&x);
   sb_init(&y);
   sb_free(first ? &x : &y);
-  free(y.s); // double free when !first // known-gap: use of moved value 'y.s'
-} // and x.s leaks when !first // known-gap: 'x.s' leaks
+  free(y.s); // double free when !first // expect-error: use of moved value 'y.s'
+} // and x.s leaks when !first // expect-error: 'x.s' leaks
 
 // (c) clear: the first arm counts as NULL
 void pick_clear(int first) {
@@ -55,7 +55,7 @@ void pick_clear(int first) {
   sb_init(&y);
   sb_clear(first ? &x : &y);
   free(y.s);
-} // x.s leaks when !first // known-gap: 'x.s' leaks
+} // x.s leaks when !first // expect-error: 'x.s' leaks
 
 int main(int argc, char **argv) {
   (void)argv;

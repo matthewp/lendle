@@ -83,6 +83,39 @@ static inline bool ann_own(const struct ann *a) {
 enum builtin { B_NONE, B_ALLOC, B_OWNRET, B_FREE, B_REALLOC, B_OUTOWN, B_SCANF, B_SEARCH,
                B_ZALLOC, B_MEMSET, B_STRTOL, B_MEMMOVE, B_STRTOK };
 
+// ---------------------------------------------------------------------------
+// The contract's primitives (docs/core.md): what a call does to what a
+// parameter reaches, so what its body may assume at entry and must ensure
+// at each return. Every per-parameter annotation (own, uninit, drop,
+// clear, T *own *out, on_ok, on_err) lowers to one of these, and call()
+// and the body (entry_state, exit_checks) read the same table.
+//
+// A parameter's "contents" are the owned fields of the struct it points
+// to (nested members included), or *p for a pointer to an owned (or an
+// out-only borrowed) pointer.
+enum pre {
+  PRE_NONE,  // nothing required (an unannotated libc pointer: memcpy's dest)
+  PRE_VALID, // the contents hold valid values (or NULL) at the call
+  PRE_EMPTY, // they may be uninitialized, and must hold no owner (it would leak)
+};
+enum post {
+  POST_NONE,      // not affected (a shared borrow; nothing to reach)
+  POST_KEEP,      // still valid and still the caller's (perhaps replaced)
+  POST_FILLED,    // set (init functions, out-parameters)
+  POST_RELEASED,  // freed or moved out, invalid until set again (drop)
+  POST_NULLED,    // freed and set to NULL (clear)
+  POST_UNTOUCHED, // as at the call (the outcome an on_ok/on_err effect skips)
+  POST_TAKEN,     // the parameter itself: moved into the callee (own)
+};
+enum { OK_SIDE, ERR_SIDE };
+struct effect {
+  uint8_t self[2]; // the parameter's own value, on success / failure: TAKEN,
+                   // UNTOUCHED (on_ok/on_err), or NONE (not owned)
+  uint8_t pre;     // the contents at the call
+  uint8_t post[2]; // the contents afterwards, on success / failure
+  bool out;        // the contents are *p (else fields)
+};
+
 // A list of lifetime names the core made up (resolved elisions).
 struct lifetimes(r) idlist {
   const lendle_id *ref(r) v;
@@ -117,6 +150,7 @@ struct lifetimes(r) sig {
   // What an owned result points to (enum ret_mem): the contract's promise
   // about the memory, which callers rely on and a checked body is held to
   uint8_t ret_mem;
+  struct effect *mut(r) eff; // by parameter: its contract, lowered
 };
 
 enum { RET_OK, RET_NO_INPUT, RET_SEVERAL };

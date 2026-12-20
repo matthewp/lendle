@@ -36,7 +36,7 @@ void sb_free(struct sb *drop b) { free(b->s); }
 // (a) the init call was forgotten
 void forgot_init(void) {
   struct sb b;
-  sb_add(&b, 'x'); // realloc of a garbage pointer // known-gap: use of uninitialized owned pointer 'b.s'
+  sb_add(&b, 'x'); // realloc of a garbage pointer // expect-error: use of uninitialized owned pointer 'b.s'
   puts(b.s);
   sb_free(&b);
 }
@@ -44,7 +44,7 @@ void forgot_init(void) {
 // (b) a shared loan doesn't launder, but the callee still reads garbage
 void read_only(void) {
   struct sb b;
-  printf("%zu\n", sb_len(&b)); // strlen of a garbage pointer // known-gap: use of uninitialized owned pointer 'b.s'
+  printf("%zu\n", sb_len(&b)); // strlen of a garbage pointer // expect-error: use of uninitialized owned pointer 'b.s'
   b.s = NULL;
   free(b.s);
 }
@@ -54,7 +54,7 @@ void heap(void) {
   struct sb *own h = malloc(sizeof *h);
   if (!h)
     return;
-  sb_add(h, 'x'); // known-gap: use of uninitialized owned pointer 'h->s'
+  sb_add(h, 'x'); // expect-error: use of uninitialized owned pointer 'h->s'
   sb_free(h);
   free(h);
 }
@@ -62,7 +62,7 @@ void heap(void) {
 // (d) an init function that never sets the field but passes the uninit check
 void sb_init_bad(struct sb *uninit b) {
   b->len = 0;
-  sb_add(b, 'x'); // known-gap: use of uninitialized owned pointer 'b->s'
+  sb_add(b, 'x'); // expect-error: use of uninitialized owned pointer 'b->s'
 }
 
 int main(int argc, char **argv) {
