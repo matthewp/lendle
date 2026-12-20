@@ -262,6 +262,20 @@ struct TUBuilder {
   lendle_tu tu{};
   const PragmaInfo &PI;
   llvm::DenseMap<const FunctionDecl *, bool> unsafeFnCache;
+  // per canonical declaration: what is merged from all its redeclarations
+  // (computed once, so a function declared n times costs O(n), p06)
+  llvm::DenseMap<const FunctionDecl *, const FunctionDecl *> bestCache;
+  llvm::DenseMap<std::pair<const FunctionDecl *, int>, QualType> slotCache;
+  llvm::DenseMap<const FunctionDecl *, lendle_list> ltsCache;
+  lendle_list fnLifetimes(const FunctionDecl *FD) {
+    const FunctionDecl *key = FD->getCanonicalDecl();
+    auto it = ltsCache.find(key);
+    if (it != ltsCache.end())
+      return it->second;
+    lendle_list l = strList(declLifetimes(FD));
+    ltsCache[key] = l;
+    return l;
+  }
   // where every function declaration's name is written (file, offset),
   // sorted: an unsafe marks only the first function after it (h52)
   std::vector<std::pair<unsigned, unsigned>> fnNameLocs;
@@ -558,6 +572,15 @@ struct TUBuilder {
   // first declaration. So `char *ref(static) getenv(const char *);` after
   // <stdlib.h> is what calls to getenv are checked against.
   const FunctionDecl *bestDecl(const FunctionDecl *FD) {
+    const FunctionDecl *key = FD->getCanonicalDecl();
+    auto it = bestCache.find(key);
+    if (it != bestCache.end())
+      return it->second;
+    const FunctionDecl *best = bestDeclUncached(FD);
+    bestCache[key] = best;
+    return best;
+  }
+  const FunctionDecl *bestDeclUncached(const FunctionDecl *FD) {
     const FunctionDecl *best = FD;
     const FunctionDecl *Def = FD->getDefinition();
     if (Def && sigHasAnn(Def)) {
@@ -591,6 +614,15 @@ struct TUBuilder {
   // from bestDecl. So a header that says `T *uninit p` binds a definition
   // that says `T *p`.
   QualType slotType(const FunctionDecl *FD, int i) {
+    auto key = std::make_pair(FD->getCanonicalDecl(), i);
+    auto it = slotCache.find(key);
+    if (it != slotCache.end())
+      return it->second;
+    QualType t = slotTypeUncached(FD, i);
+    slotCache[key] = t;
+    return t;
+  }
+  QualType slotTypeUncached(const FunctionDecl *FD, int i) {
     auto at = [&](const FunctionDecl *R) -> QualType {
       if (i < 0)
         return writtenResult(R);
@@ -664,7 +696,17 @@ struct TUBuilder {
   // The contract's: each attribute from the first declaration in the
   // source that writes it (the header's prototype, usually); a later one
   // that says otherwise is an error (contractMismatch).
+  llvm::DenseMap<const FunctionDecl *, DeclAttrs> contractCache;
   DeclAttrs contractAttrs(const FunctionDecl *FD) {
+    const FunctionDecl *key = FD->getCanonicalDecl();
+    auto it = contractCache.find(key);
+    if (it != contractCache.end())
+      return it->second;
+    DeclAttrs c = contractAttrsUncached(FD);
+    contractCache[key] = c;
+    return c;
+  }
+  DeclAttrs contractAttrsUncached(const FunctionDecl *FD) {
     std::vector<const FunctionDecl *> rs(FD->redecls_begin(), FD->redecls_end());
     std::sort(rs.begin(), rs.end(), [&](const FunctionDecl *a, const FunctionDecl *b) {
       return SM.isBeforeInTranslationUnit(a->getLocation(), b->getLocation());
@@ -692,6 +734,9 @@ struct TUBuilder {
   }
 
   lendle_id sigId(const FunctionDecl *FD) {
+    // (one signature for a function and all its redeclarations: each part
+    // of it is merged from all of them)
+    FD = FD->getCanonicalDecl();
     auto it = sigIds.find(FD);
     if (it != sigIds.end())
       return it->second;
@@ -1777,9 +1822,8 @@ static llvm::DenseSet<const FunctionDecl *> regionGlobalStorers(ASTContext &C) {
       if (cur)
         if (const FunctionDecl *FD = CE->getDirectCallee()) {
           callers[FD->getCanonicalDecl()].push_back(cur);
-          for (const FunctionDecl *R : FD->redecls())
-            if (hasDeclAnnotation(R, "lendle.region_mark"))
-              marks.insert(cur);
+          if (hasDeclAnnotation(FD, "lendle.region_mark"))
+            marks.insert(cur);
         }
       return true;
     }
@@ -2027,7 +2071,7 @@ public:
         d.bad_ann_arg = (uint8_t)T.ownAttrs(F).bad_arg;
         d.rec = -1;
         d.is_main = F->isMain();
-        d.lts = T.strList(declLifetimes(F));
+        d.lts = T.fnLifetimes(F);
         std::vector<lendle_param> ps;
         for (auto *P : F->parameters())
           ps.push_back(lendle_param{T.str(P->getNameAsString()), T.typeId(P->getType()),

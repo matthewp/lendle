@@ -92,15 +92,30 @@ def limit_memory():
     resource.setrlimit(resource.RLIMIT_AS, (mb << 20, mb << 20))
 
 
+def time_limit(path):
+    """A file's own time cap (`// time-limit: N` seconds, for the perf
+    cases), else the runner's 120 s."""
+    try:
+        with open(path) as f:
+            for line in f:
+                m = re.match(r"\s*// time-limit: (\d+)", line)
+                if m:
+                    return int(m.group(1))
+    except OSError:
+        pass
+    return 120
+
+
 def run_checker(path, variant):
     args = [LENDLE, path, "--", "-I" + INCLUDE]
     if variant:
         args.append("-D" + variant)
+    limit = time_limit(path)
     try:
         p = subprocess.run(args, capture_output=True, text=True, preexec_fn=limit_memory,
-                           timeout=120)
+                           timeout=limit)
     except subprocess.TimeoutExpired:
-        return [("", 0, "lendle timed out (120 s)")], "timeout"
+        return [("", 0, f"lendle timed out ({limit} s)")], "timeout"
     errs = []
     out = p.stdout + p.stderr
     # running out of memory or crashing is never an expected result
