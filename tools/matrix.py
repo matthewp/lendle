@@ -592,6 +592,8 @@ def status_cells():
         ("local", "int rc = rd(&x);\n  if (rc == -1) {", None),
         ("flag", "bool failed = rd(&x) == -1;\n  if (failed) {", None),
         ("not_ge0", "if (!(rd(&x) >= 0)) {", None),
+        ("flag_ok", "bool ok = rd(&x) != -1;\n  if (!ok) {", None),
+        ("flag_int", "int bad = -1 == rd(&x);\n  if (bad != 0) {", None),
     ]
     for ctx, test, gap in forms:
         cell("status_test", ctx, D,
@@ -630,13 +632,6 @@ KNOWN_GAPS = {
 # (cell, substring of the line, message, "ok" or "bad")
 UNINIT_X = "use of uninitialized owned pointer 'x'"
 KNOWN_FPS = [
-    # a status turned into a flag isn't followed (f12)
-    ("status_test__flag", "use(x);", UNINIT_X, "ok"),
-    ("status_test__flag", "free(x);", UNINIT_X, "ok"),
-    ("status_test__flag", "return;", "'x' leaks", "ok"),
-    ("status_test__flag", "use(x);", UNINIT_X, "bad"),
-    ("status_test__flag", "free(x);", UNINIT_X, "bad"),
-    ("status_test__flag", "return;", "'x' leaks", "bad"),
 ]
 
 

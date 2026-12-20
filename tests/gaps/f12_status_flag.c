@@ -4,6 +4,8 @@
 // `ok = f(..) == 0`) loses it: both outcomes then apply on both branches.
 // The same comparison written inside the `if` is understood.
 // Rust: is_err() on a Result borrows it; the value stays inside.
+// FIXED (restructure): a local that always holds the same test of a status
+// is read as that test (find_status_vars, var_edge_outcome).
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,9 +29,9 @@ int show_flag(const char *s) {
   char *own u;
   bool failed = dup_upper(s, &u) != 0;
   if (failed)
-    return -1; // known-fp: 'u' leaks
-  puts(u);     // known-fp: use of uninitialized owned pointer 'u'
-  free(u);     // known-fp: use of uninitialized owned pointer 'u'
+    return -1;
+  puts(u);    
+  free(u);    
   return 0;
 }
 

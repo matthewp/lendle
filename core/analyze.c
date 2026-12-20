@@ -243,6 +243,13 @@ struct lifetimes(r) fa {
   // whose status it returns as its own, negated)
   uint8_t *mut(r) site_of;
   uint8_t *mut(r) stvar; // per variable: has held a call's status
+  // a status turned into a flag (`bool failed = f(..) != 0;`): per
+  // variable, the test it holds (REL of the status against flag_k; 0 if
+  // none, FLAG_MIXED if it is assigned in other ways too), and per node,
+  // the comparisons whose value carries the status into one (f12)
+  uint8_t *mut(r) flag_rel;
+  int64_t *mut(r) flag_k;
+  uint8_t *mut(r) flag_node;
   int32_t *mut(r) site_node;
   uint32_t nsites;
   int32_t *mut(r) ret_out;
@@ -4452,7 +4459,13 @@ lifetimes(r) static int32_t ret_outcome(struct LT(fa, r) *F, const struct LT(sta
     return self_outcome(F, LENDLE_REL_EQ, 0);
   if (iset_size(v.status) == 1 && is_konst(v.status->v[0]))
     return self_outcome(F, LENDLE_REL_EQ, konst_val(v.status->v[0]));
-  if (iset_size(v.status) == 1 && v.status->v[0] != 0) {
+  // (a flag holds a test of a status, not the status: f12)
+  int32_t r = a;
+  while (r >= 0 && (F->nodes[r].kind == LENDLE_N_ICAST || F->nodes[r].kind == LENDLE_N_FULL))
+    r = F->nodes[r].a;
+  bool flag = r >= 0 && F->nodes[r].kind == LENDLE_N_VAR && F->nodes[r].var >= 0 &&
+              F->flag_rel[F->nodes[r].var];
+  if (!flag && iset_size(v.status) == 1 && v.status->v[0] != 0) {
     int32_t x = v.status->v[0];
     int32_t site = x > 0 ? x : decided_site(x);
     const struct LT(sig, r) *cs = &F->sigs[F->nodes[F->site_node[site]].sig];
@@ -4788,6 +4801,9 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
         temp_used_up(F, n->b, n->loc);
       }
       v.k = V_SCALAR;
+      // `failed = f(..) != 0`: the flag carries f's status (find_status_vars)
+      if (F->flag_node[e])
+        v.status = val(F, (nodes[n->a].flags & LENDLE_F_ICONST) ? n->b : n->a).status;
     }
     break;
   case LENDLE_N_FULL:
@@ -5293,28 +5309,86 @@ lifetimes(r) static bool status_call(const struct LT(fa, r) *F, int32_t e) {
   return n->kind == LENDLE_N_CALL && n->sig >= 0 && F->sigs[n->sig].status;
 }
 
+#define FLAG_MIXED 255
+
+// `f(..) != K` (or ==, either way round, through casts) with f a call with
+// status-correlated effects: the comparison node, else -1. *rel and *k say
+// what a true value means for the status.
+lifetimes(r) static int32_t flag_test(const struct LT(fa, r) *F, int32_t e, uint8_t *rel,
+                                      int64_t *k) {
+  while (e >= 0 && (F->nodes[e].kind == LENDLE_N_ICAST || F->nodes[e].kind == LENDLE_N_FULL))
+    e = F->nodes[e].a;
+  if (e < 0)
+    return -1;
+  const struct lendle_node *n = &F->nodes[e];
+  if (n->kind != LENDLE_N_BINARY || (n->op != LENDLE_B_EQ && n->op != LENDLE_B_NE) ||
+      n->a < 0 || n->b < 0)
+    return -1;
+  int32_t c = n->a, kn = n->b;
+  if (!(F->nodes[kn].flags & LENDLE_F_ICONST)) {
+    c = n->b;
+    kn = n->a;
+  }
+  if (!(F->nodes[kn].flags & LENDLE_F_ICONST) || !status_call(F, c))
+    return -1;
+  *rel = n->op == LENDLE_B_EQ ? LENDLE_REL_EQ : LENDLE_REL_NE;
+  *k = F->nodes[kn].ival;
+  return e;
+}
+
+// Variable V is assigned (or initialized with) node X. In the first pass
+// (mark false) what it holds is noted: a flag's test, a plain status
+// (FLAG_PLAIN), or both or two tests (FLAG_MIXED); in the second, the
+// comparisons stored into a flag variable are marked.
+#define FLAG_PLAIN 254
+lifetimes(r) static void status_var_store(struct LT(fa, r) *F, int32_t v, int32_t x, bool mark) {
+  uint8_t rel = 0;
+  int64_t k = 0;
+  int32_t t = flag_test(F, x, &rel, &k);
+  if (mark) {
+    if (t >= 0 && F->flag_rel[v] != FLAG_MIXED)
+      F->flag_node[t] = 1;
+    return;
+  }
+  if (t < 0 && !status_call(F, x))
+    return;
+  F->stvar[v] = 1;
+  uint8_t now = t >= 0 ? rel : FLAG_PLAIN;
+  if (F->flag_rel[v] == 0) {
+    F->flag_rel[v] = now;
+    F->flag_k[v] = k;
+  } else if (F->flag_rel[v] != now || F->flag_k[v] != k) {
+    F->flag_rel[v] = FLAG_MIXED;
+  }
+}
+
 // The status variables: locals assigned such a call's result, and, in a
 // function with a status of its own, the locals it returns (so a constant
 // kept in one says which outcome the return is). Only these keep a constant
 // as their status; elsewhere a constant would just weigh down the states.
 lifetimes(r) static void find_status_vars(struct LT(fa, r) *F) {
-  for (uint32_t e = 0; e < F->fn->nnodes; e++) {
-    const struct lendle_node *n = &F->nodes[e];
-    if (n->kind == LENDLE_N_RETURN && F->self->status && n->a >= 0) {
-      int32_t r = n->a;
-      while (r >= 0 && (F->nodes[r].kind == LENDLE_N_ICAST || F->nodes[r].kind == LENDLE_N_FULL))
-        r = F->nodes[r].a;
-      if (r >= 0 && F->nodes[r].kind == LENDLE_N_VAR && F->nodes[r].var >= 0)
-        F->stvar[F->nodes[r].var] = 1;
+  for (int pass = 0; pass < 2; pass++)
+    for (uint32_t e = 0; e < F->fn->nnodes; e++) {
+      const struct lendle_node *n = &F->nodes[e];
+      if (pass == 0 && n->kind == LENDLE_N_RETURN && F->self->status && n->a >= 0) {
+        int32_t r = n->a;
+        while (r >= 0 && (F->nodes[r].kind == LENDLE_N_ICAST || F->nodes[r].kind == LENDLE_N_FULL))
+          r = F->nodes[r].a;
+        if (r >= 0 && F->nodes[r].kind == LENDLE_N_VAR && F->nodes[r].var >= 0)
+          F->stvar[F->nodes[r].var] = 1;
+      }
+      if (n->kind == LENDLE_N_BINARY && n->op == LENDLE_B_ASSIGN && n->a >= 0 &&
+          F->nodes[n->a].kind == LENDLE_N_VAR && F->nodes[n->a].var >= 0)
+        status_var_store(F, F->nodes[n->a].var, n->b, pass == 1);
+      if (n->kind == LENDLE_N_DECL)
+        for (uint32_t i = 0; i + 1 < n->list.n; i += 2)
+          if (n->list.v[i] >= 0)
+            status_var_store(F, n->list.v[i], n->list.v[i + 1], pass == 1);
     }
-    if (n->kind == LENDLE_N_BINARY && n->op == LENDLE_B_ASSIGN && n->a >= 0 &&
-        F->nodes[n->a].kind == LENDLE_N_VAR && F->nodes[n->a].var >= 0 && status_call(F, n->b))
-      F->stvar[F->nodes[n->a].var] = 1;
-    if (n->kind == LENDLE_N_DECL)
-      for (uint32_t i = 0; i + 1 < n->list.n; i += 2)
-        if (n->list.v[i] >= 0 && status_call(F, n->list.v[i + 1]))
-          F->stvar[n->list.v[i]] = 1;
-  }
+  // only a variable that always holds the same test is read as a flag
+  for (uint32_t v = 0; v < F->fn->nvars; v++)
+    if (F->flag_rel[v] == FLAG_PLAIN || F->flag_rel[v] == FLAG_MIXED)
+      F->flag_rel[v] = 0;
 }
 
 // The effects of call site SITE as they are when it succeeded (failed).
@@ -5343,6 +5417,24 @@ lifetimes(r) static void apply_site(struct LT(fa, r) *F, struct LT(state, r) *S,
   }
 }
 
+// edge_outcome(), for a test of variable VAR (-1: not a variable): a flag
+// (`failed = f(..) != 0`) holds a test of the status, so the edge says
+// whether that test held, and so what the status was (f12).
+lifetimes(r) static uint8_t var_edge_outcome(const struct LT(fa, r) *F,
+                                             const struct lendle_block *bb, uint32_t succ,
+                                             int32_t var, uint8_t prel, int64_t pk) {
+  if (var < 0 || !F->flag_rel[var])
+    return edge_outcome(bb, succ, prel, pk);
+  if (bb->case_kind || bb->succs.n != 2 || bb->cond_rel == LENDLE_REL_NONE)
+    return OUT_UNKNOWN;
+  uint8_t rel = succ == 0 ? bb->cond_rel : neg_rel(bb->cond_rel);
+  uint8_t truth = outcome(rel_set(rel, bb->cond_k), rel_set(LENDLE_REL_NE, 0));
+  if (truth == OUT_UNKNOWN)
+    return OUT_UNKNOWN;
+  uint8_t frel = truth == OUT_OK ? F->flag_rel[var] : neg_rel(F->flag_rel[var]);
+  return status_outcome(rel_set(frel, F->flag_k[var]), prel, pk);
+}
+
 // Status refinement on the edge to successor `succ`: if the branch tests
 // the status of a call with status-correlated effects (`rc = f(&out); if
 // (rc) ...`, `if (f(&out) != CURLE_OK)`, `switch (rc)`), its effects are
@@ -5367,7 +5459,7 @@ lifetimes(r) static void refine_status(struct LT(fa, r) *F, struct LT(state, r) 
   } else {
     st = val(F, bb->cond_node).status;
   }
-  if (var >= 0 && F->self->status) {
+  if (var >= 0 && F->self->status && !F->flag_rel[var]) {
     uint8_t o = edge_outcome(bb, succ, F->self->ok_rel, F->self->ok_k);
     if (o)
       vm_set(F->A, &S->okv, var, iset_one(F->A, o));
@@ -5383,7 +5475,7 @@ lifetimes(r) static void refine_status(struct LT(fa, r) *F, struct LT(state, r) 
   if (iset_size(st) == 1 && is_decided(st->v[0])) {
     int32_t ds = decided_site(st->v[0]);
     const struct LT(sig, r) *dsig = &F->sigs[F->nodes[F->site_node[ds]].sig];
-    uint8_t eo = edge_outcome(bb, succ, dsig->ok_rel, dsig->ok_k);
+    uint8_t eo = var_edge_outcome(F, bb, succ, var, dsig->ok_rel, dsig->ok_k);
     if (eo && eo != decided_out(st->v[0]))
       S->reached = false;
     return;
@@ -5392,7 +5484,7 @@ lifetimes(r) static void refine_status(struct LT(fa, r) *F, struct LT(state, r) 
     return;
   int32_t site = st->v[0];
   const struct LT(sig, r) *cs = &F->sigs[F->nodes[F->site_node[site]].sig];
-  uint8_t o = edge_outcome(bb, succ, cs->ok_rel, cs->ok_k);
+  uint8_t o = var_edge_outcome(F, bb, succ, var, cs->ok_rel, cs->ok_k);
   if (!o)
     return;
   apply_site(F, S, site, o);
@@ -6103,6 +6195,9 @@ lifetimes(r) void analyze_fn(const struct arena *A, const struct LT(tuctx, r) *T
   F.var_stamp = arena_zalloc(A, (fn->nvars + 1) * sizeof(uint32_t));
   F.site_of = arena_zalloc(A, fn->nnodes + 1);
   F.stvar = arena_zalloc(A, fn->nvars + 1);
+  F.flag_rel = arena_zalloc(A, fn->nvars + 1);
+  F.flag_k = arena_zalloc(A, (fn->nvars + 1) * sizeof(int64_t));
+  F.flag_node = arena_zalloc(A, fn->nnodes + 1);
   F.site_node = arena_zalloc(A, 256 * sizeof(int32_t));
   F.ret_out = arena_zalloc(A, (fn->nblocks + 1) * sizeof(int32_t));
 
