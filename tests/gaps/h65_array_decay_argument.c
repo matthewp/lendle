@@ -1,4 +1,7 @@
-// h65 HOLE: an array of structs passed by decay. `struct sb t[1];
+// h65 FIXED: an argument by decay is its element (the one place of a
+// one-element array), for borrows, effects and defaults alike.
+//
+// h65 HOLE (as found): an array of structs passed by decay. `struct sb t[1];
 // sb_free(t);` gives the destructor a pointer to t[0], but the `drop`
 // (also `clear`, `uninit`) effect isn't applied to the element: `&t[0]`
 // is handled (a weak update, matrix cell caller_drop__element), plain `t`
@@ -43,7 +46,7 @@ static void decay_drop_twice(void) {
   sb_t b;
   sb_init(b, "b");
   sb_free(b);
-  sb_free(b); // double free // known-gap: use of moved value 'b[].data'
+  sb_free(b); // double free // expect-error: cannot borrow 'b' while 'b[].data' is moved out or freed
 }
 
 // (c) the same with &b[0] is caught
@@ -68,7 +71,7 @@ static void init_twice(void) {
 }
 static void never_init(void) {
   sb_t b;
-  sb_free(b); // frees an uninitialized pointer // known-gap: use of uninitialized owned pointer
+  sb_free(b); // frees an uninitialized pointer // expect-error: use of uninitialized owned pointer
 }
 
 int main(int argc, char **argv) {

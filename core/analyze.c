@@ -1043,8 +1043,10 @@ struct owninfo {
 
 // Projections k.. of P are all field steps.
 lifetimes(r) static bool fields_only(const struct LT(fa, r) *F, int32_t p, uint32_t k) {
-  for (uint32_t j = k; j < p_depth(F, p); j++)
-    if (p_proj(F, p, j) != PK_FIELD)
+  // (the element of a one-element array is as good as a field: it is the
+  // only one; see struct place, loose)
+  for (int32_t q = p; F->places[q].depth > k; q = F->places[q].parent)
+    if (F->places[q].pk != PK_FIELD && !(F->places[q].pk == PK_INDEX && !F->places[q].loose))
       return false;
   return true;
 }
@@ -1170,10 +1172,13 @@ lifetimes(r) static bool rec_has_own(struct LT(fa, r) *F, lendle_id rec, uint32_
   bool r = false;
   if (R->has_def && !R->is_union)
     for (uint32_t i = 0; i < R->fields.n && !r; i++) {
-      struct ann fa = type_ann(F, F->tu->fields[R->fields.v[i]].type);
-      if (ann_own(&fa) && !fa.is_array)
+      lendle_id ft = F->tu->fields[R->fields.v[i]].type;
+      struct ann fa = type_ann(F, ft);
+      // (a one-element array field is its element: struct place, loose)
+      bool one = fa.is_array && ft >= 0 && F->tu->types[ft].count == 1;
+      if (ann_own(&fa) && (!fa.is_array || one))
         r = true;
-      else if (!fa.is_ptr && !fa.is_array && fa.rec >= 0)
+      else if (!fa.is_ptr && (!fa.is_array || one) && fa.rec >= 0)
         r = rec_has_own(F, fa.rec, depth + 1);
     }
   F->rec_owns[rec] = r ? 2 : 1;
@@ -1183,6 +1188,23 @@ lifetimes(r) static bool rec_has_own(struct LT(fa, r) *F, lendle_id rec, uint32_
 // A struct value (not a pointer to one) with owned fields.
 lifetimes(r) static bool struct_owns(struct LT(fa, r) *F, const struct ann *a) {
   return !a->is_ptr && !a->is_array && a->rec >= 0 && rec_has_own(F, a->rec, 0);
+}
+
+// The place the walks over a struct's owned fields track for field F of
+// struct storage SP, with its annotation in *FA: the field, or the one
+// element of a one-element array field (struct place, loose); -1 for an
+// array of more than one, whose elements aren't tracked.
+lifetimes(r) static int32_t field_place(struct LT(fa, r) *F, int32_t sp, int32_t f, struct ann *fa) {
+  lendle_id ft = F->tu->fields[f].type;
+  *fa = type_ann(F, ft);
+  int32_t fp = p_field(F, sp, f);
+  if (!fa->is_array || fa->is_ptr)
+    return fp;
+  if (ft < 0 || F->tu->types[ft].count != 1)
+    return -1;
+  int32_t ep = p_index(F, fp);
+  *fa = type_ann(F, F->places[ep].type);
+  return ep;
 }
 
 // Whether a record reaches a 'region borrow field: directly, in a struct
@@ -1287,15 +1309,17 @@ lifetimes(r) static void set_fields(struct LT(fa, r) *F, struct LT(state, r) *S,
   if (!R->has_def || R->is_union || depth > FIELD_DEPTH)
     return;
   for (uint32_t i = 0; i < R->fields.n; i++) {
-    int32_t f = R->fields.v[i];
-    struct ann fa = type_ann(F, F->tu->fields[f].type);
+    struct ann fa;
+    int32_t fp = field_place(F, p, R->fields.v[i], &fa);
+    if (fp < 0)
+      continue;
     if (ann_own(&fa) && !fa.is_array) {
-      if (keep_dead && own_dead(F, S, p_field(F, p, f)))
+      if (keep_dead && own_dead(F, S, fp))
         continue;
-      erase_sub(F, S, p_field(F, p, f));
-      set_own(F, S, p_field(F, p, f), bits, loc);
+      erase_sub(F, S, fp);
+      set_own(F, S, fp, bits, loc);
     } else if (struct_owns(F, &fa))
-      set_fields(F, S, p_field(F, p, f), fa.rec, bits, loc, depth + 1, keep_dead);
+      set_fields(F, S, fp, fa.rec, bits, loc, depth + 1, keep_dead);
   }
 }
 
@@ -1322,9 +1346,10 @@ lifetimes(r) static int32_t field_with(struct LT(fa, r) *F, const struct LT(stat
   if (!R->has_def || R->is_union || depth > FIELD_DEPTH)
     return -1;
   for (uint32_t i = 0; i < R->fields.n; i++) {
-    int32_t f = R->fields.v[i];
-    struct ann fa = type_ann(F, F->tu->fields[f].type);
-    int32_t fp = p_field(F, sp, f);
+    struct ann fa;
+    int32_t fp = field_place(F, sp, R->fields.v[i], &fa);
+    if (fp < 0)
+      continue;
     if (ann_own(&fa) && !fa.is_array) {
       if (lookup_own(F, S, fp).bits & bits)
         return fp;
@@ -1345,17 +1370,18 @@ lifetimes(r) static bool join_rec_fields(struct LT(fa, r) *F, struct LT(state, r
     return false;
   bool changed = false;
   for (uint32_t i = 0; i < R->fields.n; i++) {
-    int32_t f = R->fields.v[i];
-    struct ann fa = type_ann(F, F->tu->fields[f].type);
+    struct ann fa;
+    int32_t fp = field_place(F, sp, R->fields.v[i], &fa);
+    if (fp < 0)
+      continue;
     if (ann_own(&fa) && !fa.is_array) {
-      int32_t fp = p_field(F, sp, f);
       struct owninfo a = lookup_own(F, into, fp), b = lookup_own(F, from, fp);
       uint8_t nb = a.bits | b.bits;
       if (nb != a.bits)
         changed = true;
       set_own(F, into, fp, nb, a.where ? a.where : b.where);
     } else if (!fa.is_ptr && !fa.is_array && fa.rec >= 0 && rec_has_own(F, fa.rec, 0)) {
-      changed |= join_rec_fields(F, into, from, p_field(F, sp, f), fa.rec, depth + 1);
+      changed |= join_rec_fields(F, into, from, fp, fa.rec, depth + 1);
     }
   }
   return changed;
@@ -2603,16 +2629,17 @@ lifetimes(r) static bool check_rec_fields(struct LT(fa, r) *F, const struct LT(s
   if (!R->has_def || R->is_union || depth > FIELD_DEPTH)
     return false;
   for (uint32_t i = 0; i < R->fields.n; i++) {
-    int32_t f = R->fields.v[i];
-    struct ann fa = type_ann(F, F->tu->fields[f].type);
-    int32_t fp = p_field(F, sp, f);
+    struct ann fa;
+    int32_t fp = field_place(F, sp, R->fields.v[i], &fa);
+    if (fp < 0)
+      continue; // an array of owners: its elements aren't tracked (k05)
     if (!ann_own(&fa)) {
       if (struct_owns(F, &fa) && check_rec_fields(F, S, p, fp, fa.rec, freeing, loc, depth + 1))
         return true;
       continue;
     }
     if (fa.is_array)
-      continue; // an array of owners: its elements aren't tracked (k05)
+      continue;
     struct owninfo o = lookup_own(F, S, fp);
     if (freeing) {
       if (o.bits & (INIT | UNKNOWN)) {
@@ -2864,6 +2891,18 @@ lifetimes(r) static void move_fields(struct LT(fa, r) *F, struct LT(state, r) *S
     struct ann fa = type_ann(F, F->tu->fields[f].type);
     int32_t s2 = src >= 0 ? p_field(F, src, f) : -1;
     int32_t d2 = dst >= 0 ? p_field(F, dst, f) : -1;
+    // an array field: its one element, if it has one (else its elements
+    // aren't tracked: struct place, loose)
+    if (fa.is_array && !fa.is_ptr) {
+      int32_t si = s2 >= 0 ? p_index(F, s2) : -1, di = d2 >= 0 ? p_index(F, d2) : -1;
+      if ((si >= 0 && F->places[si].loose) || (di >= 0 && F->places[di].loose))
+        continue;
+      if (si < 0 && di < 0)
+        continue;
+      s2 = si;
+      d2 = di;
+      fa = type_ann(F, F->places[si >= 0 ? si : di].type);
+    }
     if (ann_own(&fa) && !fa.is_array) {
       uint8_t nb = bits;
       if (s2 >= 0) {
@@ -3007,7 +3046,8 @@ lifetimes(r) static void borrow_at(struct LT(fa, r) *F, struct LT(state, r) *S,
                                    struct LT(ivec, r) *created) {
   if (F->reporting && !F->lend_uninit) {
     struct ann qa = place_ann(F, q);
-    if (!qa.is_ptr && !qa.is_array && qa.rec >= 0 && rec_has_own(F, qa.rec, 0)) {
+    // (an array of structs too: an argument by decay borrows its elements)
+    if (!qa.is_ptr && qa.rec >= 0 && rec_has_own(F, qa.rec, 0)) {
       borrow_partial(F, S, q, q, loc);
       const struct iset *as = aliases(F, S, q);
       for (uint32_t i = 0; i < iset_size(as); i++)
@@ -4194,9 +4234,10 @@ lifetimes(r) static void fields_or(struct LT(fa, r) *F, struct LT(state, r) *S, 
   if (!R->has_def || R->is_union || depth > FIELD_DEPTH)
     return;
   for (uint32_t i = 0; i < R->fields.n; i++) {
-    int32_t f = R->fields.v[i];
-    struct ann fa = type_ann(F, F->tu->fields[f].type);
-    int32_t fp = p_field(F, p, f);
+    struct ann fa;
+    int32_t fp = field_place(F, p, R->fields.v[i], &fa);
+    if (fp < 0)
+      continue;
     if (ann_own(&fa) && !fa.is_array) {
       struct owninfo o = lookup_own(F, S, fp);
       set_own(F, S, fp, o.bits | bits, o.where);
