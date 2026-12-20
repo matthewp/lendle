@@ -542,6 +542,7 @@ void set_last(void) { last = rstr("l"); }
 static struct pr gp;
 void set_gp(void) { gp.name = rstr("g"); }
 void via(void) { set_last(); }
+static struct pr *own gowner;
 """
     rows = [
         ("local", ["size_t m = rmark();", 'char *s = rstr("x");', "rrelease(m); //!", "use(s);"],
@@ -567,6 +568,9 @@ void via(void) { set_last(); }
          "storing memory from a region opened in this function where the caller can see it", None),
         ("global_via_two_callees", ["size_t m = rmark();", "via(); //!", "rrelease(m);"],
          ["via();", "size_t m = rmark();", "use(rstr(\"y\"));", "rrelease(m);"],
+         "storing memory from a region opened in this function where the caller can see it", None),
+        ("owner_to_global", ["size_t m = rmark();", "struct pr *own q = malloc(sizeof *q);", "if (q) {", 'q->name = rstr("x");', "free(gowner);", "gowner = q; //!", "}", "rrelease(m);"],
+         ["struct pr *own q = malloc(sizeof *q);", "if (q) {", 'q->name = rstr("x");', "free(gowner);", "gowner = q;", "}", "size_t m = rmark();", "use(rstr(\"y\"));", "rrelease(m);"],
          "storing memory from a region opened in this function where the caller can see it", None),
         ("struct_via_callee", ["size_t m = rmark();", "fill(p); //!", "rrelease(m);"],
          ["fill(p);", "size_t m = rmark();", "use(rstr(\"y\"));", "rrelease(m);"],

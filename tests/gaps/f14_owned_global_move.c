@@ -5,6 +5,7 @@
 // result, `g = strdup(..)`, is accepted). The setter of every
 // process-wide setting looks like this.
 // Rust: *GLOBAL.lock().unwrap() = Some(name) moves it.
+// FIXED (restructure): a store into an owned global moves the owner.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,13 +17,13 @@ static char *own program_name;
 void set_program_name(char *own name) {
   free(program_name);
   program_name = name;
-} // known-fp: owned parameter 'name' leaks
+}
 
 void set_default_name(void) {
   char *own n = strdup("a.out");
   free(program_name);
   program_name = n;
-} // known-fp: 'n' leaks
+}
 
 int main(void) {
   set_default_name();

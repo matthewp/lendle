@@ -27,7 +27,7 @@ void set_boss(team *t) {
   if (p) {
     p->name = cg_strdup("ada");
     free(t->boss);
-    t->boss = p; // known-gap: storing memory from a region opened in this function where the caller can see it
+    t->boss = p; // expect-error: storing memory from a region opened in this function where the caller can see it
   }
   cg_release(m);
 }
@@ -37,7 +37,7 @@ void new_person(person *own *uninit out) {
   person *own p = malloc(sizeof *p);
   if (p)
     p->name = cg_strdup("bob");
-  *out = p; // known-gap: storing memory from a region opened in this function where the caller can see it
+  *out = p; // expect-error: storing memory from a region opened in this function where the caller can see it
   cg_release(m);
 }
 

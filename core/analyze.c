@@ -149,7 +149,7 @@ enum { OUT_UNKNOWN, OUT_OK, OUT_ERR };
 enum { A_READ, A_READSHALLOW, A_WRITE, A_ASSIGN, A_MOVE, A_FREE, A_BORROWSHARED, A_BORROWMUT };
 
 // Where an owned value goes, for the error message.
-enum { DEST_PLACE, DEST_PARAM, DEST_RETURN };
+enum { DEST_PLACE, DEST_PARAM, DEST_RETURN, DEST_GLOBAL };
 struct dest {
   int kind;
   int32_t id; // the place, or the callee's name
@@ -2154,6 +2154,8 @@ lifetimes(r) static const struct iset *ref(r) inherited(const struct LT(fa, r) *
 lifetimes(r) static const char *ref(r) dest_name(const struct LT(fa, r) *F, struct dest d) {
   if (d.kind == DEST_RETURN)
     return "return value";
+  if (d.kind == DEST_GLOBAL)
+    return "global";
   if (d.kind == DEST_PLACE)
     return place_name(F, d.id);
   struct LT(sbuf, r) b = {NULL, 0, 0};
@@ -3116,8 +3118,8 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
   if (ann_borrow(a))
     check_lt_dest(F, a->lt, iset_union(F->A, outer, v->inner), loc, visible_place(F, S, p));
   // *p = x, a struct whose 'region fields hold memory of a region opened
-  // here
-  else if (F->reporting && !a->is_ptr && !a->is_array && reaches_region(F, a) &&
+  // here, or an owner of one (t->boss = p, *out = p: h44)
+  else if (F->reporting && (!a->is_ptr || ann_own(a)) && !a->is_array && reaches_region(F, a) &&
            visible_place(F, S, p))
     check_region(F, region_loans(F, v->inner), loc, true);
   if (p_depth(F, p) == 0 && !a->is_array) {
@@ -3321,6 +3323,13 @@ lifetimes(r) static struct LT(absval, r) assign(struct LT(fa, r) *F,
     // a global (or memory a call returned) with a 'static or 'region
     // annotation: the caller can see it
     struct ann ga = node_ann(F, n->a);
+    // an owned global (static T *own g): the owner moves into it (f14)
+    if (ann_own(&ga) && !ga.is_array) {
+      struct dest d = {DEST_GLOBAL, -1};
+      flow_own(F, S, &v, d, n->loc);
+      if (F->reporting && reaches_region(F, &ga))
+        check_region(F, region_loans(F, v.inner), n->loc, true);
+    }
     if (ann_borrow(&ga)) {
       // (the borrow flows into it: &local or an array's address makes a loan)
       const struct iset *ls = flow_borrow(F, S, &v, ga.kind == LENDLE_PK_MUT, e, n->loc, NULL);

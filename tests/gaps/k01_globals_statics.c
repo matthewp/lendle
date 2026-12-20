@@ -16,8 +16,8 @@ void remember_local(void) {
 
 void give_and_free(void) {
   char *p = strdup("x");
-  g_buf = p; // not a move
-  free(p);   // g_buf dangles // known-gap: cannot free 'p' because it is borrowed
+  g_buf = p; // a move into the owned global (fixed with f14)
+  free(p);   // g_buf dangles // expect-error: use of moved value 'p'
 }
 
 void free_twice(void) {
