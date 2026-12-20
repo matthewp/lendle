@@ -79,7 +79,11 @@ int main(int argc, char **argv) {
   }
   std::vector<std::string> args = {"-std=c23", "-D__LENDLE__",
                                    "-Wno-unknown-pragmas",
-                                   "-fno-color-diagnostics"};
+                                   "-fno-color-diagnostics",
+                                   // every borrow error counts: clang's default
+                                   // limit of 20 would hide the rest (a later
+                                   // -ferror-limit=N in the flags still wins)
+                                   "-ferror-limit=0"};
   if (strlen(LENDLE_RESOURCE_DIR))
     args.push_back(std::string("-resource-dir=") + LENDLE_RESOURCE_DIR);
   args.insert(args.end(), flags.begin(), flags.end());

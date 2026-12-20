@@ -102,7 +102,7 @@ struct lifetimes(r) sig {
 enum { RET_OK, RET_NO_INPUT, RET_SEVERAL };
 
 // ---------------------------------------------------------------------------
-// Diagnostics: deduplicated by (location, kind), suppressed inside
+// Diagnostics: deduplicated by (location, kind, arguments), suppressed inside
 // unsafe blocks; notes attach to the last error.
 
 struct diags {

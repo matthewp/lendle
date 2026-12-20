@@ -52,7 +52,7 @@ static int e(int k) {
   else
     cur = q;
   if (!cur)
-    return -1; // expect-error: leaks
+    return -1; // expect-error: 'q' leaks // expect-error: 'p' leaks
   free(p);
   free(q);
   return 0;

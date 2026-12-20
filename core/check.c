@@ -66,11 +66,24 @@ static void seen_grow(struct diags *D) {
   free(old);
 }
 
-// Remember (loc, kind); false if it was already there.
-static bool seen_insert(struct diags *D, lendle_loc loc, int kind) {
+static uint64_t str_hash(uint64_t h, const char *s) {
+  if (!s)
+    return h * 0x100000001B3ull;
+  for (; *s; s++)
+    h = (h ^ (uint8_t)*s) * 0x100000001B3ull;
+  return (h ^ 0xFF) * 0x100000001B3ull;
+}
+
+// Remember (loc, kind, arguments); false if it was already there. The
+// arguments name the variable or place, so two leaks at one '}' are two
+// errors.
+static bool seen_insert(struct diags *D, lendle_loc loc, int kind, const char *a0,
+                        const char *a1) {
   if ((D->nseen + 1) * 2 > D->cap)
     seen_grow(D);
-  uint64_t k = ((uint64_t)loc << 8 | (uint64_t)kind) + 1;
+  uint64_t k = str_hash(str_hash(((uint64_t)loc << 8 | (uint64_t)kind) ^ 0xCBF29CE484222325ull, a0), a1);
+  if (!k)
+    k = 1;
   uint32_t h = (uint32_t)(k * 0x9E3779B97F4A7C15ull >> 32) & (D->cap - 1);
   while (D->seen[h]) {
     if (D->seen[h] == k)
@@ -87,7 +100,7 @@ bool diag_error(struct diags *D, lendle_loc loc, int kind, int nargs,
   D->last = false;
   if (diag_unchecked(D, loc))
     return false;
-  if (!seen_insert(D, loc, kind))
+  if (!seen_insert(D, loc, kind, nargs > 0 ? a0 : NULL, nargs > 1 ? a1 : NULL))
     return false;
   D->emit(D->ctx, kind, loc, nargs, a0, a1);
   D->last = true;
