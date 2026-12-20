@@ -723,6 +723,18 @@ lifetimes(r) static void check_fnconv(const struct arena *ref(r) A,
     } else if (a.when != b.when)
       snprintf(msg, 200, "parameter %u's effect depends on success (on_ok/on_err) differently in the function and the pointer type", i + 1);
   }
+  // what makes a function a region function: opening or releasing one
+  // (no pointer type says so), or keeping region memory a 'region parameter
+  // is given (not the arena of a 'region result, which may be local) (h46)
+  bool rres = f->rlt == T->s_region;
+  for (uint32_t j = 0; j < f->rargs.n; j++)
+    rres = rres || f->rargs.v[j] == T->s_region;
+  if (!msg[0] && (f->mark || f->release) && !(t->mark && f->mark) && !(t->release && f->release))
+    snprintf(msg, 200, "it %s regions (%s), which a call through the pointer can't",
+             f->mark ? "opens" : "releases", f->mark ? "region_mark" : "region_release");
+  for (uint32_t i = 0; i < f->np && i < t->np && !msg[0] && !rres; i++)
+    if (ann_borrow(&f->params[i]) && f->plt[i] == T->s_region && t->plt[i] != T->s_region)
+      snprintf(msg, 200, "parameter %u needs region memory ('region) in the function but not in the pointer type", i + 1);
   struct ann a = f->ret, b = t->ret;
   if (!msg[0] && a.is_ptr && b.is_ptr && !a.fn_ptr && !b.fn_ptr && a.kind != LENDLE_PK_NONE &&
       b.kind != LENDLE_PK_NONE &&
