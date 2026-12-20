@@ -36,13 +36,14 @@ char *own build(const char *a, const char *b) {
   return dyn_take(&d);
 }
 
-// the old declaration: a leak on the error return
+// the old declaration: a leak on the error return, as its signature says
+// (by design: without on_err nothing says the callee freed it)
 int dyn_add_old(struct dyn *s, const char *str);
 char *own build_old(const char *a) {
   struct dyn d;
   dyn_init(&d);
   if (dyn_add_old(&d, a))
-    return NULL; // known-fp: 'd.bufr' leaks
+    return NULL; // expect-error: 'd.bufr' leaks
   return dyn_take(&d);
 }
 

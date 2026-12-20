@@ -124,6 +124,16 @@ void double_give(char *own p) {
     free(p); // expect-error: use of moved value 'p'
 } // expect-error: owned parameter 'p' leaks
 
+// past 255 status call sites in one function, outcomes aren't tracked: an
+// on_ok effect is only "maybe" (not taken for sure, as it once was)
+#define X4(x) x x x x
+#define X256(x) X4(X4(X4(X4(x))))
+void too_many_sites(char *own p) {
+  X256(give(NULL);)
+  if (!give(p))
+    free(p); // expect-error: use of moved value 'p'
+} // expect-error: owned parameter 'p' leaks
+
 enum code other(void);
 void stale(void) {
   char *own d;

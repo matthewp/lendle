@@ -3236,6 +3236,8 @@ lifetimes(r) static void cond_effect(struct LT(fa, r) *F, struct LT(state, r) *S
   memset(&eff, 0, sizeof eff);
   state_copy(F->A, &eff, S);
   join_into(F, S, none);
+  if (!site)
+    return;
   bool when_ok = pa->when == LENDLE_WHEN_OK;
   for (uint32_t i = 0; i < S->owned.n; i++) {
     int32_t p = ord_place(F, S->owned.v[i].ord);
@@ -3292,7 +3294,9 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
     struct LT(absval, r) v = av[i];
     // an effect that happens only on success (failure): the state if it
     // doesn't, joined in afterwards
-    bool cond = site && i < sig->np && sig->params[i].when != LENDLE_WHEN_ALWAYS;
+    // (past 255 call sites the outcome can't be tracked: both are kept,
+    // untagged, so the place is only maybe taken, which no test resolves)
+    bool cond = i < sig->np && sig->params[i].when != LENDLE_WHEN_ALWAYS;
     if (cond)
       state_copy(A, &none, S);
     do {
