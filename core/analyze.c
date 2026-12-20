@@ -5077,15 +5077,16 @@ lifetimes(r) static void lifetime_ends(struct LT(fa, r) *F, struct LT(state, r) 
         note(F, vars[v].loc, LENDLE_N_DeclaredHere, 1, var_name(F, v));
     }
   }
-  // owned fields of a local struct value
+  // owned fields of a local struct value (each of them: b11)
+  bool noted = false;
   for (uint32_t i = 0; i < S->owned.n; i++) {
     int32_t op = ord_place(F, S->owned.v[i].ord);
     if (p_root(F, op) != v || p_depth(F, op) == 0 || p_has_deref(F, op))
       continue;
-    if (S->owned.v[i].bits & INIT) {
-      if (err(F, loc, LENDLE_D_Leak, 1, place_name(F, op), NULL))
-        note(F, vars[v].loc, LENDLE_N_DeclaredHere, 1, var_name(F, v));
-      break;
+    if ((S->owned.v[i].bits & INIT) && err(F, loc, LENDLE_D_Leak, 1, place_name(F, op), NULL) &&
+        !noted) {
+      note(F, vars[v].loc, LENDLE_N_DeclaredHere, 1, var_name(F, v));
+      noted = true;
     }
   }
   check_moved_through(F, S, v, loc);

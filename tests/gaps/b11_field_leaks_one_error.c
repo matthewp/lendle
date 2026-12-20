@@ -22,13 +22,13 @@ void conn_init(struct conn *uninit c) {
 void forget_all(void) {
   struct conn c;
   conn_init(&c);
-} // expect-error: 'c.host' leaks // known-gap: 'c.user' leaks // known-gap: 'c.path' leaks
+} // expect-error: 'c.host' leaks // expect-error: 'c.user' leaks // expect-error: 'c.path' leaks
 
 void forget_two(void) {
   struct conn c;
   conn_init(&c);
   free(c.host);
-} // expect-error: 'c.user' leaks // known-gap: 'c.path' leaks
+} // expect-error: 'c.user' leaks // expect-error: 'c.path' leaks
 
 int main(void) {
   forget_all();
