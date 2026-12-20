@@ -2894,6 +2894,12 @@ lifetimes(r) static bool tracks_alias_at(struct LT(fa, r) *F, int32_t p) {
     return tracks_alias(F, p);
   if (F->places[p].loose)
     return false;
+  // (a union member shares its storage with the others, which a store
+  // to one of them changes behind its back)
+  for (int32_t q = p; F->places[q].depth > 0; q = F->places[q].parent)
+    if (F->places[q].pk == PK_FIELD && F->tu->fields[F->places[q].field].rec >= 0 &&
+        F->tu->records[F->tu->fields[F->places[q].field].rec].is_union)
+      return false;
   lendle_id t = F->places[p].type;
   if (t < 0 || !F->tu->types[t].is_ptr || F->tu->types[t].is_array || F->tu->types[t].fn_ptr)
     return false;
@@ -2940,22 +2946,38 @@ lifetimes(r) static bool precise_key(struct LT(fa, r) *F, const struct LT(state,
   return true;
 }
 
-// Forget every field or element entry whose place ends like P (the same
-// field, or an element): a store through a pointer that can't be named
-// may have changed it.
-lifetimes(r) static void alias_forget_like(struct LT(fa, r) *F, struct LT(state, r) *S, int32_t p) {
-  if (!alias_deep(F, S) || p_depth(F, p) == 0)
+// Forget every field or element entry whose place ends with projection
+// PK (and field F; for PK_INDEX / PK_DEREF any): a store through a
+// pointer that can't be named may have changed it. PK_ROOT: all of them.
+lifetimes(r) static void alias_forget_like(struct LT(fa, r) *F, struct LT(state, r) *S, uint8_t pk,
+                                           int32_t f) {
+  if (!alias_deep(F, S))
     return;
-  uint8_t pk = F->places[p].pk;
-  int32_t f = F->places[p].field;
   uint32_t k = 0;
   for (uint32_t i = 0; i < S->alias.n; i++) {
     int32_t q = S->alias.v[i].var;
-    if (q >= (int32_t)F->fn->nvars && F->places[q].pk == pk && F->places[q].field == f)
+    if (q >= (int32_t)F->fn->nvars &&
+        (pk == PK_ROOT || (F->places[q].pk == pk && (pk != PK_FIELD || F->places[q].field == f))))
       continue;
     S->alias.v[k++] = S->alias.v[i];
   }
   S->alias.n = k;
+}
+
+// The entry of pointer place P (and what is known below it) is gone: a
+// callee may have written it.
+lifetimes(r) static void alias_forget_at(struct LT(fa, r) *F, struct LT(state, r) *S, int32_t p) {
+  if (!alias_deep(F, S))
+    return;
+  int32_t c = canon(F, S, p);
+  alias_forget_below(F, S, p);
+  alias_forget_below(F, S, c);
+  if (p_depth(F, p) > 0)
+    vm_erase(&S->alias, p);
+  if (p_depth(F, c) > 0)
+    vm_erase(&S->alias, c);
+  if (!precise_key(F, S, c))
+    alias_forget_like(F, S, F->places[c].pk, F->places[c].field);
 }
 
 // Pointer place P, a field or an element (as written), was given value v
@@ -2970,7 +2992,7 @@ lifetimes(r) static void alias_store(struct LT(fa, r) *F, struct LT(state, r) *S
   if (p_depth(F, c) == 0)
     return; // *pp = x with pp = &q: q's own entry (store)
   if (!precise_key(F, S, c)) {
-    alias_forget_like(F, S, c);
+    alias_forget_like(F, S, F->places[c].pk, F->places[c].field);
     return;
   }
   if (!tracks_alias_at(F, c) || unknown) {
@@ -4011,7 +4033,9 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
       // source's do
       alias_forget_below(F, S, p);
       alias_forget_below(F, S, canon(F, S, p));
-      if (v->has_place && !v->derived && v->arm_a < 0)
+      if (!precise_key(F, S, canon(F, S, p)))
+        alias_forget_like(F, S, PK_ROOT, -1); // (it may be any struct's)
+      else if (v->has_place && !v->derived && v->arm_a < 0)
         alias_copy(F, S, v->place, p);
     }
     lunion(F, &S->inner, root, outer);
@@ -4202,6 +4226,15 @@ lifetimes(r) static struct LT(absval, r) assign(struct LT(fa, r) *F,
     // a global (or memory a call returned) with a 'static or 'region
     // annotation: the caller can see it
     struct ann ga = node_ann(F, n->a);
+    // a pointer (or a struct) stored where no place names it: any field
+    // or element entry of that shape may be the one written
+    if (ga.is_ptr && !ga.is_array && t->kind == LENDLE_N_MEMBER && t->field >= 0)
+      alias_forget_like(F, S, PK_FIELD, t->field);
+    else if (ga.is_ptr && !ga.is_array) {
+      alias_forget_like(F, S, PK_INDEX, -1); // (g[i]: an element, or *(g + i))
+      alias_forget_like(F, S, PK_DEREF, -1);
+    } else if (ga.rec >= 0 || ga.is_array)
+      alias_forget_like(F, S, PK_ROOT, -1);
     // an owner (or a struct holding owners) in storage with no place: what
     // it held can't be known, so neither can whether this leaks it (fail
     // closed; globals aren't flow-tracked)
@@ -4473,6 +4506,7 @@ lifetimes(r) static void lend_mut(struct LT(fa, r) *F, struct LT(state, r) *S, i
     erase_sub(F, S, q);
   else
     erase_live(F, S, q);
+  alias_forget_at(F, S, q);
   ivec_erase_sorted(&S->zeroed, p_root(F, q));
   if (p_depth(F, q) == 1)
     mem_forget(S, p_root(F, q));
@@ -4541,6 +4575,7 @@ lifetimes(r) static void memset_zero(struct LT(fa, r) *F, struct LT(state, r) *S
   }
   if (p_depth(F, q) == 1 && F->places[q].pk == PK_DEREF)
     ivec_insert_sorted(F->A, &S->zeroed, p_root(F, q));
+  alias_forget_at(F, S, q); // (pointers in it are NULL now)
   if (ann_own(&qa) && !qa.is_array) {
     if (F->reporting && (lookup_own(F, S, q).bits & INIT))
       err(F, aloc, LENDLE_D_Overwrite, 1, place_name(F, q), NULL);
@@ -4837,6 +4872,9 @@ lifetimes(r) static void out_store(struct LT(fa, r) *F, struct LT(state, r) *S,
       check_lt_dest(F, qa.lt, ls, loc, visible_place(F, S, q), NULL, &qa);
   }
   int32_t root = p_root(F, q);
+  // (a field or an element: what it points to now isn't known)
+  if (p_depth(F, q) > 0)
+    alias_forget_at(F, S, q);
   if (p_depth(F, q) == 0) {
     vm_erase(&S->stl, root);
     if (site && !strong) {
