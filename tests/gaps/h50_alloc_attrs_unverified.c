@@ -29,7 +29,7 @@ realloc_like void *own xrealloc(void *own p, size_t n) {
   void *own q = realloc(p, n);
   if (!q) {
     free(p); // "no leaks on failure"
-    return NULL; // known-gap: owned parameter 'p' is moved or freed, but the caller keeps it on a return that fails
+    return NULL; // expect-error: owned parameter 'p' is moved or freed, but the caller keeps it on a return that fails
   }
   return q;
 }

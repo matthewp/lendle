@@ -14,15 +14,15 @@
 #include <string.h>
 #include "h47_prototype_only_annotations.h"
 
-void sb_init(struct sb *b) { b->len = 0; } // known-gap: 'b->s' is not initialized before returning, but 'b' is an uninit parameter
+void sb_init(struct sb *b) { b->len = 0; } // expect-error: 'b->s' is not initialized before returning, but 'b' is an uninit parameter
 
-void sb_free(struct sb *b) { b->len = 0; } // known-gap: 'b->s' still holds an owned pointer when the function returns, but 'b' is a drop parameter
+void sb_free(struct sb *b) { b->len = 0; } // expect-error: 'b->s' still holds an owned pointer when the function returns, but 'b' is a drop parameter
 
-void sb_reset(struct sb *b) { b->len = 0; } // known-gap: 'b->s' still holds an owned pointer when the function returns, but 'b' is a clear parameter
+void sb_reset(struct sb *b) { b->len = 0; } // expect-error: 'b->s' still holds an owned pointer when the function returns, but 'b' is a clear parameter
 
 int sb_dup(const struct sb *b, char **out) {
   if (!b->s)
-    return -1; // known-gap: '*out' is not initialized before returning, but 'out' is an uninit parameter
+    return -1; // expect-error: '*out' is not initialized before returning, but 'out' is an uninit parameter
   *out = strdup(b->s);
   return 0;
 }
@@ -30,7 +30,7 @@ int sb_dup(const struct sb *b, char **out) {
 bool sb_adopt(struct sb *b, char *s) {
   if (b->s) {
     free(s);
-    return false; // known-gap: owned parameter 's' is moved or freed, but the caller keeps it on a return that fails
+    return false; // expect-error: owned parameter 's' is moved or freed, but the caller keeps it on a return that fails
   }
   b->len = strlen(s);
   b->s = s;

@@ -427,6 +427,21 @@ lifetimes(r) static struct ann node_ann(const struct LT(fa, r) *F, int32_t e) {
   return type_ann(F, n->type);
 }
 
+// The annotation of lvalue node e that denotes place p (-1: none): the
+// place's own, which for places reached from a parameter is what the
+// contract says (a header's `T *own *uninit out` makes `*out` owned in a
+// definition written `T **out`), unless a cast changed what it is.
+lifetimes(r) static struct ann lval_ann(const struct LT(fa, r) *F, int32_t e, int32_t p) {
+  struct ann n = node_ann(F, e);
+  if (p < 0 || F->places[p].pk == PK_ROOT)
+    return n;
+  struct ann a = place_ann(F, p);
+  if (a.is_ptr != n.is_ptr || a.is_array != n.is_array || a.rec != n.rec ||
+      a.fn_ptr != n.fn_ptr)
+    return n;
+  return a;
+}
+
 // Ownership entries are ordered by when the original checker would have
 // numbered the place: its first ownership lookup.
 lifetimes(r) static int32_t place_ord(struct LT(fa, r) *F, int32_t p) {
@@ -3123,7 +3138,7 @@ lifetimes(r) static struct LT(absval, r) read_place(struct LT(fa, r) *F,
   struct LT(absval, r) v = av_unknown();
   int32_t sub = n->a;
   int32_t p = place_of(F, sub);
-  struct ann a = node_ann(F, sub);
+  struct ann a = lval_ann(F, sub, p);
   v.ann = a;
   if (p < 0) {
     struct LT(absval, r) b = val(F, sub);
@@ -3228,7 +3243,7 @@ lifetimes(r) static struct LT(absval, r) assign(struct LT(fa, r) *F,
       check_lt_dest(F, ga.lt, iset_union(F->A, v.outer, v.inner), n->loc, true);
     return v;
   }
-  struct ann a = node_ann(F, n->a);
+  struct ann a = lval_ann(F, n->a, p);
   if (through_ref(F, p, p_depth(F, p)))
     err(F, n->loc, LENDLE_D_AssignThroughRef, 1, place_name(F, p), NULL);
   else if (F->reporting) {
@@ -5692,13 +5707,14 @@ lifetimes(r) static void infer_vars(struct LT(fa, r) *F) {
   bool *inferred = arena_zalloc(F->A, fn->nvars + 1);
   for (uint32_t v = 0; v < fn->nvars; v++) {
     struct ann a = ann_of(F->T, vars[v].type);
-    if (a.is_ptr && a.kind == LENDLE_PK_NONE && !a.fn_ptr && vars[v].local) {
-      lendle_id pi = vars[v].param;
+    lendle_id pi = vars[v].param;
+    if (pi >= 0 && (uint32_t)pi < F->self->np && vars[v].local) {
+      // a parameter is what the function's contract says, defaults and
+      // allocator attributes applied: the same object calls are checked
+      // against (docs/core.md)
+      a = F->self->params[pi];
+    } else if (a.is_ptr && a.kind == LENDLE_PK_NONE && !a.fn_ptr && vars[v].local) {
       if (pi >= 0) {
-        if ((uint32_t)pi < F->self->np) {
-          a.kind = F->self->params[pi].kind;
-          a.lt = F->self->params[pi].lt;
-        }
       } else if (owned[v] && !a.is_array) {
         a.kind = LENDLE_PK_OWN;
       } else {

@@ -496,14 +496,36 @@ lifetimes(r) static bool ann_differs(const struct LT(tuctx, r) *T, lendle_id x, 
   return ann_borrow(&a) && a.lt != b.lt;
 }
 
-// Declaration d (in a header, say) and the definition its signature comes
-// from disagree on an annotation.
-lifetimes(r) static bool redecl_differs(const struct LT(tuctx, r) *T, const struct lendle_decl *d) {
+// A type has an annotation written on it (or on the pointer it points to).
+lifetimes(r) static bool ann_written(const struct LT(tuctx, r) *T, lendle_id x) {
+  if (x < 0)
+    return false;
+  struct ann a = ann_of(T, x);
+  if (a.kind != LENDLE_PK_NONE || a.inner_kind != LENDLE_PK_NONE || a.args.n || a.is_uninit ||
+      a.is_drop || a.is_clear || a.when)
+    return true;
+  lendle_id px = T->tu->types[x].pointee;
+  if (a.is_ptr && px >= 0) {
+    struct ann ia = ann_of(T, px);
+    return ia.kind != LENDLE_PK_NONE || ia.args.n;
+  }
+  return false;
+}
+
+// Declaration d (in a header, say) and the function's contract disagree on
+// an annotation. With `whole`, every slot counts (code that sees only d is
+// checked against what it says, annotated or not); otherwise only the
+// slots d annotates (the others inherit the contract's).
+lifetimes(r) static bool redecl_differs(const struct LT(tuctx, r) *T, const struct lendle_decl *d,
+                                        bool whole) {
   const struct lendle_sig *b = &T->tu->sigs[d->sig];
-  if (b->params.n != d->nparams || ann_differs(T, d->type, b->ret))
-    return d->nparams == b->params.n;
+  if (b->params.n != d->nparams)
+    return false;
+  if ((whole || ann_written(T, d->type)) && ann_differs(T, d->type, b->ret))
+    return true;
   for (uint32_t i = 0; i < d->nparams; i++)
-    if (ann_differs(T, d->params[i].type, b->params.v[i]))
+    if ((whole || ann_written(T, d->params[i].type)) &&
+        ann_differs(T, d->params[i].type, b->params.v[i]))
       return true;
   return false;
 }
@@ -527,9 +549,11 @@ lifetimes(r) static void check_decl(const struct LT(tuctx, r) *T, struct diags *
     struct ann r = ann_of(T, d->type);
     check_lts(T, D, d->lts, &r, d->loc);
     const struct LT(sig, r) *s = &T->sigs[d->sig];
-    if (d->sig_loc && redecl_differs(T, d))
+    if (d->sig_loc && redecl_differs(T, d, true)) {
       if (diag_error(D, d->loc, LENDLE_D_RedeclMismatch, 1, tu->strs[d->name], NULL))
         diag_note(D, d->sig_loc, LENDLE_N_Info, 1, "the definition, whose annotations calls in this file are checked against, is here", NULL);
+    } else if (d->attr_mismatch || redecl_differs(T, d, false))
+      diag_error(D, d->loc, LENDLE_D_RedeclMismatch, 1, tu->strs[d->name], NULL);
     // on_ok / on_err need an effect to make conditional, and a result
     // that says what success is
     bool any_when = false, any_ptr = false;

@@ -126,6 +126,8 @@ struct lendle_decl {
   bool is_main;  // FUNC
   lendle_loc sig_loc; // FUNC: the annotated definition in another file
                       // whose signature calls use (0 if this one or none)
+  bool attr_mismatch; // FUNC: its ok_if/ok_unless or allocator attribute
+                      // isn't the contract's (an earlier declaration's)
   struct lendle_list lts; // FUNC: declared lifetimes
   const struct lendle_param *ref(static) params; // FUNC
   uint32_t nparams;

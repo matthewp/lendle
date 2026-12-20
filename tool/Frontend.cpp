@@ -483,6 +483,18 @@ struct TUBuilder {
            a.when;
   }
 
+  // T or the pointer it points to carries an annotation (T *own *out has
+  // one only on the pointer *out).
+  static bool annotatedDeep(QualType T) {
+    if (T.isNull())
+      return false;
+    if (annotatedAt(T))
+      return true;
+    if (const auto *PT = T->getAs<PointerType>())
+      return annotatedAt(PT->getPointeeType());
+    return false;
+  }
+
   static bool sigHasAnn(const FunctionDecl *FD) {
     if (annotatedAt(writtenResult(FD)))
       return true;
@@ -523,6 +535,104 @@ struct TUBuilder {
     return best;
   }
 
+  // The function's contract is one signature for the declaration and its
+  // redeclarations, used both for calls and for checking the definition's
+  // body (see docs/core.md). Each slot (a parameter, or the result when i
+  // is -1) comes from the definition if it annotates that slot, else from
+  // the first redeclaration that does (outside system headers first), else
+  // from bestDecl. So a header that says `T *uninit p` binds a definition
+  // that says `T *p`.
+  QualType slotType(const FunctionDecl *FD, int i) {
+    auto at = [&](const FunctionDecl *R) -> QualType {
+      if (i < 0)
+        return writtenResult(R);
+      return (unsigned)i < R->getNumParams() ? R->getParamDecl(i)->getType() : QualType();
+    };
+    const FunctionDecl *Def = FD->getDefinition();
+    if (Def && annotatedDeep(at(Def)))
+      return at(Def);
+    const FunctionDecl *pick = nullptr;
+    for (const FunctionDecl *R : FD->redecls()) {
+      if (!annotatedDeep(at(R)))
+        continue;
+      if (!pick) {
+        pick = R;
+        continue;
+      }
+      bool rs = inSystem(R->getLocation()), ps = inSystem(pick->getLocation());
+      if ((ps && !rs) ||
+          (ps == rs && SM.isBeforeInTranslationUnit(R->getLocation(), pick->getLocation())))
+        pick = R;
+    }
+    return at(pick ? pick : bestDecl(FD));
+  }
+
+  // ok_if / ok_unless and the allocator attributes written on R itself.
+  struct DeclAttrs {
+    uint8_t ok_rel = LENDLE_REL_NONE;
+    int64_t ok_k = 0;
+    uint8_t alloc = LENDLE_ALLOC_NONE;
+  };
+  DeclAttrs ownAttrs(const FunctionDecl *R) {
+    DeclAttrs d;
+    for (auto *A : R->specific_attrs<AnnotateAttr>()) {
+      llvm::StringRef nm = A->getAnnotation();
+      if ((nm == "lendle.ok_if" || nm == "lendle.ok_unless") && A->args_size()) {
+        const Expr *K = *A->args_begin();
+        int64_t k = 0;
+        Expr::EvalResult ER;
+        if (K->EvaluateAsInt(ER, C))
+          k = ER.Val.getInt().getExtValue();
+        else if (!K->isNullPointerConstant(C, Expr::NPC_ValueDependentIsNotNull))
+          continue;
+        d.ok_rel = nm == "lendle.ok_if" ? LENDLE_REL_EQ : LENDLE_REL_NE;
+        d.ok_k = k;
+        // a bool result: true is anything but 0
+        if (writtenResult(R)->isBooleanType() && k != 0) {
+          d.ok_rel = d.ok_rel == LENDLE_REL_EQ ? LENDLE_REL_NE : LENDLE_REL_EQ;
+          d.ok_k = 0;
+        }
+      } else if (nm == "lendle.alloc_like")
+        d.alloc = LENDLE_ALLOC_ALLOC;
+      else if (nm == "lendle.zalloc_like")
+        d.alloc = LENDLE_ALLOC_ZALLOC;
+      else if (nm == "lendle.realloc_like")
+        d.alloc = LENDLE_ALLOC_REALLOC;
+      else if (nm == "lendle.dealloc_like")
+        d.alloc = LENDLE_ALLOC_DEALLOC;
+    }
+    return d;
+  }
+  // The contract's: each attribute from the first declaration in the
+  // source that writes it (the header's prototype, usually); a later one
+  // that says otherwise is an error (contractMismatch).
+  DeclAttrs contractAttrs(const FunctionDecl *FD) {
+    std::vector<const FunctionDecl *> rs(FD->redecls_begin(), FD->redecls_end());
+    std::sort(rs.begin(), rs.end(), [&](const FunctionDecl *a, const FunctionDecl *b) {
+      return SM.isBeforeInTranslationUnit(a->getLocation(), b->getLocation());
+    });
+    DeclAttrs c;
+    bool okSet = false, allocSet = false;
+    for (const FunctionDecl *R : rs) {
+      DeclAttrs d = ownAttrs(R);
+      if (!okSet && d.ok_rel != LENDLE_REL_NONE) {
+        c.ok_rel = d.ok_rel;
+        c.ok_k = d.ok_k;
+        okSet = true;
+      }
+      if (!allocSet && d.alloc != LENDLE_ALLOC_NONE) {
+        c.alloc = d.alloc;
+        allocSet = true;
+      }
+    }
+    return c;
+  }
+  bool contractMismatch(const FunctionDecl *R) {
+    DeclAttrs d = ownAttrs(R), c = contractAttrs(R);
+    return (d.ok_rel != LENDLE_REL_NONE && (d.ok_rel != c.ok_rel || d.ok_k != c.ok_k)) ||
+           (d.alloc != LENDLE_ALLOC_NONE && d.alloc != c.alloc);
+  }
+
   lendle_id sigId(const FunctionDecl *FD) {
     auto it = sigIds.find(FD);
     if (it != sigIds.end())
@@ -539,35 +649,14 @@ struct TUBuilder {
     s.unsafe_file = inUnsafeFile(best->getLocation());
     s.unsafe_fn = markedUnsafe(FD);
     s.is_main = FD->isMain();
-    s.ret = typeId(writtenResult(best));
-    // ok_if(K) / ok_unless(K): K is a constant expression (an enum, 0,
-    // true, NULL), which clang has checked
-    s.ok_rel = LENDLE_REL_NONE;
-    for (const char *nm : {"lendle.ok_if", "lendle.ok_unless"})
-      if (const AnnotateAttr *A = declAnnotation(FD, nm); A && A->args_size()) {
-        const Expr *K = *A->args_begin();
-        int64_t k = 0;
-        Expr::EvalResult R;
-        if (K->EvaluateAsInt(R, C))
-          k = R.Val.getInt().getExtValue();
-        else if (!K->isNullPointerConstant(C, Expr::NPC_ValueDependentIsNotNull))
-          continue;
-        s.ok_rel = nm[10] == 'i' ? LENDLE_REL_EQ : LENDLE_REL_NE;
-        s.ok_k = k;
-        // a bool result: true is anything but 0
-        if (writtenResult(best)->isBooleanType() && k != 0) {
-          s.ok_rel = s.ok_rel == LENDLE_REL_EQ ? LENDLE_REL_NE : LENDLE_REL_EQ;
-          s.ok_k = 0;
-        }
-      }
-    s.alloc = hasDeclAnnotation(FD, "lendle.alloc_like")     ? LENDLE_ALLOC_ALLOC
-              : hasDeclAnnotation(FD, "lendle.zalloc_like")  ? LENDLE_ALLOC_ZALLOC
-              : hasDeclAnnotation(FD, "lendle.realloc_like") ? LENDLE_ALLOC_REALLOC
-              : hasDeclAnnotation(FD, "lendle.dealloc_like") ? LENDLE_ALLOC_DEALLOC
-                                                             : LENDLE_ALLOC_NONE;
+    s.ret = typeId(slotType(FD, -1));
+    DeclAttrs ca = contractAttrs(FD);
+    s.ok_rel = ca.ok_rel;
+    s.ok_k = ca.ok_k;
+    s.alloc = ca.alloc;
     std::vector<lendle_id> ps;
-    for (auto *P : best->parameters())
-      ps.push_back(typeId(P->getType()));
+    for (unsigned i = 0; i < best->getNumParams(); i++)
+      ps.push_back(typeId(slotType(FD, (int)i)));
     s.params = list(std::move(ps));
     lendle_id id = (lendle_id)sigs.size();
     sigs.push_back(s);
@@ -768,8 +857,12 @@ private:
     v.loc = T.loc(VD->getLocation());
     v.param = -1;
     for (unsigned i = 0; i < FD->getNumParams(); i++)
-      if (FD->getParamDecl(i) == VD)
+      if (FD->getParamDecl(i) == VD) {
         v.param = (lendle_id)i;
+        // the body sees its parameters as the contract says (a header's
+        // annotations bind an unannotated definition)
+        v.type = T.typeId(T.slotType(FD, (int)i));
+      }
     v.local = VD->hasLocalStorage();
     lendle_id id = (lendle_id)vars.size();
     vars.push_back(v);
@@ -1582,6 +1675,7 @@ public:
                   T.SM.getFileID(T.SM.getExpansionLoc(F->getLocation())))
             d.sig_loc = T.loc(B->getLocation());
         }
+        d.attr_mismatch = T.contractMismatch(F);
         d.rec = -1;
         d.is_main = F->isMain();
         d.lts = T.strList(declLifetimes(F));
