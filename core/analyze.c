@@ -541,6 +541,22 @@ lifetimes(r) static void loan_rehash(struct LT(fa, r) *F, uint32_t cap) {
 }
 
 // The loan with this key, made by `make` if it is new.
+enum { LK_RSUM = 5 }; // lkey tag of a region's summary loan (region_cap)
+
+// The loan with KEY, or -1.
+lifetimes(r) static int32_t loan_find(const struct LT(fa, r) *F, struct lkey key) {
+  if (!F->lhcap)
+    return -1;
+  uint32_t j = hash3(key.tag * 7919 + key.a, key.b, key.c) & (F->lhcap - 1);
+  while (F->lhash[j] >= 0) {
+    struct lkey k = F->lkeys[F->lhash[j]];
+    if (k.tag == key.tag && k.a == key.a && k.b == key.b && k.c == key.c)
+      return F->lhash[j];
+    j = (j + 1) & (F->lhcap - 1);
+  }
+  return -1;
+}
+
 lifetimes(r) static int32_t loan_get(struct LT(fa, r) *F, struct lkey key,
                                      struct loan make) {
   if ((F->nloans + 1) * 2 > F->lhcap)
@@ -596,6 +612,8 @@ lifetimes(r) static int32_t mk_region_loan(struct LT(fa, r) *F, int32_t site,
   struct lkey k = {3, site, region, 0};
   const struct lendle_node *nodes = F->nodes;
   struct loan l = {-1, region, -1, LT_NONE, nodes[site].loc, false};
+  struct lkey ks = {LK_RSUM, region, 0, 0}; // its region's summary (region_cap)
+  loan_get(F, ks, l);
   return loan_get(F, k, l);
 }
 
@@ -610,6 +628,8 @@ lifetimes(r) static int32_t mk_base_region_loan(struct LT(fa, r) *F, int32_t sit
   struct lkey k = {4, site, 0, 0};
   const struct lendle_node *nodes = F->nodes;
   struct loan l = {-1, -1, BASE_REGION, F->T->s_region, nodes[site].loc, false};
+  struct lkey ks = {LK_RSUM, -2, 0, 0}; // the summary (region_cap)
+  loan_get(F, ks, l);
   return loan_get(F, k, l);
 }
 
@@ -740,9 +760,77 @@ lifetimes(r) static void note_holders(struct LT(fa, r) *F, int32_t d, const stru
   }
 }
 
+// Loans of one region (opened here, or the caller's: BASE_REGION) differ
+// only in where they were made, which only notes show. A set that would
+// hold more than RCAP of one region's holds that region's summary loan
+// instead (made with the region's first loan), which from then on stands for all
+// of them: values shuffled round a loop don't drag every allocation site
+// of the region along (p05: 750 structs rotated in a region loop went
+// quadratic in states and loop passes). The summary absorbs the rest, so
+// sets still only grow.
+enum { RCAP = 4, RGROUPS = 16 };
+lifetimes(r) static int32_t region_group(const struct LT(fa, r) *F, int32_t l) {
+  const struct loan *L = &F->loans[l];
+  return L->region >= 0 ? L->region : L->param == BASE_REGION ? -2 : -1;
+}
+lifetimes(r) static const struct iset *ref(r) region_cap(const struct LT(fa, r) *F,
+                                                         const struct iset *ref(r) ls) {
+  uint32_t n = iset_size(ls);
+  if (n <= 1)
+    return ls;
+  int32_t key[RGROUPS];
+  uint32_t cnt[RGROUPS], ng = 0;
+  bool sum[RGROUPS], any = false;
+  for (uint32_t i = 0; i < n; i++) {
+    int32_t g = region_group(F, ls->v[i]);
+    if (g == -1)
+      continue;
+    uint32_t j = 0;
+    while (j < ng && key[j] != g)
+      j++;
+    if (j == ng) {
+      if (ng == RGROUPS)
+        continue;
+      key[ng] = g;
+      sum[ng] = false;
+      cnt[ng++] = 0;
+    }
+    cnt[j]++;
+    if (F->lkeys[ls->v[i]].tag == LK_RSUM)
+      sum[j] = true;
+    if (sum[j] ? cnt[j] > 1 : cnt[j] > RCAP)
+      any = true;
+  }
+  if (!any)
+    return ls;
+  int32_t rep[RGROUPS];
+  for (uint32_t j = 0; j < ng; j++) {
+    rep[j] = -1;
+    if (sum[j] ? cnt[j] > 1 : cnt[j] > RCAP) {
+      struct lkey k = {LK_RSUM, key[j], 0, 0};
+      rep[j] = loan_find(F, k); // made with the region's first loan
+    }
+  }
+  const struct iset *out = NULL;
+  for (uint32_t i = 0; i < n; i++) {
+    int32_t g = region_group(F, ls->v[i]);
+    uint32_t j = 0;
+    while (g != -1 && j < ng && key[j] != g)
+      j++;
+    if (g != -1 && j < ng && rep[j] >= 0 && ls->v[i] != rep[j])
+      continue;
+    out = iset_add(F->A, out, ls->v[i]);
+  }
+  for (uint32_t j = 0; j < ng; j++)
+    if (rep[j] >= 0)
+      out = iset_add(F->A, out, rep[j]);
+  return out;
+}
+
 // vm_set / vm_union on a loan map (outer, inner).
 lifetimes(r) static void lset(struct LT(fa, r) *F, struct LT(vmap, r) *m, int32_t var,
                               const struct iset *ref(r) s) {
+  s = region_cap(F, s);
   note_holders(F, var, s);
   vm_set(F->A, m, var, s);
 }
@@ -750,6 +838,10 @@ lifetimes(r) static void lunion(struct LT(fa, r) *F, struct LT(vmap, r) *m, int3
                                 const struct iset *ref(r) s) {
   note_holders(F, var, s);
   vm_union(F->A, m, var, s);
+  const struct iset *u = vm_get(m, var);
+  const struct iset *c = region_cap(F, u);
+  if (c != u)
+    vm_set(F->A, m, var, c);
 }
 
 static bool ivec_has_sorted(const struct LT(ivec, _) *v, int32_t x) {
@@ -1455,6 +1547,8 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
       const struct iset *u = iset_union(F->A, old, src->v[i].s);
       if (m == 3)
         u = alias_cap(F, u, -1);
+      else if (m < 2)
+        u = region_cap(F, u);
       if (iset_size(u) != iset_size(old))
         changed = true;
       dsts[m]->v[j].s = u;
