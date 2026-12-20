@@ -160,6 +160,7 @@ static const DiagSpec kDiags[] = {
     {DiagnosticsEngine::Error, "cannot infer which parameter the pointer returned by '%0' borrows from: it has several; annotate the return type (own, or ref(a)/mut(a) with lifetimes(a)) or mark the function unsafe"},
     {DiagnosticsEngine::Error, "'%0' returns owned memory, but its return type has no 'own' (an unannotated pointer result is a borrow of its pointer parameter); write 'own' after the '*'"},
     {DiagnosticsEngine::Error, "field '%0' needs lifetime arguments for 'struct %1', which has lifetime parameters: write LT(%1, a) with lifetimes(a) on the containing struct"},
+    {DiagnosticsEngine::Error, "this declaration of '%0' doesn't have the annotations of its definition: code that sees only this declaration is checked against a different signature"},
     {DiagnosticsEngine::Error, "lendle gave up on '%0': its dataflow did not settle within the iteration limit, so it is not fully checked"},
     {DiagnosticsEngine::Note, "moved here"},
     {DiagnosticsEngine::Note, "freed here"},
@@ -471,10 +472,7 @@ struct TUBuilder {
   // the source (one outside system headers before one inside), else the
   // first declaration. So `char *ref(static) getenv(const char *);` after
   // <stdlib.h> is what calls to getenv are checked against.
-  lendle_id sigId(const FunctionDecl *FD) {
-    auto it = sigIds.find(FD);
-    if (it != sigIds.end())
-      return it->second;
+  const FunctionDecl *bestDecl(const FunctionDecl *FD) {
     const FunctionDecl *best = FD;
     const FunctionDecl *Def = FD->getDefinition();
     if (Def && sigHasAnn(Def)) {
@@ -497,6 +495,14 @@ struct TUBuilder {
       if (pick)
         best = pick;
     }
+    return best;
+  }
+
+  lendle_id sigId(const FunctionDecl *FD) {
+    auto it = sigIds.find(FD);
+    if (it != sigIds.end())
+      return it->second;
+    const FunctionDecl *best = bestDecl(FD);
     lendle_sig s{};
     s.name = str(FD->getNameAsString());
     s.annotated = sigHasAnn(best);
@@ -1266,6 +1272,16 @@ public:
         d.loc = T.loc(F->getLocation());
         d.type = T.typeId(TUBuilder::writtenResult(F));
         d.sig = T.sigId(F);
+        // a declaration in another file (a header) than the annotated
+        // definition the signature comes from: code that includes only the
+        // header is checked against what it says, so it must agree
+        {
+          const FunctionDecl *B = T.bestDecl(F);
+          if (B != F && B->isThisDeclarationADefinition() &&
+              T.SM.getFileID(T.SM.getExpansionLoc(B->getLocation())) !=
+                  T.SM.getFileID(T.SM.getExpansionLoc(F->getLocation())))
+            d.sig_loc = T.loc(B->getLocation());
+        }
         d.rec = -1;
         d.is_main = F->isMain();
         d.lts = T.strList(declLifetimes(F));

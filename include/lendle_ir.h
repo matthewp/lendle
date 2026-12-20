@@ -107,6 +107,8 @@ struct lendle_decl {
   lendle_id sig;     // FUNC: signature built from this declaration
   lendle_id rec;     // RECORD
   bool is_main;  // FUNC
+  lendle_loc sig_loc; // FUNC: the annotated definition in another file
+                      // whose signature calls use (0 if this one or none)
   struct lendle_list lts; // FUNC: declared lifetimes
   const struct lendle_param *ref(static) params; // FUNC
   uint32_t nparams;
@@ -257,7 +259,7 @@ enum lendle_diag_kind {
   LENDLE_D_RegionMismatch, LENDLE_D_RegionOpenAtReturn,
   // declarations
   LENDLE_D_NeedAnn, LENDLE_D_UndeclaredLt, LENDLE_D_ElideFail, LENDLE_D_ElideNoInput,
-  LENDLE_D_ElideSeveral, LENDLE_D_ReturnOwnNeedsOwn, LENDLE_D_FieldLtArgs,
+  LENDLE_D_ElideSeveral, LENDLE_D_ReturnOwnNeedsOwn, LENDLE_D_FieldLtArgs, LENDLE_D_RedeclMismatch,
   // limits
   LENDLE_D_GaveUp,
   // notes

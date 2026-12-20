@@ -380,6 +380,29 @@ static bool needs_ann(const struct ann *a) {
   return a->is_ptr && a->kind == LENDLE_PK_NONE && !a->fn_ptr;
 }
 
+// Two types' annotations (as written, before defaults) differ.
+lifetimes(r) static bool ann_differs(const struct LT(tuctx, r) *T, lendle_id x, lendle_id y) {
+  struct ann a = ann_of(T, x), b = ann_of(T, y);
+  if (a.is_ptr != b.is_ptr || a.fn_ptr)
+    return false;
+  if (a.kind != b.kind || a.inner_kind != b.inner_kind || a.is_uninit != b.is_uninit ||
+      a.is_drop != b.is_drop)
+    return true;
+  return ann_borrow(&a) && a.lt != b.lt;
+}
+
+// Declaration d (in a header, say) and the definition its signature comes
+// from disagree on an annotation.
+lifetimes(r) static bool redecl_differs(const struct LT(tuctx, r) *T, const struct lendle_decl *d) {
+  const struct lendle_sig *b = &T->tu->sigs[d->sig];
+  if (b->params.n != d->nparams || ann_differs(T, d->type, b->ret))
+    return d->nparams == b->params.n;
+  for (uint32_t i = 0; i < d->nparams; i++)
+    if (ann_differs(T, d->params[i].type, b->params.v[i]))
+      return true;
+  return false;
+}
+
 lifetimes(r) static void check_decl(const struct LT(tuctx, r) *T, struct diags *D,
                                     const struct lendle_decl *d) {
   const struct lendle_tu *tu = T->tu;
@@ -393,6 +416,9 @@ lifetimes(r) static void check_decl(const struct LT(tuctx, r) *T, struct diags *
     struct ann r = ann_of(T, d->type);
     check_lts(T, D, d->lts, &r, d->loc);
     const struct LT(sig, r) *s = &T->sigs[d->sig];
+    if (d->sig_loc && redecl_differs(T, d))
+      if (diag_error(D, d->loc, LENDLE_D_RedeclMismatch, 1, tu->strs[d->name], NULL))
+        diag_note(D, d->sig_loc, LENDLE_N_Info, 1, "the definition, whose annotations calls in this file are checked against, is here", NULL);
     if (s->elision_failed)
       diag_error(D, d->loc, LENDLE_D_ElideFail, 1, tu->strs[d->name], NULL);
     if (s->ret_fail == RET_NO_INPUT)
