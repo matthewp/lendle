@@ -521,6 +521,20 @@ lifetimes(r) static int32_t mk_region_loan(struct LT(fa, r) *F, int32_t site,
   return loan_get(F, k, l);
 }
 
+// A borrow from the region that is innermost where the function was
+// called (a 'region' result when this function has opened none, and no
+// arena argument says what it borrows): it outlives this function, but
+// only as a 'region' borrow, so it can't be returned under another
+// lifetime or kept in a 'static' place. It is a parameter-style loan
+// (named lifetime 'region') that no variable of this function owns.
+enum { BASE_REGION = 0x7ffffffe };
+lifetimes(r) static int32_t mk_base_region_loan(struct LT(fa, r) *F, int32_t site) {
+  struct lkey k = {4, site, 0, 0};
+  const struct lendle_node *nodes = F->nodes;
+  struct loan l = {-1, -1, BASE_REGION, F->T->s_region, nodes[site].loc, false};
+  return loan_get(F, k, l);
+}
+
 lifetimes(r) static int32_t region_id_for(struct LT(fa, r) *F, int32_t site) {
   if (F->region_of[site] < 0) {
     const struct lendle_node *nodes = F->nodes;
@@ -2157,15 +2171,15 @@ static bool lt_in(const lendle_id *allowed, uint32_t n, lendle_id l) {
 
 // Loans escaping the function, through the return value (ret) or a store
 // into memory the caller can see, must have one of the allowed lifetimes.
-enum { ESC_STORE, ESC_RETURN, ESC_STATIC };
+enum { ESC_STORE, ESC_RETURN, ESC_STATIC, ESC_REGION };
 
 lifetimes(r) static void check_escape(struct LT(fa, r) *F, const struct iset *ls,
                                       const lendle_id *allowed, uint32_t nallowed,
                                       lendle_loc loc, int how) {
-  bool ret = how == ESC_RETURN, st = how == ESC_STATIC;
-  int kLocal = ret ? LENDLE_D_ReturnLocal : st ? LENDLE_D_StaticLocal : LENDLE_D_StoreLocal;
-  int kOwned = ret ? LENDLE_D_ReturnOwnedLocal : st ? LENDLE_D_StaticOwned : LENDLE_D_StoreOwnedLocal;
-  int kLt = ret ? LENDLE_D_ReturnLtMismatch : st ? LENDLE_D_StaticLt : LENDLE_D_StoreLtMismatch;
+  bool ret = how == ESC_RETURN, st = how == ESC_STATIC, rg = how == ESC_REGION;
+  int kLocal = ret ? LENDLE_D_ReturnLocal : st ? LENDLE_D_StaticLocal : rg ? LENDLE_D_RegionNeedLocal : LENDLE_D_StoreLocal;
+  int kOwned = ret ? LENDLE_D_ReturnOwnedLocal : st ? LENDLE_D_StaticOwned : rg ? LENDLE_D_RegionNeedOwned : LENDLE_D_StoreOwnedLocal;
+  int kLt = ret ? LENDLE_D_ReturnLtMismatch : st ? LENDLE_D_StaticLt : rg ? LENDLE_D_RegionNeedLt : LENDLE_D_StoreLtMismatch;
   int kRegion = ret ? LENDLE_D_ReturnRegion : st ? LENDLE_D_StaticRegion : LENDLE_D_StoreRegion;
   lendle_id s_static = F->T->s_static;
   lendle_id first = nallowed ? allowed[0] : LT_FAILED;
@@ -2173,6 +2187,8 @@ lifetimes(r) static void check_escape(struct LT(fa, r) *F, const struct iset *ls
   for (uint32_t i = 0; i < iset_size(ls); i++) {
     struct loan L = F->loans[ls->v[i]];
     if (L.region >= 0) {
+      if (rg)
+        continue; // a region opened here is inside the caller's: fine
       err(F, loc, kRegion, 0, NULL, NULL);
       return;
     }
@@ -2243,6 +2259,40 @@ lifetimes(r) static void check_return_loans(struct LT(fa, r) *F, const struct is
 lifetimes(r) static void check_static(struct LT(fa, r) *F, const struct iset *ls, lendle_loc loc) {
   lendle_id s_static = F->T->s_static;
   check_escape(F, ls, &s_static, 1, loc, ESC_STATIC);
+}
+
+// A borrow given to a ref(region) field or variable, or to a ref(region)
+// parameter that is kept (the function returns no 'region' borrow, so the
+// parameter isn't an arena it allocates from), must live as long as the
+// region: region memory, a 'region or 'static borrow passed in, a string
+// literal or a global. A local doesn't: it may be gone before the region
+// is released (Rust: the local's lifetime doesn't outlive 'region).
+lifetimes(r) static void check_region(struct LT(fa, r) *F, const struct iset *ls, lendle_loc loc) {
+  lendle_id s_region = F->T->s_region;
+  check_escape(F, ls, &s_region, 1, loc, ESC_REGION);
+}
+
+// The destination's lifetime is 'static or 'region: check what it gets.
+lifetimes(r) static void check_lt_dest(struct LT(fa, r) *F, lendle_id lt,
+                                       const struct iset *ls, lendle_loc loc) {
+  if (!F->reporting)
+    return;
+  if (lt == F->T->s_static)
+    check_static(F, ls, loc);
+  else if (lt == F->T->s_region)
+    check_region(F, ls, loc);
+}
+
+// The callee returns a 'region borrow (or a struct holding one): its
+// 'region parameters are the arena the result is allocated from, so the
+// result borrows them, rather than parameters it keeps.
+lifetimes(r) static bool region_result(const struct LT(fa, r) *F, const struct LT(sig, r) *s) {
+  if (s->rlt == F->T->s_region)
+    return true;
+  for (uint32_t j = 0; j < s->rargs.n; j++)
+    if (s->rargs.v[j] == F->T->s_region)
+      return true;
+  return false;
 }
 
 // Loans a borrow field read out of a struct may carry. Parameter loans
@@ -2452,8 +2502,8 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
       check_store_escape(F, t, &ta, outer, v, loc);
     }
   }
-  if (ann_borrow(a) && a->lt == F->T->s_static && F->reporting)
-    check_static(F, iset_union(F->A, outer, v->inner), loc);
+  if (ann_borrow(a))
+    check_lt_dest(F, a->lt, iset_union(F->A, outer, v->inner), loc);
   if (p_depth(F, p) == 0 && !a->is_array) {
     const struct iset *inner = v->inner;
     if (F->deref_loans[root]) {
@@ -2641,8 +2691,7 @@ lifetimes(r) static void init_list(struct LT(fa, r) *F, struct LT(state, r) *S,
       struct LT(absval, r) x = val(F, inits.v[i]);
       if (ann_borrow(&a)) {
         const struct iset *ls = flow_borrow(F, S, &x, a.kind == LENDLE_PK_MUT, site, loc, NULL);
-        if (a.lt == F->T->s_static && F->reporting)
-          check_static(F, iset_union(F->A, ls, x.inner), loc);
+        check_lt_dest(F, a.lt, iset_union(F->A, ls, x.inner), loc);
         lunion(F, &S->inner, root, ls);
       }
       lunion(F, &S->inner, root, x.inner);
@@ -2674,8 +2723,7 @@ lifetimes(r) static void init_list(struct LT(fa, r) *F, struct LT(state, r) *S,
       set_own(F, S, fp, flow_own(F, S, &x, d, loc), 0);
     } else if (ann_borrow(&fa)) {
       const struct iset *ls = flow_borrow(F, S, &x, fa.kind == LENDLE_PK_MUT, site, loc, NULL);
-      if (fa.lt == F->T->s_static && F->reporting)
-        check_static(F, iset_union(F->A, ls, x.inner), loc);
+      check_lt_dest(F, fa.lt, iset_union(F->A, ls, x.inner), loc);
       lunion(F, &S->inner, root, ls);
       lunion(F, &S->inner, root, x.inner);
     } else {
@@ -2877,8 +2925,9 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
           err(F, aloc, LENDLE_D_OwnerAsPlainPP, 2, place_name(F, v.addr),
               callee_name(F, sig->name, "the callee"));
       }
-      if (known && ann_borrow(&pa) && sig->plt[i] == F->T->s_static && F->reporting)
-        check_static(F, iset_union(A, argLoans[i], v.inner), aloc);
+      if (known && ann_borrow(&pa) &&
+          (sig->plt[i] == F->T->s_static || !region_result(F, sig)))
+        check_lt_dest(F, sig->plt[i], iset_union(A, argLoans[i], v.inner), aloc);
       // &p for a T ** (strtok_r's saveptr, strtol's end): the result may
       // point where p points, not at p itself
       lendle_id at = nodes[arg].type;
@@ -3105,6 +3154,8 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
       res.outer = lt_get(A, &byLt, sig->rlt);
       if (sig->rlt == F->T->s_region && S->regions.n)
         res.outer = iset_add(A, res.outer, mk_region_loan(F, e, S->regions.v[S->regions.n - 1]));
+      else if (sig->rlt == F->T->s_region && !iset_size(res.outer))
+        res.outer = iset_one(A, mk_base_region_loan(F, e));
       for (uint32_t j = 0; j < sig->rargs.n; j++)
         res.inner = iset_union(A, res.inner, lt_get(A, &byLt, sig->rargs.v[j]));
     } else {
@@ -3118,9 +3169,12 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
     res.own_struct = struct_owns(F, &r);
     for (uint32_t j = 0; j < sig->rargs.n; j++) {
       lendle_id x = sig->rargs.v[j];
-      res.inner = iset_union(A, res.inner, lt_get(A, &byLt, x));
+      const struct iset *got = lt_get(A, &byLt, x);
+      res.inner = iset_union(A, res.inner, got);
       if (x == F->T->s_region && S->regions.n)
         res.inner = iset_add(A, res.inner, mk_region_loan(F, e, S->regions.v[S->regions.n - 1]));
+      else if (x == F->T->s_region && !iset_size(got))
+        res.inner = iset_add(A, res.inner, mk_base_region_loan(F, e));
     }
   } else {
     res.k = V_SCALAR;

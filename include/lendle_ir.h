@@ -250,6 +250,7 @@ enum lendle_diag_kind {
   LENDLE_D_ReturnLocal, LENDLE_D_ReturnOwnedLocal, LENDLE_D_ReturnLtMismatch, LENDLE_D_ReturnRegion,
   LENDLE_D_StoreLocal, LENDLE_D_StoreOwnedLocal, LENDLE_D_StoreLtMismatch, LENDLE_D_StoreRegion,
   LENDLE_D_StaticLocal, LENDLE_D_StaticOwned, LENDLE_D_StaticLt, LENDLE_D_StaticRegion,
+  LENDLE_D_RegionNeedLocal, LENDLE_D_RegionNeedOwned, LENDLE_D_RegionNeedLt,
   // regions
   LENDLE_D_RegionReleased, LENDLE_D_RegionUnknown, LENDLE_D_RegionAlreadyReleased,
   LENDLE_D_RegionMismatch, LENDLE_D_RegionOpenAtReturn,
