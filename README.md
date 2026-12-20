@@ -74,6 +74,7 @@ checker core (see "How it works") instead of checking.
 | `struct sb *uninit b` | a mutable borrow of memory not set up yet: the function must fill in every owned field before returning (an init function; Rust's `&mut MaybeUninit<T>`) |
 | `struct sb *drop b` | a mutable borrow of a struct the caller owns, whose owned fields the function releases: it must free, move out or null every one before returning, and afterwards the caller's fields are moved out (a destructor; Rust's `drop_in_place`) |
 | `char *own *uninit out` | an out-only owned out-parameter: the function sets `*out` on every path (unless `out` is null) without reading it; the caller's pointer needn't hold anything first |
+| `const char *ref(a) *out` | an out-parameter that hands back a borrow (Rust's `out: &mut &'a T`): the function may store only what lives for `a` in `*out`, and afterwards the caller's pointer borrows what was passed under `a`, on top of what it held. `*uninit` makes it out-only: set on every path, the old value is gone |
 | `struct sb *clear b` | a reset function's parameter: it frees (or moves out) every owned field and leaves it NULL, so the struct stays valid and empty and the caller can keep using it (`curlx_dyn_free`, a `take` that hands the buffer over; Rust's `Vec::clear` / `mem::take`) |
 | `ok_if(K) int f(...)` / `ok_unless(K)` | before a function: it succeeds when its result is (isn't) `K`. A pointer result means success when it is non-NULL without saying so; a `bool` result is normalised (`true` = ok) |
 | `T *own on_ok p`, `T *own *uninit on_ok out`, `T *clear on_err p` | after a parameter's other annotations: its effect (`own`: taken; an out-parameter: written; `drop`/`clear`: released; `uninit`: filled) happens only when the call succeeds (`on_ok`) or fails (`on_err`); otherwise the argument is as it was. Rust's `Result<T, E>`: failure gives you nothing, or gives the value back |
@@ -119,6 +120,7 @@ Checking is on for every file, and an unannotated pointer means this:
 | `malloc`/`calloc`/`realloc`/`strdup`/... result | `own` |
 | struct field | still needs `own`, `ref(a)` or `mut(a)` (an error otherwise) |
 | `struct holder`, declared `struct lifetimes(a) holder` | `struct LT(holder, _)` (Rust's elided lifetimes): fresh lifetimes in a signature, inferred in a body; in a struct field, an error asking for `LT(holder, a)` |
+| `T **` parameter (`const char **endp`) | the pointer it points to has a fresh lifetime of its own (Rust's `&mut &T`), which counts as one more input for the result's elision: storing a borrow of another parameter in `*endp` needs `lifetimes(a)` on both |
 | global | not tracked, so nothing is needed, unless owned memory is moved in and out of it: then `static T *own g;` |
 
 * **Locals.** A local is `own` if it is initialized or assigned from a call
@@ -164,12 +166,13 @@ declared plainly first and with annotations later gets the annotations.
   fresh and `calloc`'s zeroed with an `own` result, `realloc` (`own` in and
   out) still keeps what was stored in the block, `getline` with a `T *own *`
   first parameter still fills it. `strchr`'s shared result, `strtol`'s
-  `endptr`, `scanf`'s outputs and `memset`'s zeroing give way to the user's
+  and `strtok_r`'s out-parameters, `scanf`'s outputs and `memset`'s zeroing give way to the user's
   signature. An unannotated redeclaration changes nothing.
 * **Headers.** A prototype in another file (a header) whose annotations
   differ from its annotated definition's is an error: other files see only
-  the header, and are checked against it. (Forward declarations in the
-  same file needn't repeat the annotations.)
+  the header, and are checked against it, lifetimes of what a `T **`
+  parameter points to included. (Forward declarations in the same file
+  needn't repeat the annotations.)
 
 ### unsafe
 
@@ -271,6 +274,25 @@ works.
   would leak), and inside, `*out` starts uninitialized and must be set (or
   null) on every path where `out` isn't null. Passing `out` itself on to
   another out-parameter fills `*out`.
+* **Borrows through out-parameters** (Rust's `out: &mut &'a T`, gap
+  `c13`). In `lifetimes(a) void get(const char *ref(a) *out, const char
+  *ref(a) src)`, the callee's `*out = x` (also `out[k] = x`, through an
+  alias of `out`, or by passing `out` on) needs `x` to live for `a`; a
+  `ref(static)` pointee needs `'static`, `ref(region)` region memory. At
+  the call, `get(&s, buf)` makes `s` borrow `buf`, *on top of* what it
+  held (the callee may not write; a struct field or `p->q` target works
+  the same), so `free(buf)` and then using `s` is an error. With `T
+  *ref(a) *uninit out` the callee must set `*out` on every path, so the
+  old loans are gone (a strong update) and `&s` isn't a use of `s`; with
+  `on_ok`/`on_err` too, each outcome keeps its own loans until the status
+  is tested (old ones on the other outcome). An unannotated `T **` has an
+  elided lifetime of its own, as in Rust: the callee can store only what
+  it got through `*out` itself. A `T **` to a struct with lifetime
+  parameters (`struct LT(view, a) *own *uninit out`) gives the struct's
+  lifetimes to the parameter, and passing a struct the caller can see to
+  a callee that may store a borrow in it is checked like a store into it.
+  Only one level is followed: in `T *ref(a) *ref(b) *ppp` the outer
+  pointer's `b` is the tracked one.
 * **Clear.** A `T *clear p` callee must leave every owned field of `*p`
   NULL at each return (freed, moved out, or never set); "freed but not
   set to NULL" is an error, as is moving a field out of `T *own *clear
@@ -461,9 +483,12 @@ works.
   `strcasestr`, `memmem`, `index` and `rindex` return a shared borrow
   when their argument is one, so their `char *` result can't be written
   through (`*q++ = 0` included); `strtol` and its relatives make their
-  `endptr` variable shared when the string is. A trusted
-  function given `&q` for a `T **` parameter (`strtol`'s `endptr`) may
-  store a pointer into its other arguments there. Any other system-header
+  `endptr` variable shared when the string is, and a borrow of the
+  string only (it is always set, so its old loans go and `&end` isn't a
+  use). `strtok_r`'s `saveptr` and `strsep`'s `*stringp` borrow the
+  string, and so do their results (not the delimiters). Any other
+  trusted function given `&q` for a `T **` parameter may store a pointer
+  into its other arguments there. Any other system-header
   function borrows its pointer
   arguments for the call (`mut` if the parameter points to non-const), and
   the pointer it returns is assumed to borrow from all of them (so
@@ -620,9 +645,9 @@ Every lendle run in the tests is capped at 1500 MB of address space
 (`TEST_MEM_MB`) and 120 seconds, so a runaway analysis fails its test
 instead of taking the machine down.
 
-Current result: **217 passed, 0 failed** (6 demos with 30 bug variants, 44
+Current result: **218 passed, 0 failed** (6 demos with 30 bug variants, 45
 unit-test files, 2 of them also built without lendle, 7 self-check files
-plus the unsafe-block budget, and 95 gap cases with 29 known gaps and 3
+plus the unsafe-block budget, and 95 gap cases with 27 known gaps and 3
 known false positives left).
 The runner also fails a test whose lendle run runs out of memory, crashes
 or times out.
@@ -1350,7 +1375,101 @@ doesn't touch, on an input without structs; built with
 
 Still open: `c11` (a region left open on purpose needs a "maybe open"
 mark whose memory joins the enclosing region; it didn't fall out of this
-work) and the new `c13` (borrowed out-parameters).
+work) and the new `c13` (borrowed out-parameters, since fixed: next
+section).
+
+### Borrows through out-parameters (gap c13)
+
+`c13` was found while fixing `c12`: `get(&s, buf)` with `void get(const
+char *ref(a) *out, const char *ref(a) src)` gave `s` no loans, so
+`free(buf); use(s)` passed. Probing showed the hole was wider: inside
+the callee, `*out = x` with `x` of another named lifetime wasn't checked
+either (only locals, `'static` and `region` destinations were), and a
+result read out of `*pp` borrowed `pp`'s variable but not what it
+pointed to. The fix gives a `T **` parameter the lifetime of the pointer
+it points to as an input of its own, like `out: &mut &'a T` in Rust (see
+"Borrows through out-parameters" under Rules; unit test
+`out_borrow.c`).
+
+Design calls (the most Rust-like option each time):
+
+* **Elision is Rust's**: an unannotated `T **` (in checked code) gets a
+  fresh lifetime for its pointee, never one borrowed from another input.
+  The alternative, tying `*out` to the one other borrowed input, would
+  have bound curl's `curlx_str_number(const char **linep, curl_off_t
+  *nump, ...)`'s `*linep` to `nump`. The fresh lifetime counts as an
+  input for the result's elision, so `char *f(char **pp, ...)` with
+  another pointer input needs `lifetimes(a)` (the error says why).
+* **Callee**: `*out = x` (and `out[k]`, an alias of `out`, `(*out)->p`,
+  passing `out` on) needs `x` to outlive `a`; a mismatch is the new
+  "borrow stored through an out-parameter has lifetime 'b' but the
+  pointer it points to has lifetime 'a'". Reading `*out` gives `a`'s
+  placeholder loan, so returning it needs `a` too.
+* **Caller, weak update**: the pointer passed borrows the arguments under
+  `a` on top of its old loans, because a plain out-parameter may be left
+  alone (Rust's `&mut &'a T` doesn't promise a write either). What the
+  pointer held comes in as an input under `a` as well.
+* **`*uninit` is a strong update**: the callee must set `*out` on every
+  path (the `c06` rule for owners, now also for borrows), so the old
+  loans go and `&s` is a definition, not a use (a loop that frees each
+  turn's buffer works). With `on_ok`/`on_err`, a write on one outcome
+  only leaves "old loans or new loans", resolved when the status is
+  tested; in the callee, setting it on the other outcome is an error.
+* **`ref(static)`** pointees need `'static` values; **`ref(region)`**
+  ones take the caller's current region, as region results do since
+  `c12`.
+* **Structs**: a `T **` to a struct with lifetimes gives the struct's
+  lifetime arguments to the parameter, so `struct LT(view, a) *own
+  *uninit out` and `(*out)->p = s` are checked. Passing a struct the
+  caller can see (a parameter, a global, `*p`) to a callee that may store
+  a borrow into it is now checked like a store (it wasn't before, for
+  any struct). Two helpers in the core took their context mutably next
+  to an `'r` input and were flagged; they only read it, so they now take
+  `const` (the self-check stays at 0 diagnostics, 2 `unsafe` blocks).
+* **One level**: `T *ref(a) *ref(b) *ppp` tracks `b`. Deeper levels need
+  lifetimes of lifetimes, which no trial has asked for.
+* **libc**: `strtol`'s `endptr` borrows only `nptr` and is always set
+  (a strong update; this also fixed a false positive where `&end` in a
+  loop kept the previous turn's buffer). `strtok_r`'s `saveptr` and
+  `strsep`'s `*stringp` borrow the string (weak), and their results
+  borrow the string, not the delimiters.
+
+Re-trials, counted as before (both local commits, not pushed):
+
+| | cgull (`591bb4b`) before | after | curl slice (`eaeecde`) before | after (`db3520c`) |
+|---|---|---|---|---|
+| diagnostics | 0 | 0 (8 files, wasm and host) | 0 | 3 → 0 |
+| annotations | 231 | 231 | 292 | 301 |
+| `unsafe` sites (lines) | 7 (27) | 7 (27) | 15 (81) | 15 (81) |
+| planted bugs | 14 / 15 | 14 / 15, and 2 / 2 new (0 / 2 before) | 13 / 14 | 13 / 14, and 2 / 2 new (0 / 2 before) |
+| tests | `npm test` 90 / 90 | 90 / 90 | cookies 68 / 68, unit 85 / 85, URL 12 / 12 | same |
+
+* **curl**: the three new diagnostics were all in `urlapi.c` and all
+  needed annotations, not bugs: `parse_file` (declaration and
+  definition) stores `*pathp = path` with `path` pointing into `url`,
+  and `parse_scheme` stores `*hostpp` into `url`, through unannotated
+  `const char **`. Before, the callers' pointers carried no loans of
+  `url` (a soundness gap; `url` happens to outlive them). Fixed with
+  `lifetimes(a)` and `ref(a)` on `url` and the out-parameter (9
+  annotations). The new planted bugs: `parse_scheme` pointing `*hostpp`
+  at its scheme buffer, and a caller freeing a `strdup`ed URL while
+  `hostp` points into it. `slist.c`, partly annotated and outside the
+  clean slice, gets one more error, in unannotated `Curl_slist_add`
+  (`*plist = sl`, which really wants `struct curl_slist *own *plist`).
+* **cgull** needed no change. Its first run gave 28 errors from the new
+  struct check (`jfail(j, ...)` brought `j`'s own `region` placeholder
+  along), so region loans are left out of that check: region memory
+  going into caller-visible structs is checked by the region rules
+  already. The new planted bugs: a fixture topic from
+  `cg_message(&topic)` used after `cg_release`, and a JSON key from
+  `jstring(j, &key)` kept past a release.
+
+Earlier tests changed only where intended: `c13` flipped to
+expect-error, `f06`, `h37` and `out_escape.c` (which stored another
+parameter's borrow through an unannotated `T **`, now an error under
+the elision rule) name the lifetime, and `redecl_header` catches a
+pointee-lifetime mismatch. `make bench` is flat (largest change
+`loop:6400` 1.14 s to 1.17 s; `wide:1600` 2.08 s to 2.09 s).
 
 ## What is not checked (honest limitations)
 
@@ -1448,10 +1567,14 @@ work) and the new `c13` (borrowed out-parameters).
     out-parameter was filled, is fixed with `ok_if` and `on_ok`; `c12`,
     a `region` borrow read out of a parameter's field, by the implicit
     `region` lifetime.)
-  * `c13`: a borrow handed back through an out-parameter (`T *ref(a)
-    *out`, also `ref(region)`) gives the caller's pointer no loans, so
-    `get(&s, b); free(b); use(s)` isn't caught. The callee's `*out = x`
-    is checked.
+  * Borrows through out-parameters (`c13`, fixed) follow one pointer
+    level: `T *ref(a) *ref(b) *ppp` tracks `b`, not `a`. A plain
+    out-parameter is a weak update, so `&s` passed in a loop keeps the
+    last turn's loans too (as Rust does for `&mut &T`; use `*uninit`, or
+    a pointer per iteration). Reading `*out` of an out-only borrow
+    out-parameter before setting it isn't caught, `on_ok`/`on_err` refine
+    the loans only for `*uninit` ones, and converting a function to a
+    function pointer doesn't compare pointee lifetimes.
   * A nested call in the *condition* of a `?:` argument (`f(view(b),
     bump(b) ? 1 : 0)`) isn't seen as a later argument of `f`.
   * Writes through a pointer read out of an unannotated slot use every

@@ -79,10 +79,12 @@ cgull's runtime, Book, template and test fixture) added 12 more (plus `c13`, fou
   `region` as an implicit lifetime of every function, see the top-level
   README's "Regions as an implicit lifetime");
 * `c13` a borrow handed back through an out-parameter (`T *ref(a) *out`)
-  gives the caller's pointer no loans (`known-gap`, open; found while
-  fixing `c12`, not specific to regions).
+  gave the caller's pointer no loans (was `known-gap`, found while fixing
+  `c12`, not specific to regions; fixed by giving a `T **` parameter's
+  pointee a lifetime of its own, Rust's `&mut &'a T`, see the top-level
+  README's "Borrows through out-parameters").
 
-Status: `c01`-`c09` and `c12` are fixed; `c10`, `c11` and `c13` are open,
+Status: `c01`-`c09`, `c12` and `c13` are fixed; `c10` and `c11` are open,
 and the top-level README's "Known gaps" says why.
 
 ## The curl trial
