@@ -1612,6 +1612,18 @@ static bool regionLhs(const Expr *E) {
 }
 
 static llvm::DenseSet<const FunctionDecl *> regionGlobalStorers(ASTContext &C) {
+  // (nothing to find without a file-scope 'region global: skip the walk)
+  bool any = false;
+  for (const Decl *D : C.getTranslationUnitDecl()->decls())
+    if (auto *VD = dyn_cast<VarDecl>(D)) {
+      if (readAnn(VD->getType()).lt == "region")
+        any = true;
+      else if (auto *RD = VD->getType()->getAsRecordDecl())
+        for (const FieldDecl *FD : RD->fields())
+          any |= readAnn(FD->getType()).lt == "region";
+    }
+  if (!any)
+    return {};
   struct RG : RecursiveASTVisitor<RG> {
     const FunctionDecl *cur = nullptr;
     llvm::DenseMap<const FunctionDecl *, std::vector<const FunctionDecl *>> callers;
