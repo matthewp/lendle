@@ -24,6 +24,7 @@
 #include "llvm/Support/Format.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <algorithm>
 #include <chrono>
 #include <deque>
 #include <map>
@@ -253,6 +254,26 @@ struct TUBuilder {
   lendle_tu tu{};
   const PragmaInfo &PI;
   llvm::DenseMap<const FunctionDecl *, bool> unsafeFnCache;
+  // where every function declaration's name is written (file, offset),
+  // sorted: an unsafe marks only the first function after it (h52)
+  std::vector<std::pair<unsigned, unsigned>> fnNameLocs;
+  bool fnNameLocsDone = false;
+  bool fnNameBetween(SourceLocation U, SourceLocation N) {
+    if (!fnNameLocsDone) {
+      fnNameLocsDone = true;
+      for (const Decl *D : C.getTranslationUnitDecl()->decls())
+        if (auto *FD = dyn_cast<FunctionDecl>(D)) {
+          SourceLocation L = SM.getExpansionLoc(FD->getLocation());
+          if (L.isValid())
+            fnNameLocs.push_back({SM.getFileID(L).getHashValue(), SM.getFileOffset(L)});
+        }
+      std::sort(fnNameLocs.begin(), fnNameLocs.end());
+    }
+    unsigned f = SM.getFileID(U).getHashValue();
+    auto it = std::upper_bound(fnNameLocs.begin(), fnNameLocs.end(),
+                               std::make_pair(f, SM.getFileOffset(U)));
+    return it != fnNameLocs.end() && it->first == f && it->second < SM.getFileOffset(N);
+  }
   std::set<unsigned> unsafeUsed; // unsafe macros that marked a block or function
 
   TUBuilder(ASTContext &C, const PragmaInfo &PI) : C(C), SM(C.getSourceManager()), PI(PI) {
@@ -362,7 +383,7 @@ struct TUBuilder {
       unsigned k = skipBlank(best, no);
       if (k < no && p[k - bo] == '{')
         continue; // an unsafe block
-      bool clean = true;
+      bool clean = !fnNameBetween(best, N); // (a function macro-generated in between)
       for (unsigned j = k; j < no && clean; j++)
         if (p[j - bo] == ';' || p[j - bo] == '{' || p[j - bo] == '}')
           clean = false;

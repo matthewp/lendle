@@ -25,7 +25,7 @@ unsafe DEFINE_RESET(item, name) // trusted: generated code
 void item_free(struct item *own it) {
   free(it->name);
   free(it);
-  free(it->name); // use after free and double free // known-gap: use of 'it' after it was freed
+  free(it->name); // use after free and double free // expect-error: use of 'it' after it was freed
 }
 
 // checked again (a `}` came before its name)
