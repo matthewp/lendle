@@ -1051,7 +1051,10 @@ lifetimes(r) static bool fields_only(const struct LT(fa, r) *F, int32_t p, uint3
   return true;
 }
 
-enum { ALIAS_DEPTH = 6, ALIAS_MAX = 8, ALIAS_UNKNOWN = 0x7fffffff };
+// Alias sets hold places, or ALIAS_UNKNOWN (it may point somewhere
+// else), or ALIAS_NULL (a field or element known to point nowhere: NULL,
+// or not set yet; ignored when read).
+enum { ALIAS_DEPTH = 6, ALIAS_MAX = 8, ALIAS_NULL = 0x7ffffffe, ALIAS_UNKNOWN = 0x7fffffff };
 lifetimes(r) static const struct iset *ref(r) aliases(struct LT(fa, r) *F,
                                                       const struct LT(state, r) *S, int32_t p);
 
@@ -1138,11 +1141,30 @@ lifetimes(r) static void set_own(struct LT(fa, r) *F, struct LT(state, r) *S,
     set_own1(F, S, p, bits, where);
 }
 
-// Forget the ownership states of places below P.
+// Forget what is known about the pointers stored below P (the alias
+// entries of fields and elements under it): P's contents changed.
+lifetimes(r) static void alias_forget_below(struct LT(fa, r) *F, struct LT(state, r) *S,
+                                            int32_t p) {
+  if (!F->places[p].has_child || !S->alias.n ||
+      S->alias.v[S->alias.n - 1].var < (int32_t)F->fn->nvars)
+    return;
+  uint32_t k = 0, dp = p_depth(F, p);
+  for (uint32_t i = 0; i < S->alias.n; i++) {
+    int32_t q = S->alias.v[i].var;
+    if (q >= (int32_t)F->fn->nvars && p_depth(F, q) > dp && is_prefix(F, p, q))
+      continue;
+    S->alias.v[k++] = S->alias.v[i];
+  }
+  S->alias.n = k;
+}
+
+// Forget the ownership states of places below P (and the pointers kept
+// there).
 lifetimes(r) static void erase_sub1(struct LT(fa, r) *F, struct LT(state, r) *S,
                                     int32_t p) {
   if (!F->places[p].has_child)
     return;
+  alias_forget_below(F, S, p);
   uint32_t k = 0, dp = p_depth(F, p);
   for (uint32_t i = 0; i < S->owned.n; i++) {
     int32_t q = ord_place(F, S->owned.v[i].ord);
@@ -1275,6 +1297,7 @@ lifetimes(r) static bool own_dead(struct LT(fa, r) *F, const struct LT(state, r)
 lifetimes(r) static void erase_live1(struct LT(fa, r) *F, struct LT(state, r) *S, int32_t p) {
   if (!F->places[p].has_child)
     return;
+  alias_forget_below(F, S, p);
   uint32_t k = 0, dp = p_depth(F, p);
   for (uint32_t i = 0; i < S->owned.n; i++) {
     int32_t q = ord_place(F, S->owned.v[i].ord);
@@ -1702,6 +1725,7 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
       ivec_erase_sorted(&into->zeroed, into->zeroed.v[i]);
       changed = true;
     }
+  {
   const struct LT(vmap, r) *ref(_) srcs[4] = {&from->outer, &from->inner, &from->marks,
                                               &from->alias};
   struct LT(vmap, r) *mut(_) dsts[4] = {&into->outer, &into->inner, &into->marks, &into->alias};
@@ -1713,6 +1737,10 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
       uint32_t j = vm_slot(F->A, dsts[m], src->v[i].var);
       const struct iset *old = dsts[m]->v[j].s;
       const struct iset *u = iset_union(F->A, old, src->v[i].s);
+      // a field's or element's pointer not known on the other side may
+      // point anywhere there
+      if (m == 3 && !old && src->v[i].var >= (int32_t)F->fn->nvars)
+        u = iset_add(F->A, u, ALIAS_UNKNOWN);
       if (m == 3)
         u = alias_cap(F, u, -1);
       else if (m < 2)
@@ -1720,6 +1748,15 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
       if (iset_size(u) != iset_size(old))
         changed = true;
       dsts[m]->v[j].s = u;
+    }
+  }
+  }
+  for (uint32_t i = 0; i < into->alias.n; i++) {
+    int32_t q = into->alias.v[i].var;
+    if (q >= (int32_t)F->fn->nvars && iset_size(into->alias.v[i].s) &&
+        !iset_has(into->alias.v[i].s, ALIAS_UNKNOWN) && !iset_size(vm_get(&from->alias, q))) {
+      into->alias.v[i].s = alias_cap(F, iset_add(F->A, into->alias.v[i].s, ALIAS_UNKNOWN), -1);
+      changed = true;
     }
   }
   // a status: the call sites of both sides, and 0 (something else) for a
@@ -2718,35 +2755,71 @@ lifetimes(r) static int32_t rebase(struct LT(fa, r) *F, int32_t p, uint32_t k, i
   return t;
 }
 
-// The places P also names through the alias of its root (*a... -> t...),
-// with ALIAS_UNKNOWN if the root may point somewhere else too.
-lifetimes(r) static const struct iset *ref(r) aliases(struct LT(fa, r) *F,
-                                                      const struct LT(state, r) *S, int32_t p) {
-  if (p < 0 || p_depth(F, p) == 0 || p_proj(F, p, 0) != PK_DEREF)
-    return NULL;
-  const struct iset *ts = vm_get(&S->alias, p_root(F, p));
-  if (!iset_size(ts))
-    return NULL;
-  struct ann pa = place_ann(F, p_prefix(F, p, 1));
+// Whether S->alias has entries for places other than variables (a field
+// or an element holding a pointer; place ids past the variables').
+lifetimes(r) static bool alias_deep(const struct LT(fa, r) *F, const struct LT(state, r) *S) {
+  return S->alias.n && S->alias.v[S->alias.n - 1].var >= (int32_t)F->fn->nvars;
+}
+
+// P (whose projection k is a deref of the pointer place before it, which
+// has alias targets ts) with that pointer replaced by each target.
+lifetimes(r) static const struct iset *ref(r) rebase_targets(struct LT(fa, r) *F, int32_t p, uint32_t k,
+                                                             const struct iset *ref(r) ts) {
+  struct ann pa = place_ann(F, p_prefix(F, p, k + 1));
   const struct iset *r = NULL;
   for (uint32_t i = 0; i < iset_size(ts); i++) {
     int32_t t = ts->v[i];
+    if (t == ALIAS_NULL)
+      continue; // points nowhere on that path
     if (t == ALIAS_UNKNOWN) {
       r = iset_add(F->A, r, ALIAS_UNKNOWN);
       continue;
     }
     // *a itself is the target whatever its type says (void *); a path
     // into it needs the same struct
-    if (p_depth(F, p) > 1) {
+    if (p_depth(F, p) > k + 1) {
       struct ann ta = place_ann(F, t);
       if (ta.is_ptr != pa.is_ptr || ta.rec != pa.rec || ta.is_array) {
         r = iset_add(F->A, r, ALIAS_UNKNOWN);
         continue;
       }
     }
-    r = iset_add(F->A, r, rebase(F, p, 1, t));
+    r = iset_add(F->A, r, rebase(F, p, k + 1, t));
   }
   return r;
+}
+
+// The places P also names through the alias of the pointer it is reached
+// through (*a... -> t..., a variable's; w.h->s -> v.s, a field's;
+// t[i]->s, an element's), with ALIAS_UNKNOWN if that pointer may point
+// somewhere else too. The first pointer on P's path with an alias is
+// used; what it leads to is resolved further by canon.
+lifetimes(r) static const struct iset *ref(r) aliases(struct LT(fa, r) *F,
+                                                      const struct LT(state, r) *S, int32_t p) {
+  if (p < 0 || !p_has_deref(F, p))
+    return NULL;
+  if (!alias_deep(F, S)) {
+    // only variables have aliases: the pointer must be p's root
+    if (p_proj(F, p, 0) != PK_DEREF)
+      return NULL;
+    const struct iset *ts = vm_get(&S->alias, p_root(F, p));
+    return iset_size(ts) ? rebase_targets(F, p, 0, ts) : NULL;
+  }
+  int32_t key = -1;
+  uint32_t kk = 0;
+  const struct iset *kts = NULL;
+  for (int32_t q = p; F->places[q].depth > 0; q = F->places[q].parent) {
+    if (F->places[q].pk != PK_DEREF)
+      continue;
+    int32_t b = F->places[q].parent;
+    const struct iset *ts = vm_get(&S->alias, b);
+    if (iset_size(ts)) {
+      key = b;
+      kk = F->places[b].depth;
+      kts = ts;
+    }
+  }
+  return key >= 0 ? rebase_targets(F, p, kk, kts) : NULL;
 }
 
 // What a pointer value points to, as places (for S->alias): the place
@@ -2783,7 +2856,7 @@ lifetimes(r) static const struct iset *ref(r) alias_cap(const struct LT(fa, r) *
                                                         const struct iset *ref(r) ts, int32_t self) {
   uint32_t n = iset_size(ts), keep = 0;
   for (uint32_t i = 0; i < n; i++)
-    if (ts->v[i] == ALIAS_UNKNOWN || (p_root(F, ts->v[i]) != self && p_depth(F, ts->v[i]) <= ALIAS_DEPTH))
+    if (ts->v[i] >= ALIAS_NULL || (p_root(F, ts->v[i]) != self && p_depth(F, ts->v[i]) <= ALIAS_DEPTH))
       keep++;
   if (keep == n && n <= ALIAS_MAX)
     return ts;
@@ -2791,7 +2864,7 @@ lifetimes(r) static const struct iset *ref(r) alias_cap(const struct LT(fa, r) *
     return iset_one(F->A, ALIAS_UNKNOWN);
   const struct iset *r = iset_one(F->A, ALIAS_UNKNOWN);
   for (uint32_t i = 0; i < n; i++)
-    if (ts->v[i] != ALIAS_UNKNOWN && p_root(F, ts->v[i]) != self && p_depth(F, ts->v[i]) <= ALIAS_DEPTH)
+    if (ts->v[i] < ALIAS_NULL && p_root(F, ts->v[i]) != self && p_depth(F, ts->v[i]) <= ALIAS_DEPTH)
       r = iset_add(F->A, r, ts->v[i]);
   return r;
 }
@@ -2801,6 +2874,146 @@ lifetimes(r) static const struct iset *ref(r) alias_targets(struct LT(fa, r) *F,
                                                             const struct LT(absval, r) *v,
                                                             int32_t self) {
   return alias_cap(F, targets(F, S, v), self);
+}
+
+// Fields and elements that hold a pointer are followed like local
+// borrows (docs/core.md, "Places"): `w.h = &v` makes w.h an alias of v,
+// so w.h->s is v.s, and a free or move through either name is seen
+// through both. The entry is kept on the place the store names after
+// canon (t->slot = &a with t = &s: s.slot), and only when that place is
+// one storage location the analysis can name (precise_key). A store
+// through a pointer it can't name may change any place of that shape:
+// those entries are forgotten. An element of an array of more than one
+// pointer stands for all of them: its entry only grows (a weak update).
+// A field or element with no entry may point anywhere (unknown).
+
+// Whether pointer place P is followed as an alias (a non-owning pointer
+// to a struct, a pointer or void, as for variables: tracks_alias).
+lifetimes(r) static bool tracks_alias_at(struct LT(fa, r) *F, int32_t p) {
+  if (F->places[p].pk == PK_ROOT)
+    return tracks_alias(F, p);
+  if (F->places[p].loose)
+    return false;
+  lendle_id t = F->places[p].type;
+  if (t < 0 || !F->tu->types[t].is_ptr || F->tu->types[t].is_array || F->tu->types[t].fn_ptr)
+    return false;
+  struct ann a = place_ann(F, p);
+  if (ann_own(&a))
+    return false;
+  lendle_id pt = F->tu->types[t].pointee;
+  if (pt < 0)
+    return false;
+  struct ann pa = type_ann(F, pt);
+  return pa.is_ptr || (pa.rec >= 0 && !pa.is_array) || F->tu->types[pt].is_void;
+}
+
+// An element of an array of more than one: one place stands for every
+// element, so what is known about it only grows.
+lifetimes(r) static bool summary_place(const struct LT(fa, r) *F, int32_t p) {
+  for (int32_t q = p; F->places[q].depth > 0; q = F->places[q].parent)
+    if (F->places[q].pk == PK_INDEX) {
+      lendle_id at = F->places[F->places[q].parent].type;
+      if (!(at >= 0 && F->tu->types[at].is_array && F->tu->types[at].count == 1))
+        return true;
+    }
+  return false;
+}
+
+// Place P (after canon) names one storage location: every pointer on its
+// path owns what it points to (it is the only way there), or is a
+// parameter the body hasn't pointed elsewhere (what callers pass don't
+// overlap, as in Rust).
+lifetimes(r) static bool precise_key(struct LT(fa, r) *F, const struct LT(state, r) *S, int32_t p) {
+  if (F->places[p].loose)
+    return false;
+  for (int32_t q = p; F->places[q].depth > 0; q = F->places[q].parent) {
+    if (F->places[q].pk != PK_DEREF)
+      continue;
+    int32_t b = F->places[q].parent;
+    struct ann ba = place_ann(F, b);
+    if (ann_own(&ba))
+      continue;
+    if (F->places[b].pk == PK_ROOT && is_param(F, b) && !vm_get(&S->alias, b))
+      continue;
+    return false;
+  }
+  return true;
+}
+
+// Forget every field or element entry whose place ends like P (the same
+// field, or an element): a store through a pointer that can't be named
+// may have changed it.
+lifetimes(r) static void alias_forget_like(struct LT(fa, r) *F, struct LT(state, r) *S, int32_t p) {
+  if (!alias_deep(F, S) || p_depth(F, p) == 0)
+    return;
+  uint8_t pk = F->places[p].pk;
+  int32_t f = F->places[p].field;
+  uint32_t k = 0;
+  for (uint32_t i = 0; i < S->alias.n; i++) {
+    int32_t q = S->alias.v[i].var;
+    if (q >= (int32_t)F->fn->nvars && F->places[q].pk == pk && F->places[q].field == f)
+      continue;
+    S->alias.v[k++] = S->alias.v[i];
+  }
+  S->alias.n = k;
+}
+
+// Pointer place P, a field or an element (as written), was given value v
+// (ts: what it points to, if known; NULL with `unknown`).
+lifetimes(r) static void alias_store(struct LT(fa, r) *F, struct LT(state, r) *S, int32_t p,
+                                     const struct iset *ref(r) ts, bool unknown) {
+  if (p_depth(F, p) == 0)
+    return;
+  int32_t c = canon(F, S, p);
+  if (c != p && p_depth(F, p) > 0)
+    vm_erase(&S->alias, p);
+  if (p_depth(F, c) == 0)
+    return; // *pp = x with pp = &q: q's own entry (store)
+  if (!precise_key(F, S, c)) {
+    alias_forget_like(F, S, c);
+    return;
+  }
+  if (!tracks_alias_at(F, c) || unknown) {
+    vm_erase(&S->alias, c);
+    return;
+  }
+  if (!iset_size(ts))
+    ts = iset_one(F->A, ALIAS_NULL);
+  if (summary_place(F, c)) {
+    const struct iset *old = vm_get(&S->alias, c);
+    ts = iset_union(F->A, old ? old : iset_one(F->A, ALIAS_UNKNOWN), ts);
+  }
+  vm_set(F->A, &S->alias, c, alias_cap(F, ts, -1));
+}
+
+// Struct storage DST got a copy of struct storage SRC: the pointers kept
+// in it point where SRC's do.
+lifetimes(r) static void alias_copy(struct LT(fa, r) *F, struct LT(state, r) *S, int32_t src,
+                                    int32_t dst) {
+  if (!alias_deep(F, S) || src == dst || !F->places[src].has_child)
+    return;
+  int32_t cd = canon(F, S, dst), cs = canon(F, S, src);
+  if (!precise_key(F, S, cd) || overlap(F, cs, cd))
+    return;
+  uint32_t ds = p_depth(F, cs), m = 0;
+  int32_t *keys = arena_alloc(F->A, S->alias.n * sizeof(int32_t));
+  const struct iset *ref(r) *mut(r) sets = arena_alloc(F->A, S->alias.n * sizeof(const struct iset *));
+  for (uint32_t i = 0; i < S->alias.n; i++) {
+    int32_t q = S->alias.v[i].var;
+    if (q < (int32_t)F->fn->nvars || p_depth(F, q) <= ds || !is_prefix(F, cs, q))
+      continue;
+    bool direct = true; // in the struct itself, not behind a pointer in it
+    for (int32_t x = q; F->places[x].depth > ds; x = F->places[x].parent)
+      if (F->places[x].pk == PK_DEREF)
+        direct = false;
+    int32_t d = direct ? rebase(F, q, ds, cd) : -1;
+    if (d >= 0 && !summary_place(F, d)) {
+      keys[m] = d;
+      sets[m++] = S->alias.v[i].s;
+    }
+  }
+  for (uint32_t i = 0; i < m; i++)
+    vm_set(F->A, &S->alias, keys[i], sets[i]);
 }
 
 // The ownership state of P changed to bits: the same in what P names
@@ -2829,11 +3042,14 @@ lifetimes(r) static bool moved_through(struct LT(fa, r) *F, const struct LT(stat
   struct ann a = place_ann(F, p_prefix(F, op, k));
   if (!a.is_ptr || ann_own(&a))
     return false;
-  return !(k == 0 && alias_one(aliases(F, S, op)) >= 0);
+  // (through a variable, a field or an element with an exact alias, it
+  // was carried over to the target: the target's own rules apply)
+  return alias_one(aliases(F, S, op)) < 0;
 }
 
-// Variable v's value is lost (reassigned, or its scope ends): fields moved
-// out or freed through it must have been put back.
+// The value of variable v (or of pointer place v, a field or an element)
+// is lost (reassigned, or its scope ends): fields moved out or freed
+// through it must have been put back.
 lifetimes(r) static void check_moved_through(struct LT(fa, r) *F, const struct LT(state, r) *S,
                                              int32_t v, lendle_loc loc) {
   if (!F->reporting)
@@ -2841,9 +3057,9 @@ lifetimes(r) static void check_moved_through(struct LT(fa, r) *F, const struct L
   for (uint32_t i = 0; i < S->owned.n; i++) {
     struct ownent o = S->owned.v[i];
     int32_t op = ord_place(F, o.ord);
-    if (p_root(F, op) != v || !(o.bits & (MOVED | FREED)) || !moved_through(F, S, op))
+    if (!is_prefix(F, v, op) || op == v || !(o.bits & (MOVED | FREED)) || !moved_through(F, S, op))
       continue;
-    if (err(F, loc, LENDLE_D_MovedOutOfBorrowLocal, 2, place_name(F, op), var_name(F, v)))
+    if (err(F, loc, LENDLE_D_MovedOutOfBorrowLocal, 2, place_name(F, op), place_name(F, v)))
       note(F, o.where, (o.bits & FREED) ? LENDLE_N_FreedHere : LENDLE_N_MovedHere, 0, NULL);
     return;
   }
@@ -3645,6 +3861,30 @@ lifetimes(r) static void out_set(struct LT(fa, r) *F, struct LT(state, r) *S, in
   }
 }
 
+// Loans LS, stored through an alias into what variable ROOT holds, less
+// those of ROOT's own storage. The pointer the store went through was
+// itself a borrow of ROOT, so a loan of ROOT in what is stored is that
+// borrow's own (an array of pointers keeps its elements' loans with the
+// loans stored through them, in one set); a struct can't be made to
+// borrow itself through a pointer to it while that pointer is in use,
+// as the access checks see at the store.
+lifetimes(r) static const struct iset *ref(r) drop_self_loans(struct LT(fa, r) *F,
+                                                              const struct iset *ref(r) ls,
+                                                              int32_t root) {
+  uint32_t n = iset_size(ls), k = 0;
+  for (uint32_t i = 0; i < n; i++)
+    if (F->loans[ls->v[i]].place >= 0 && p_root(F, F->loans[ls->v[i]].place) == root)
+      k++;
+  if (!k)
+    return ls;
+  struct iset *out = iset_new(F->A, n - k);
+  uint32_t j = 0;
+  for (uint32_t i = 0; i < n; i++)
+    if (!(F->loans[ls->v[i]].place >= 0 && p_root(F, F->loans[ls->v[i]].place) == root))
+      out->v[j++] = ls->v[i];
+  return out;
+}
+
 // Store a value into place P (already checked).
 lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
                                int32_t p, const struct ann *a,
@@ -3715,6 +3955,12 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
            visible_place(F, S, p))
     check_region(F, region_loans(F, v->inner), loc, true);
   if (p_depth(F, p) == 0 && !a->is_array) {
+    if (!a->is_ptr && a->rec >= 0) {
+      // a struct copied in: its pointers point where the source's do
+      alias_forget_below(F, S, p);
+      if (v->has_place && !v->derived && v->arm_a < 0)
+        alias_copy(F, S, v->place, p);
+    }
     const struct iset *inner = v->inner;
     if (F->deref_loans[root]) {
       kill_loans_through(F, S, root);
@@ -3751,6 +3997,23 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
         vm_set(F->A, &S->same, root, iset_one(F->A, v->place));
     }
   } else {
+    if (a->is_ptr && !ann_own(a) && !a->is_array && !a->fn_ptr) {
+      // a pointer in memory pointed elsewhere, as for a borrow variable
+      // above: what was moved out through it must have been put back,
+      // what was known below it was about the old target, and it is an
+      // alias of the new one
+      const struct iset *ts = targets(F, S, v);
+      check_moved_through(F, S, p, loc);
+      erase_sub(F, S, p);
+      alias_store(F, S, p, ts, false);
+    } else if (!a->is_ptr && (a->rec >= 0 || a->is_array)) {
+      // a struct (or array) copied in: its pointers point where the
+      // source's do
+      alias_forget_below(F, S, p);
+      alias_forget_below(F, S, canon(F, S, p));
+      if (v->has_place && !v->derived && v->arm_a < 0)
+        alias_copy(F, S, v->place, p);
+    }
     lunion(F, &S->inner, root, outer);
     lunion(F, &S->inner, root, v->inner);
     // a borrow stored through a local alias lives in what it points to
@@ -3760,8 +4023,8 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
       if (t == ALIAS_UNKNOWN)
         continue;
       bool top = p_depth(F, t) == 0;
-      lunion(F, top ? &S->outer : &S->inner, p_root(F, t), outer);
-      lunion(F, &S->inner, p_root(F, t), v->inner);
+      lunion(F, top ? &S->outer : &S->inner, p_root(F, t), drop_self_loans(F, outer, p_root(F, t)));
+      lunion(F, &S->inner, p_root(F, t), drop_self_loans(F, v->inner, p_root(F, t)));
       if (top)
         vm_erase(&S->stl, p_root(F, t));
     }
@@ -4009,6 +4272,14 @@ lifetimes(r) static void init_list(struct LT(fa, r) *F, struct LT(state, r) *S,
   struct ann a = place_ann(F, p);
   int32_t root = p_root(F, p);
   if (a.is_array) {
+    // an array of pointers: what its elements point to (the one element
+    // place stands for all of them; the ones not given are NULL)
+    int32_t ep = p_index(F, p);
+    bool track = tracks_alias_at(F, ep);
+    lendle_id at = F->places[p].type;
+    const struct iset *ets = NULL;
+    if (track && (at < 0 || inits.n < F->tu->types[at].count))
+      ets = iset_one(F->A, ALIAS_NULL);
     for (uint32_t i = 0; i < inits.n; i++) {
       if (!a.is_ptr && a.rec >= 0 && nodes[inits.v[i]].kind == LENDLE_N_INITLIST) {
         // an array of structs: each element initializes the one element place
@@ -4016,12 +4287,21 @@ lifetimes(r) static void init_list(struct LT(fa, r) *F, struct LT(state, r) *S,
         continue;
       }
       struct LT(absval, r) x = val(F, inits.v[i]);
+      if (track) {
+        const struct iset *ts = nodes[inits.v[i]].kind == LENDLE_N_IMPLICIT ? NULL : targets(F, S, &x);
+        ets = iset_union(F->A, ets, iset_size(ts) ? ts : iset_one(F->A, ALIAS_NULL));
+      }
       if (ann_borrow(&a)) {
         const struct iset *ls = flow_borrow(F, S, &x, a.kind == LENDLE_PK_MUT, site, loc, NULL);
         check_lt_dest(F, a.lt, iset_union(F->A, ls, x.inner), loc, false, &x, &a);
         lunion(F, &S->inner, root, ls);
       }
       lunion(F, &S->inner, root, x.inner);
+    }
+    if (track) {
+      int32_t c = canon(F, S, ep);
+      if (p_depth(F, c) > 0 && precise_key(F, S, c))
+        vm_set(F->A, &S->alias, c, alias_cap(F, ets, -1));
     }
     return;
   }
@@ -4053,7 +4333,10 @@ lifetimes(r) static void init_list(struct LT(fa, r) *F, struct LT(state, r) *S,
       check_lt_dest(F, fa.lt, iset_union(F->A, ls, x.inner), loc, false, &x, &fa);
       lunion(F, &S->inner, root, ls);
       lunion(F, &S->inner, root, x.inner);
+      alias_store(F, S, fp, targets(F, S, &x), false);
     } else {
+      if (fa.is_ptr && !fa.is_array && !fa.fn_ptr)
+        alias_store(F, S, fp, targets(F, S, &x), false);
       if (struct_owns(F, &fa))
         move_struct(F, S, &x, fp, fa.rec, loc);
       // an unannotated pointer field (a system struct's) borrows what it
@@ -6338,7 +6621,9 @@ lifetimes(r) static void prune(struct LT(fa, r) *F, struct LT(state, r) *S,
     struct LT(vmap, r) *vm = maps[m];
     uint32_t k = 0;
     for (uint32_t i = 0; i < vm->n; i++)
-      if (live_in_has(F, b, vm->v[i].var) || (m == 3 && F->var_stamp[vm->v[i].var] == F->vstamp))
+      if (m == 3 ? live_in_has(F, b, p_root(F, vm->v[i].var)) ||
+                       F->var_stamp[p_root(F, vm->v[i].var)] == F->vstamp
+                 : live_in_has(F, b, vm->v[i].var))
         vm->v[k++] = vm->v[i];
     vm->n = k;
   }

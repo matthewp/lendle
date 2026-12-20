@@ -1,3 +1,9 @@
+// b03 FIXED: an alias kept in a struct field or an array element is
+// followed like a local one (docs/core.md, "Pointers kept in fields and
+// elements"), so the free through it is a free of b->data, and the
+// double free is reported where it happens.
+//
+// (as found:)
 // b03 BYPASS (h07): aliases are tracked per local variable only. An alias kept in
 // a struct field or an array element is not tracked.
 #include <stdio.h>
@@ -42,10 +48,10 @@ int main(int argc, char **argv) {
     struct sb *arr[1];
     arr[0] = b;
     free(arr[0]->data); // (b) through an array element
-  } else { // expect-error: 'arr[]->data' is moved out of a borrowed struct and not replaced before 'arr' changes
+  } else {
     struct job j = {b};
     free(j.out->data);  // (a) through a struct field
-  } // expect-error: 'j.out->data' is moved out of a borrowed struct and not replaced before 'j' changes
-  sb_free(b); // double free of b->data
+  }
+  sb_free(b); // double free of b->data // expect-error: cannot move 'b' while 'b->data' is moved out
   return 0;
 }

@@ -695,22 +695,10 @@ REACH = {
 
 def reach_cells():
     D = H + "struct lifetimes(a) hold { struct h *mut(a) h; };\n"
-    # (a pointer kept in a struct field or a table isn't followed as an
-    # alias: the state is kept on that path, so v.s is left looking owned,
-    # and the path looking moved out of a borrowed struct; the mistake
-    # itself is still caught)
-    MV = "is moved out of a borrowed struct and not replaced"
-    LK = "'v.s' leaks"
-    NOT_FOLLOWED = {"double_free": [LK], "overwrite_leaks": [MV, LK], "use_after_free": [MV, LK],
-                    "use_after_move": [LK]}
     for ctx, (via, L) in REACH.items():
         setup = ["struct h v;", 'v.s = strdup("a");'] + via
         for prim, bad, ok, msg in own_prims(L):
-            if ctx in ("holder", "table"):
-                cell(prim, f"reach_{ctx}", D, setup + bad + ["}"], setup + ok + ["}"], msg,
-                     bad_fp=[("}", MV), ("}", LK)], fp=[("}", m) for m in NOT_FOLLOWED[prim]])
-            else:
-                cell(prim, f"reach_{ctx}", D, setup + bad, setup + ok, msg)
+            cell(prim, f"reach_{ctx}", D, setup + bad, setup + ok, msg)
     # storage a call returned has no place: refused, not guessed (h64)
     D2 = H + "struct h *pick(struct h *a);\n"
     cell("untracked_place", "call_result", D2,

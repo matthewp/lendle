@@ -104,7 +104,8 @@ void field_alias(struct sb *b) {
   j.out->data = NULL;
 }
 
+// (j.out is followed as an alias of b: the obligation is b's)
 void field_alias_stolen(struct sb *b) {
   struct LT(job, _) j = {b};
   free(j.out->data);
-} // expect-error: 'j.out->data' is moved out of a borrowed struct and not replaced before 'j' changes
+} // expect-error: 'b->data' is moved out of a borrowed struct and not replaced before returning

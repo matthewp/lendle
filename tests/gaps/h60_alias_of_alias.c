@@ -1,8 +1,8 @@
 // h60 FIXED: an alias of an alias (and **, &v.f) names the same place:
-// ownership state is kept on the place it names. Open: a pointer kept in
-// a table or a struct field isn't followed as an alias, so (h) is
-// caught only at the end of the scope (the known gap below; matrix
-// reach_table, reach_holder).
+// ownership state is kept on the place it names. A pointer kept in a
+// table or a struct field is followed as an alias too (docs/core.md,
+// "Pointers kept in fields and elements"), so (h) is caught where the
+// moved field is used.
 //
 // (as found:)
 // h60 HOLE: a second local alias of the same place. A free or move through
@@ -109,8 +109,10 @@ static void drop_through_table(int n) {
   conn_init(&b, "i.example");
   struct conn *t[2] = {&a, &b};
   conn_close(t[n & 1]);
-  free(a.host); // one of these is a double free // known-gap: use of moved value 'a.host'
-  free(b.host);
+  // one of these is a double free: the drop went through an element that
+  // may be either, so both count as moved (Rust rejects the drop itself)
+  free(a.host); // expect-error: use of moved value 'a.host'
+  free(b.host); // expect-error: use of moved value 'b.host'
 } // expect-error: 't[]->host' is moved out of a borrowed struct and not replaced before 't' changes or goes out of scope
 
 int main(int argc, char **argv) {
