@@ -1,4 +1,12 @@
-// f21 FALSE POSITIVE (in the h43 / f13 fix): the arena rule is by type,
+// f21 FIXED (was a false positive): an arena may be kept in a local or a
+// local struct's field (`const struct arena *ref(region)`), as it may be
+// passed to an arena parameter: the holder borrows it like any borrow, and
+// region memory read from such a struct, or allocated through it by a
+// callee, borrows the arena too, so none of it outlives the arena.
+// Building the context in a helper (storing an arena parameter) is still
+// refused: the contract can't say the struct now borrows the arena.
+//
+// f21 FALSE POSITIVE (as found, in the h43 / f13 fix): the arena rule is by type,
 // but it is applied to `ref(region)` *parameters* only. f13 made a local
 // arena acceptable for `const struct arena *ref(region) a`; the same
 // pointer kept in a `ref(region)` field or local is still "region memory",
@@ -57,7 +65,7 @@ static void by_context(void) {
   struct arena a = {malloc(64), 0, 64};
   if (!a.base)
     return;
-  struct ctx c = {&a, {NULL}}; // known-fp: a 'region' borrow is needed here, but this one borrows local variable 'a'
+  struct ctx c = {&a, {NULL}};
   ctx_set_name(&c, "context");
   puts(c.who.name);
   puts(ctx_label(&c, 1));
@@ -69,9 +77,60 @@ static void by_local(void) {
   struct arena a = {malloc(64), 0, 64};
   if (!a.base)
     return;
-  const struct arena *ref(region) ap = &a; // known-fp: a 'region' borrow is needed here, but this one borrows local variable 'a'
+  const struct arena *ref(region) ap = &a;
   puts(arena_strdup(ap, "local"));
   free(a.base);
+}
+
+
+// What is allocated from a context's arena, or kept from it, can't
+// outlive the arena; nor can the context go where the caller sees it.
+static void copy_name(void) {
+  struct arena a = {malloc(64), 0, 64};
+  if (!a.base)
+    return;
+  struct ctx c = {&a, {NULL}};
+  ctx_set_name(&c, "x");
+  const char *n = c.who.name;
+  free(a.base); // expect-error: cannot free 'a.base' because it is borrowed
+  puts(n);
+}
+static void label_after(void) {
+  struct arena a = {malloc(64), 0, 64};
+  if (!a.base)
+    return;
+  struct ctx c = {&a, {NULL}};
+  const char *l = ctx_label(&c, 1);
+  free(a.base); // expect-error: cannot free 'a.base' because it is borrowed
+  puts(l);
+}
+const char *ref(region) leak(void) {
+  struct arena a = {malloc(64), 0, 64};
+  struct ctx c = {&a, {NULL}};
+  return ctx_label(&c, 0); // expect-error: returning a reference to local variable 'a' // expect-error: 'a.base' leaks
+}
+static void local_after(void) {
+  struct arena a = {malloc(64), 0, 64};
+  if (!a.base)
+    return;
+  const struct arena *ref(region) ap = &a;
+  const char *s = arena_strdup(ap, "x");
+  free(a.base); // expect-error: cannot free 'a.base' because it is borrowed
+  puts(s);
+}
+void visible(struct ctx *c) {
+  struct arena a = {malloc(64), 0, 64};
+  c->arena = &a; // expect-error: a 'region' borrow is needed here, but this one borrows local variable 'a'
+  free(a.base);
+}
+static void ctx_used_after(void) {
+  struct arena a = {malloc(64), 0, 64};
+  if (!a.base)
+    return;
+  struct ctx c = {&a, {NULL}};
+  ctx_set_name(&c, "x");
+  free(a.base); // expect-error: cannot free 'a.base' because it is borrowed
+  puts(c.who.name);
 }
 
 int main(void) {

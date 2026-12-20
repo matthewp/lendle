@@ -3239,9 +3239,13 @@ lifetimes(r) static void check_region(struct LT(fa, r) *F, const struct iset *ls
 }
 
 // The destination's lifetime is 'static or 'region: check what it gets.
+lifetimes(r) static bool arena_ann(struct LT(fa, r) *F, const struct ann *a);
+
+// The destination (annotation DA, if known) has lifetime 'static or
+// 'region: check what it gets.
 lifetimes(r) static void check_lt_dest(struct LT(fa, r) *F, lendle_id lt,
                                        const struct iset *ls, lendle_loc loc, bool visible,
-                                       const struct LT(absval, r) *v) {
+                                       const struct LT(absval, r) *v, const struct ann *da) {
   if (!F->reporting)
     return;
   // an arena parameter itself (callers may pass a local one): the contract
@@ -3262,6 +3266,15 @@ lifetimes(r) static void check_lt_dest(struct LT(fa, r) *F, lendle_id lt,
       err(F, loc, LENDLE_D_RegionArenaKept, 1, var_name(F, ar), NULL);
       return;
     }
+    // An arena kept in a local or a local struct's field (a context
+    // holding `ctx.arena = &a`): as for an arena parameter, a local arena
+    // is fine. The destination borrows it like any borrow, and what is
+    // allocated from it borrows it too (the region memory a struct holding
+    // it gets is tied to its loans: call_region_arenas), so neither can
+    // outlive it (f21). Where the caller can see it, it is region memory
+    // as before.
+    if (da && !visible && arena_ann(F, da))
+      return;
   }
   if (lt == F->T->s_static)
     check_static(F, ls, loc);
@@ -3294,6 +3307,44 @@ lifetimes(r) static bool arena_param(struct LT(fa, r) *F, const struct LT(sig, r
   const struct ann *a = &s->params[i];
   return ann_borrow(a) && s->plt[i] == F->T->s_region && a->rec >= 0 && !a->is_array &&
          !rec_reaches_region(F, a->rec);
+}
+
+// A field or local that holds an arena: `const struct arena *ref(region)`
+// (as arena_param).
+lifetimes(r) static bool arena_ann(struct LT(fa, r) *F, const struct ann *a) {
+  return ann_borrow(a) && a->lt == F->T->s_region && a->rec >= 0 && !a->is_array &&
+         !a->fn_ptr && !rec_reaches_region(F, a->rec);
+}
+
+// Record REC (or a struct in it by value) has a field that holds an arena.
+lifetimes(r) static bool rec_has_arena(struct LT(fa, r) *F, lendle_id rec, uint32_t depth) {
+  const struct lendle_record *R = &F->tu->records[rec];
+  if (!R->has_def || depth > FIELD_DEPTH)
+    return false;
+  for (uint32_t i = 0; i < R->fields.n; i++) {
+    struct ann fa = type_ann(F, F->tu->fields[R->fields.v[i]].type);
+    if (arena_ann(F, &fa))
+      return true;
+    if (!fa.is_ptr && !fa.is_array && fa.rec >= 0 && rec_has_arena(F, fa.rec, depth + 1))
+      return true;
+  }
+  return false;
+}
+
+// The loans in LS of arenas (places of a struct type that holds no region
+// memory): what a struct holding an arena borrows it by.
+lifetimes(r) static const struct iset *ref(r) arena_loans(struct LT(fa, r) *F,
+                                                          const struct iset *ref(r) ls) {
+  const struct iset *out = NULL;
+  for (uint32_t i = 0; i < iset_size(ls); i++) {
+    struct loan L = F->loans[ls->v[i]];
+    if (L.place < 0)
+      continue;
+    struct ann la = place_ann(F, L.place);
+    if (!la.is_ptr && !la.is_array && la.rec >= 0 && !rec_reaches_region(F, la.rec))
+      out = iset_add(F->A, out, ls->v[i]);
+  }
+  return out;
 }
 
 // s without loans of the caller's region (BASE_REGION). Read from a field
@@ -3337,13 +3388,20 @@ lifetimes(r) static const struct iset *ref(r) drop_placeholder(const struct LT(f
 // Loans a borrow field read out of a struct may carry. Parameter loans
 // carry a lifetime name; keep only those that match the lifetime the
 // struct instance gives this field.
-lifetimes(r) static const struct iset *ref(r) field_loans(const struct LT(fa, r) *F,
+lifetimes(r) static const struct iset *ref(r) field_loans(struct LT(fa, r) *F,
                                                           const struct LT(state, r) *S,
                                                           int32_t p, const struct ann *a) {
   const struct iset *all = vm_get(&S->inner, p_root(F, p));
   uint32_t n = p_depth(F, p);
-  if (ann_borrow(a) && a->lt == F->T->s_region)
+  if (ann_borrow(a) && a->lt == F->T->s_region) {
+    // (a local struct that holds an arena: its region memory may be
+    // allocated from it, f21)
+    struct ann ra = var_ann(F, p_root(F, p));
+    if (!ra.is_ptr && !ra.is_array && ra.rec >= 0 && !is_param(F, p_root(F, p)) &&
+        rec_has_arena(F, ra.rec, 0))
+      return iset_union(F->A, region_loans(F, all), arena_loans(F, all));
     return region_loans(F, all);
+  }
   if (!ann_borrow(a) || F->places[p].pk != PK_FIELD)
     return all;
   int32_t f = F->places[p].field;
@@ -3604,7 +3662,7 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
     }
   }
   if (ann_borrow(a))
-    check_lt_dest(F, a->lt, iset_union(F->A, outer, v->inner), loc, visible_place(F, S, p), v);
+    check_lt_dest(F, a->lt, iset_union(F->A, outer, v->inner), loc, visible_place(F, S, p), v, a);
   // *p = x, a struct whose 'region fields hold memory of a region opened
   // here, or an owner of one (t->boss = p, *out = p: h44)
   else if (F->reporting && (!a->is_ptr || ann_own(a)) && !a->is_array && reaches_region(F, a) &&
@@ -3853,7 +3911,7 @@ lifetimes(r) static struct LT(absval, r) assign(struct LT(fa, r) *F,
     if (ann_borrow(&ga)) {
       // (the borrow flows into it: &local or an array's address makes a loan)
       const struct iset *ls = flow_borrow(F, S, &v, ga.kind == LENDLE_PK_MUT, e, n->loc, NULL);
-      check_lt_dest(F, ga.lt, iset_union(F->A, ls, v.inner), n->loc, true, &v);
+      check_lt_dest(F, ga.lt, iset_union(F->A, ls, v.inner), n->loc, true, &v, &ga);
     }
     return v;
   }
@@ -3914,7 +3972,7 @@ lifetimes(r) static void init_list(struct LT(fa, r) *F, struct LT(state, r) *S,
       struct LT(absval, r) x = val(F, inits.v[i]);
       if (ann_borrow(&a)) {
         const struct iset *ls = flow_borrow(F, S, &x, a.kind == LENDLE_PK_MUT, site, loc, NULL);
-        check_lt_dest(F, a.lt, iset_union(F->A, ls, x.inner), loc, false, &x);
+        check_lt_dest(F, a.lt, iset_union(F->A, ls, x.inner), loc, false, &x, &a);
         lunion(F, &S->inner, root, ls);
       }
       lunion(F, &S->inner, root, x.inner);
@@ -3946,7 +4004,7 @@ lifetimes(r) static void init_list(struct LT(fa, r) *F, struct LT(state, r) *S,
       set_own(F, S, fp, flow_own(F, S, &x, d, loc), 0);
     } else if (ann_borrow(&fa)) {
       const struct iset *ls = flow_borrow(F, S, &x, fa.kind == LENDLE_PK_MUT, site, loc, NULL);
-      check_lt_dest(F, fa.lt, iset_union(F->A, ls, x.inner), loc, false, &x);
+      check_lt_dest(F, fa.lt, iset_union(F->A, ls, x.inner), loc, false, &x, &fa);
       lunion(F, &S->inner, root, ls);
       lunion(F, &S->inner, root, x.inner);
     } else {
@@ -4446,7 +4504,7 @@ lifetimes(r) static void out_store(struct LT(fa, r) *F, struct LT(state, r) *S,
       check_store_escape(F, t, &ta, ls, &x, loc);
     }
     if (ann_borrow(&qa))
-      check_lt_dest(F, qa.lt, ls, loc, visible_place(F, S, q), NULL);
+      check_lt_dest(F, qa.lt, ls, loc, visible_place(F, S, q), NULL, &qa);
   }
   int32_t root = p_root(F, q);
   if (p_depth(F, q) == 0) {
@@ -4626,7 +4684,7 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
         }
         if (known && ann_borrow(&pa) &&
             (sig->plt[i] == F->T->s_static || !arena_param(F, sig, (int32_t)i)))
-          check_lt_dest(F, sig->plt[i], iset_union(A, argLoans[i], v.inner), aloc, false, &v);
+          check_lt_dest(F, sig->plt[i], iset_union(A, argLoans[i], v.inner), aloc, false, &v, NULL);
         // &p for a T ** (strtok_r's saveptr, strtol's end): the result may
         // point where p points, not at p itself
         lendle_id at = nodes[arg].type;
@@ -4650,6 +4708,11 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
           rgn = iset_union(A, rgn, region_loans(F, argLoans[i]));
         if (known && reaches_region(F, &pa))
           rgn = iset_union(A, rgn, region_loans(F, v.inner));
+        // a struct that holds an arena (a context): the region memory the
+        // callee allocates from it borrows the arena (f21)
+        if (known && pa.is_ptr && pa.rec >= 0 && reaches_region(F, &pa) &&
+            rec_has_arena(F, pa.rec, 0))
+          lt_union(A, &byLt, F->T->s_region, arena_loans(F, v.inner));
         // memset(&s, 0, sizeof s): what it points to is zero now (its owned
         // fields NULL); they must not hold anything
         if (i == 0 && sig->builtin == B_MEMSET && na >= 2 &&
