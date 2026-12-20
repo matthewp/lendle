@@ -24,20 +24,20 @@ struct l9 { struct l8 a; };
 
 void deep_init(struct l9 *uninit p) { p->a.a.a.a.a.a.a.a.a.name = strdup("x"); }
 void deep_drop(struct l9 *drop p) { free(p->a.a.a.a.a.a.a.a.a.name); }
-void deep_init_bad(struct l9 *uninit p) { (void)p; } // known-gap: is not initialized before returning, but 'p' is an uninit parameter
-void deep_drop_bad(struct l9 *drop p) { (void)p; } // known-gap: still holds an owned pointer when the function returns, but 'p' is a drop parameter
+void deep_init_bad(struct l9 *uninit p) { (void)p; } // expect-error: is not initialized before returning, but 'p' is an uninit parameter
+void deep_drop_bad(struct l9 *drop p) { (void)p; } // expect-error: still holds an owned pointer when the function returns, but 'p' is a drop parameter
 
 void leak_local(void) {
   struct l9 x;
   deep_init(&x);
-} // known-gap: leaks
+} // expect-error: leaks
 
 void leak_heap(void) {
   struct l9 *own h = malloc(sizeof *h);
   if (!h)
     return;
   deep_init(h);
-  free(h); // known-gap: freeing 'h' leaks
+  free(h); // expect-error: freeing 'h' leaks
 }
 
 void garbage(void) {
@@ -49,7 +49,7 @@ void garbage(void) {
 void correct(void) {
   struct l9 x;
   deep_init(&x);
-  free(x.a.a.a.a.a.a.a.a.a.name); // known-fp: use of uninitialized owned pointer
+  free(x.a.a.a.a.a.a.a.a.a.name);
 }
 
 int main(int argc, char **argv) {

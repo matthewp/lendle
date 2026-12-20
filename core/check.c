@@ -433,6 +433,19 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
   // when it isn't NULL, unless ok_if/ok_unless says otherwise; anything
   // else must say (an error at the declaration, and the effects happen
   // always).
+  // What an owned result's memory is (callers and the body both use it)
+  s->ret_mem = RM_NONE;
+  if (ann_own(&s->ret)) {
+    if (s->builtin == B_ALLOC)
+      s->ret_mem = RM_FRESH;
+    else if (s->builtin == B_ZALLOC)
+      s->ret_mem = RM_ZEROED;
+    else if (s->builtin == B_REALLOC ||
+             (b->ret >= 0 && tu->types[b->ret].pointee >= 0 &&
+              tu->types[tu->types[b->ret].pointee].is_void))
+      s->ret_mem = RM_UNLESS_GIVEN;
+  }
+
   for (uint32_t i = 0; i < s->np; i++)
     if (s->params[i].when != LENDLE_WHEN_ALWAYS)
       s->status = true;

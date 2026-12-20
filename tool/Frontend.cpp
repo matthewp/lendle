@@ -136,6 +136,8 @@ static const DiagSpec kDiags[] = {
     {DiagnosticsEngine::Error, "owned pointer returned by '%0' is discarded (leak)"},
     {DiagnosticsEngine::Error, "owned pointer returned by '%0' is only borrowed, so it is never freed (leak)"},
     {DiagnosticsEngine::Error, "returning '%0' as 'void *own' leaks '%1', which it owns: callers take a 'void *own' result for fresh memory"},
+    {DiagnosticsEngine::Error, "'%0' is %1 but returns a struct whose owned fields hold values: callers take its result for fresh memory"},
+    {DiagnosticsEngine::Error, "'%0' is zalloc_like but returns memory that isn't zeroed: callers take what it points to for zero (owned fields NULL)"},
     {DiagnosticsEngine::Error, "cannot use '%0' because it is mutably borrowed"},
     {DiagnosticsEngine::Error, "cannot assign to '%0' because it is borrowed"},
     {DiagnosticsEngine::Error, "cannot move out of '%0' because it is borrowed"},

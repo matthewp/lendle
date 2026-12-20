@@ -37,6 +37,11 @@
 // Ownership bits, places, loans, values, states
 
 enum { UNINIT = 1, INIT = 2, MOVED = 4, FREED = 8, NUL = 16, UNKNOWN = 32 };
+// How deep the walks over a struct's owned fields go (members nested by
+// value, and owned pointers with entries below them). By-value nesting
+// can't be cyclic, so this only stops pathological input; every walk uses
+// the same limit, so a field one walk sees, all of them see.
+enum { FIELD_DEPTH = 64 };
 enum { VALID = INIT | NUL | UNKNOWN };
 
 // A place is a local variable and a path of projections, interned as a
@@ -97,6 +102,7 @@ struct lifetimes(r) state {
   bool reached;
   struct LT(ownvec, r) owned;
   struct LT(ivec, r) fresh; // pointee fields uninitialized (malloc'd)
+  struct LT(ivec, r) zeroed; // pointee memory all zero (calloc'd, memset)
   struct LT(vmap, r) outer, inner, marks;
   struct LT(vmap, r) alias; // borrow variable -> places it points to (place ids)
   struct LT(vmap, r) same;  // borrow variable -> the owned pointer place it equals
@@ -200,6 +206,7 @@ struct lifetimes(r) fa {
                                       // against the other arguments in call)
   lendle_loc held_loc;
   const struct iset *ref(r) access_except; // loans access() doesn't check against
+  bool moving_fresh; // the move being made returns fresh memory (sig->ret_mem)
   bool lend_uninit; // the borrow being made is for a T *uninit parameter: its
                     // owned fields may be moved out (it fills them in)
 
@@ -828,6 +835,12 @@ lifetimes(r) static void own_erase_at(struct LT(ownvec, r) *o, uint32_t i) {
   o->n--;
 }
 
+// What variable v points to is no longer known to be fresh or zeroed.
+lifetimes(r) static void mem_forget(struct LT(state, r) *S, int32_t v) {
+  ivec_erase_sorted(&S->fresh, v);
+  ivec_erase_sorted(&S->zeroed, v);
+}
+
 lifetimes(r) static void state_copy(const struct arena *ref(r) A, struct LT(state, r) *d,
                                     const struct LT(state, r) *s) {
   d->reached = s->reached;
@@ -837,6 +850,7 @@ lifetimes(r) static void state_copy(const struct arena *ref(r) A, struct LT(stat
     memcpy(d->owned.v, s->owned.v, s->owned.n * sizeof(struct ownent));
   d->owned.n = s->owned.n;
   ivec_copy(A, &d->fresh, &s->fresh);
+  ivec_copy(A, &d->zeroed, &s->zeroed);
   vm_copy(A, &d->outer, &s->outer);
   vm_copy(A, &d->inner, &s->inner);
   vm_copy(A, &d->marks, &s->marks);
@@ -850,7 +864,7 @@ lifetimes(r) static void state_copy(const struct arena *ref(r) A, struct LT(stat
 
 lifetimes(r) static void state_clear(struct LT(state, r) *s) {
   s->reached = false;
-  s->owned.n = s->fresh.n = s->regions.n = 0;
+  s->owned.n = s->fresh.n = s->zeroed.n = s->regions.n = 0;
   s->outer.n = s->inner.n = s->marks.n = s->alias.n = s->same.n = 0;
   s->status.n = s->okv.n = s->stl.n = 0;
 }
@@ -866,6 +880,7 @@ lifetimes(r) static void state_swap(struct LT(state, r) *a, struct LT(state, r) 
 lifetimes(r) static bool state_eq(const struct LT(state, r) *a,
                                   const struct LT(state, r) *b) {
   if (a->reached != b->reached || !ivec_eq(&a->fresh, &b->fresh) ||
+      !ivec_eq(&a->zeroed, &b->zeroed) ||
       !vm_eq(&a->outer, &b->outer) || !vm_eq(&a->inner, &b->inner) ||
       !vm_eq(&a->marks, &b->marks) || !vm_eq(&a->alias, &b->alias) ||
       !vm_eq(&a->same, &b->same) || !vm_eq(&a->status, &b->status) ||
@@ -962,7 +977,7 @@ lifetimes(r) static void erase_sub(struct LT(fa, r) *F, struct LT(state, r) *S,
 // Whether a struct held by value has owned pointer fields, directly or
 // in struct members (not through pointers).
 lifetimes(r) static bool rec_has_own(struct LT(fa, r) *F, lendle_id rec, uint32_t depth) {
-  if (rec < 0 || depth > 8)
+  if (rec < 0 || depth > FIELD_DEPTH)
     return false;
   if (F->rec_owns[rec])
     return F->rec_owns[rec] == 2;
@@ -1076,7 +1091,7 @@ lifetimes(r) static void set_fields(struct LT(fa, r) *F, struct LT(state, r) *S,
                                     int32_t p, lendle_id rec, uint8_t bits, lendle_loc loc,
                                     uint32_t depth, bool keep_dead) {
   const struct lendle_record *R = &F->tu->records[rec];
-  if (!R->has_def || R->is_union || depth > 8)
+  if (!R->has_def || R->is_union || depth > FIELD_DEPTH)
     return;
   for (uint32_t i = 0; i < R->fields.n; i++) {
     int32_t f = R->fields.v[i];
@@ -1111,7 +1126,7 @@ lifetimes(r) static bool moved_through(struct LT(fa, r) *F, const struct LT(stat
 lifetimes(r) static int32_t field_with(struct LT(fa, r) *F, const struct LT(state, r) *S,
                                        int32_t sp, lendle_id rec, uint8_t bits, uint32_t depth) {
   const struct lendle_record *R = &F->tu->records[rec];
-  if (!R->has_def || R->is_union || depth > 8)
+  if (!R->has_def || R->is_union || depth > FIELD_DEPTH)
     return -1;
   for (uint32_t i = 0; i < R->fields.n; i++) {
     int32_t f = R->fields.v[i];
@@ -1133,7 +1148,7 @@ lifetimes(r) static bool join_rec_fields(struct LT(fa, r) *F, struct LT(state, r
                                          const struct LT(state, r) *from, int32_t sp,
                                          lendle_id rec, uint32_t depth) {
   const struct lendle_record *R = &F->tu->records[rec];
-  if (!R->has_def || R->is_union || depth > 8)
+  if (!R->has_def || R->is_union || depth > FIELD_DEPTH)
     return false;
   bool changed = false;
   for (uint32_t i = 0; i < R->fields.n; i++) {
@@ -1371,6 +1386,12 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
   for (uint32_t i = 0; i < from->fresh.n; i++)
     if (ivec_insert_sorted(F->A, &into->fresh, from->fresh.v[i]))
       changed = true;
+  // zeroed only if zeroed on both sides
+  for (uint32_t i = into->zeroed.n; i-- > 0;)
+    if (!ivec_has_sorted(&from->zeroed, into->zeroed.v[i])) {
+      ivec_erase_sorted(&into->zeroed, into->zeroed.v[i]);
+      changed = true;
+    }
   const struct LT(vmap, r) *ref(_) srcs[4] = {&from->outer, &from->inner, &from->marks,
                                               &from->alias};
   struct LT(vmap, r) *mut(_) dsts[4] = {&into->outer, &into->inner, &into->marks, &into->alias};
@@ -2156,7 +2177,7 @@ lifetimes(r) static bool check_rec_fields(struct LT(fa, r) *F, const struct LT(s
                                           int32_t p, int32_t sp, lendle_id rec, bool freeing,
                                           lendle_loc loc, uint32_t depth) {
   const struct lendle_record *R = &F->tu->records[rec];
-  if (!R->has_def || R->is_union || depth > 8)
+  if (!R->has_def || R->is_union || depth > FIELD_DEPTH)
     return false;
   for (uint32_t i = 0; i < R->fields.n; i++) {
     int32_t f = R->fields.v[i];
@@ -2193,6 +2214,10 @@ lifetimes(r) static void check_fields(struct LT(fa, r) *F,
                                       bool freeing, lendle_loc loc) {
   struct ann a = place_ann(F, p);
   if (!ann_own(&a) || a.rec < 0)
+    return;
+  // returned as fresh memory (alloc_like, 'void *own'): its owned fields
+  // are taken to hold nothing, whatever they hold now
+  if (F->moving_fresh && !freeing)
     return;
   check_rec_fields(F, S, p, p_deref(F, p), a.rec, freeing, loc, 0);
 }
@@ -2336,7 +2361,7 @@ lifetimes(r) static void set_own_aliases(struct LT(fa, r) *F, struct LT(state, r
     return;
   erase_sub(F, S, t);
   if (p_depth(F, t) == 0)
-    ivec_erase_sorted(&S->fresh, t);
+    mem_forget(S, t);
   set_own(F, S, t, bits, where);
 }
 
@@ -2387,7 +2412,7 @@ lifetimes(r) static void do_move(struct LT(fa, r) *F, struct LT(state, r) *S,
     nb = NUL;
   erase_sub(F, S, p);
   if (p_depth(F, p) == 0)
-    ivec_erase_sorted(&S->fresh, p_root(F, p));
+    mem_forget(S, p_root(F, p));
   set_own(F, S, p, nb, loc);
   set_own_aliases(F, S, p, nb, loc);
 }
@@ -2408,7 +2433,7 @@ lifetimes(r) static void move_fields(struct LT(fa, r) *F, struct LT(state, r) *S
                                      int32_t src, int32_t dst, lendle_id rec, uint8_t bits,
                                      lendle_loc loc, uint32_t depth) {
   const struct lendle_record *R = &F->tu->records[rec];
-  if (!R->has_def || R->is_union || depth > 8)
+  if (!R->has_def || R->is_union || depth > FIELD_DEPTH)
     return;
   for (uint32_t i = 0; i < R->fields.n; i++) {
     int32_t f = R->fields.v[i];
@@ -3002,6 +3027,10 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
                                const struct LT(absval, r) *v, int32_t site, lendle_loc loc) {
   int32_t root = p_root(F, p);
   same_forget(F, S, p);
+  // a write through it, or a new value: what it points to isn't known to
+  // be zero any more
+  if (p_depth(F, p) > 0 || !ann_own(a))
+    ivec_erase_sorted(&S->zeroed, root);
   if (ann_own(a) && !a->is_array) {
     struct owninfo old = lookup_own(F, S, p);
     if ((old.bits & INIT) && err(F, loc, LENDLE_D_Overwrite, 1, place_name(F, p), NULL) &&
@@ -3014,10 +3043,11 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
     set_own(F, S, p, nb, 0);
     set_own_aliases(F, S, p, nb, 0);
     if (p_depth(F, p) == 0) {
+      mem_forget(S, root);
       if (v->fresh)
         ivec_insert_sorted(F->A, &S->fresh, root);
-      else
-        ivec_erase_sorted(&S->fresh, root);
+      if (v->zeroed)
+        ivec_insert_sorted(F->A, &S->zeroed, root);
       // calloc: the owned fields it points to are null
       if (v->zeroed && a->rec >= 0)
         set_fields(F, S, p_deref(F, p), a->rec, NUL, 0, 0, false);
@@ -3344,7 +3374,7 @@ lifetimes(r) static void complit(struct LT(fa, r) *F, struct LT(state, r) *S, in
   vm_erase(&S->same, var);
   vm_erase(&S->status, var);
   vm_erase(&S->okv, var);
-  ivec_erase_sorted(&S->fresh, var);
+  mem_forget(S, var);
   erase_sub(F, S, var);
   struct ann a = var_ann(F, var);
   if (n->a >= 0 && nodes[n->a].kind == LENDLE_N_INITLIST) {
@@ -3369,7 +3399,7 @@ lifetimes(r) static void decl_stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
     vm_erase(&S->same, var);
     vm_erase(&S->status, var);
     vm_erase(&S->okv, var);
-    ivec_erase_sorted(&S->fresh, var);
+    mem_forget(S, var);
     erase_sub(F, S, var);
     if (ann_own(&a) && !a.is_array) {
       set_own(F, S, var, UNINIT, 0);
@@ -3456,8 +3486,9 @@ lifetimes(r) static void lend_mut(struct LT(fa, r) *F, struct LT(state, r) *S, i
     erase_sub(F, S, q);
   else
     erase_live(F, S, q);
+  ivec_erase_sorted(&S->zeroed, p_root(F, q));
   if (p_depth(F, q) == 1)
-    ivec_erase_sorted(&S->fresh, p_root(F, q));
+    mem_forget(S, p_root(F, q));
   // a local struct's owned fields are still owned afterwards, and so are
   // those of a struct inside fresh memory (an init function)
   if (!p_has_deref(F, q) || ivec_has_sorted(&S->fresh, p_root(F, q)))
@@ -3480,7 +3511,7 @@ lifetimes(r) static void clear_fields(struct LT(fa, r) *F, struct LT(state, r) *
                                       lendle_id rec, lendle_loc aloc) {
   erase_sub(F, S, q);
   if (p_depth(F, q) == 1)
-    ivec_erase_sorted(&S->fresh, p_root(F, q));
+    mem_forget(S, p_root(F, q));
   set_fields(F, S, q, rec, NUL, aloc, 0, false);
   const struct iset *as = aliases(F, S, q);
   for (uint32_t k = 0; k < iset_size(as); k++) {
@@ -3496,7 +3527,7 @@ lifetimes(r) static void clear_fields(struct LT(fa, r) *F, struct LT(state, r) *
 lifetimes(r) static void fields_or(struct LT(fa, r) *F, struct LT(state, r) *S, int32_t p,
                                    lendle_id rec, uint8_t bits, uint32_t depth) {
   const struct lendle_record *R = &F->tu->records[rec];
-  if (!R->has_def || R->is_union || depth > 8)
+  if (!R->has_def || R->is_union || depth > FIELD_DEPTH)
     return;
   for (uint32_t i = 0; i < R->fields.n; i++) {
     int32_t f = R->fields.v[i];
@@ -3876,6 +3907,8 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
             }
           }
           if (q >= 0 && zero) {
+            if (p_depth(F, q) == 1 && F->places[q].pk == PK_DEREF)
+              ivec_insert_sorted(F->A, &S->zeroed, p_root(F, q));
             // memset(&s, 0, sizeof s): its owned fields are null now
             if (ann_own(&qa) && !qa.is_array) {
               if (F->reporting && (lookup_own(F, S, q).bits & INIT))
@@ -3901,7 +3934,7 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
             }
             erase_live(F, S, q);
             if (p_depth(F, q) == 1)
-              ivec_erase_sorted(&S->fresh, p_root(F, q));
+              mem_forget(S, p_root(F, q));
             set_fields(F, S, q, qa.rec, MOVED, aloc, 0, true);
             const struct iset *as = aliases(F, S, q);
             for (uint32_t k = 0; k < iset_size(as); k++) {
@@ -4150,21 +4183,20 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
     if (r.kind == LENDLE_PK_OWN) {
       res.k = V_OWN;
       res.own_temp = true;
-      res.fresh = sig->builtin == B_ALLOC;
+      // the contract's promise about the memory (return_stmt holds a
+      // checked body to it)
+      res.fresh = sig->ret_mem == RM_FRESH;
       // A 'void *own' result from a call that was given no owner (every
       // own parameter got NULL, or it has none) is new memory: a user's
-      // allocator, xmalloc(n) or xrealloc(NULL, n), like malloc. (A
-      // checked function can't return typed owners as 'void *own'; see
-      // return_stmt.)
-      if (!res.fresh && direct && (void_own(F, F->tu->sigs[n->sig].ret) ||
-                                   sig->builtin == B_REALLOC)) {
+      // allocator, xmalloc(n) or xrealloc(NULL, n), like malloc.
+      if (direct && sig->ret_mem == RM_UNLESS_GIVEN) {
         bool given = false;
         for (uint32_t i = 0; i < na && i < sig->np; i++)
           if (ann_own(&sig->params[i]) && !(nodes[n->list.v[2 * i]].flags & LENDLE_F_NPC))
             given = true;
         res.fresh = !given;
       }
-      res.zeroed = sig->builtin == B_ZALLOC;
+      res.zeroed = sig->ret_mem == RM_ZEROED;
       if (sig->builtin == B_REALLOC && sig->take >= 0 && (uint32_t)sig->take < na)
         res.inner = av[sig->take].inner; // the block keeps what was stored in it
       for (uint32_t j = 0; j < sig->rargs.n; j++) {
@@ -4285,16 +4317,32 @@ lifetimes(r) static void return_stmt(struct LT(fa, r) *F, struct LT(state, r) *S
     return;
   }
   if (ann_own(&r)) {
-    // returned as 'void *own', which callers take for fresh memory: the
-    // owned fields of what it points to must hold nothing
-    if (F->reporting && v.has_place && ann_own(&v.ann) && !v.ann.is_array && v.ann.rec >= 0 &&
-        void_own(F, F->tu->sigs[F->fn->sig].ret) && rec_has_own(F, v.ann.rec, 0)) {
-      int32_t held = field_with(F, S, p_deref(F, v.place), v.ann.rec, INIT | UNKNOWN, 0);
-      if (held >= 0)
+    // The contract's promise about the memory (sig->ret_mem), which
+    // callers rely on: fresh memory's owned fields hold nothing (alloc_like,
+    // or 'void *own', which callers take for fresh memory when they gave
+    // it no owner); zeroed memory is zero (zalloc_like).
+    bool void_ret = void_own(F, F->tu->sigs[F->fn->sig].ret);
+    if (F->reporting && (self->ret_mem == RM_FRESH || self->ret_mem == RM_ZEROED || void_ret) &&
+        v.has_place && ann_own(&v.ann) && !v.ann.is_array && v.ann.rec >= 0 &&
+        rec_has_own(F, v.ann.rec, 0)) {
+      int32_t held = field_with(F, S, p_deref(F, v.place), v.ann.rec,
+                                self->ret_mem == RM_ZEROED ? INIT | UNKNOWN | MOVED | FREED | UNINIT
+                                                           : INIT | UNKNOWN, 0);
+      if (held >= 0 && void_ret)
         err(F, n->loc, LENDLE_D_VoidOwnFields, 2, place_name(F, v.place), place_name(F, held));
+      else if (held >= 0 && self->ret_mem == RM_FRESH)
+        err(F, n->loc, LENDLE_D_AllocFields, 2, F->tu->strs[F->fn->name], "alloc_like");
+      else if (held >= 0)
+        err(F, n->loc, LENDLE_D_ZallocNotZero, 1, F->tu->strs[F->fn->name], NULL);
     }
+    if (F->reporting && self->ret_mem == RM_ZEROED && v.k != V_NULL && !v.zeroed &&
+        !(v.has_place && p_depth(F, v.place) == 0 && !v.derived &&
+          ivec_has_sorted(&S->zeroed, v.place)))
+      err(F, n->loc, LENDLE_D_ZallocNotZero, 1, F->tu->strs[F->fn->name], NULL);
     struct dest d = {DEST_RETURN, -1};
+    F->moving_fresh = self->ret_mem == RM_FRESH || self->ret_mem == RM_ZEROED || void_ret;
     flow_own(F, S, &v, d, n->loc);
+    F->moving_fresh = false;
     // struct LT(lexer, a) *own: what the object holds must live for 'a
     if (self->rargs.n)
       check_return_loans(F, v.inner, self->rargs.v, self->rargs.n, n->loc, true);
@@ -4570,6 +4618,9 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
     struct LT(absval, r) b = val(F, n->b);
     v = a.k == V_NULL ? b : a;
     v.has_place = false;
+    // fresh or zeroed only if both arms are (NULL is either)
+    v.fresh = (a.fresh || a.k == V_NULL) && (b.fresh || b.k == V_NULL);
+    v.zeroed = (a.zeroed || a.k == V_NULL) && (b.zeroed || b.k == V_NULL);
     v.outer = iset_union(A, v.outer, b.outer);
     v.inner = iset_union(A, v.inner, b.inner);
     v.marks = iset_union(A, v.marks, b.marks);
@@ -4707,7 +4758,7 @@ lifetimes(r) static void lifetime_ends(struct LT(fa, r) *F, struct LT(state, r) 
   vm_erase(&S->same, v);
   vm_erase(&S->status, v);
   vm_erase(&S->okv, v);
-  ivec_erase_sorted(&S->fresh, v);
+  mem_forget(S, v);
   erase_sub(F, S, v);
   bool found;
   uint32_t i = own_find(&S->owned, place_ord(F, v), &found);
@@ -5248,6 +5299,11 @@ lifetimes(r) static void prune(struct LT(fa, r) *F, struct LT(state, r) *S,
       S->fresh.v[k++] = v;
   }
   S->fresh.n = k;
+  k = 0;
+  for (uint32_t i = 0; i < S->zeroed.n; i++)
+    if (live_in_has(F, b, S->zeroed.v[i]))
+      S->zeroed.v[k++] = S->zeroed.v[i];
+  S->zeroed.n = k;
 }
 
 lifetimes(r) static void run_block(struct LT(fa, r) *F, struct LT(state, r) *S,

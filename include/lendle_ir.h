@@ -280,6 +280,7 @@ enum lendle_diag_kind {
   LENDLE_D_StatusKept, LENDLE_D_StatusNotTaken, LENDLE_D_StatusOutSet, LENDLE_D_InitLeaks, LENDLE_D_FnPtrMismatch,
   LENDLE_D_OwnFromBorrow, LENDLE_D_OwnFromRaw, LENDLE_D_OwnFromUnannotated, LENDLE_D_OwnerAsPlainPP,
   LENDLE_D_OwnTempDiscarded, LENDLE_D_OwnTempBorrowed, LENDLE_D_VoidOwnFields,
+  LENDLE_D_AllocFields, LENDLE_D_ZallocNotZero,
   // borrows
   LENDLE_D_UseWhileMut, LENDLE_D_AssignBorrowed, LENDLE_D_MoveBorrowed, LENDLE_D_FreeBorrowed,
   LENDLE_D_SharedWhileMut, LENDLE_D_MutWhileShared, LENDLE_D_MutTwice, LENDLE_D_NotLongEnough,

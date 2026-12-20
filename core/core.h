@@ -114,9 +114,17 @@ struct lifetimes(r) sig {
   int8_t out_i, out_src;
   uint8_t ok_rel;
   int64_t ok_k;
+  // What an owned result points to (enum ret_mem): the contract's promise
+  // about the memory, which callers rely on and a checked body is held to
+  uint8_t ret_mem;
 };
 
 enum { RET_OK, RET_NO_INPUT, RET_SEVERAL };
+// RM_FRESH: new memory whose owned fields hold nothing (malloc, alloc_like);
+// RM_ZEROED: new zeroed memory, owned fields NULL (calloc, zalloc_like);
+// RM_UNLESS_GIVEN: fresh when the call is given no owner (a 'void *own'
+// result: xmalloc(n), xrealloc(NULL, n); realloc).
+enum ret_mem { RM_NONE, RM_FRESH, RM_ZEROED, RM_UNLESS_GIVEN };
 
 // ---------------------------------------------------------------------------
 // Diagnostics: deduplicated by (location, kind, arguments), suppressed inside

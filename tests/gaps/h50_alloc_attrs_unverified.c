@@ -22,7 +22,7 @@ struct box {
 };
 
 zalloc_like void *own xzalloc(size_t n) {
-  return malloc(n); // known-gap: 'xzalloc' is zalloc_like but returns memory that isn't zeroed
+  return malloc(n); // expect-error: 'xzalloc' is zalloc_like but returns memory that isn't zeroed
 }
 
 realloc_like void *own xrealloc(void *own p, size_t n) {
@@ -39,7 +39,7 @@ alloc_like struct box *own box_new(const char *s) {
   if (!b)
     return NULL;
   b->s = strdup(s);
-  return b; // known-gap: 'box_new' is alloc_like but returns a struct whose owned fields hold values
+  return b; // expect-error: 'box_new' is alloc_like but returns a struct whose owned fields hold values
 }
 
 void zeroed(void) {
