@@ -40,6 +40,8 @@ tool/Frontend.cpp) merges the declarations into one contract:
 
 So a prototype in a header can carry the annotations while the definition
 in the .c file stays plain, and the body is checked against them (h47).
+The merge is done once per function (cached by canonical declaration), so
+a function declared n times costs O(n) (p06).
 A declaration that writes a slot or an attribute differently from the
 contract is an error (`RedeclMismatch`). A declaration that only sees
 part of it (another file's prototype) must say all of it.
@@ -114,7 +116,7 @@ A place is a root (local, parameter, global) followed by projections
 | local | `x` | |
 | parameter pointee | `*p`, `p->f` | its state comes from the contract (`entry_state`) |
 | struct field | `s.f`, `s.a.b` | nesting up to `FIELD_DEPTH` (64) |
-| array element | `a[i]`, `s.v[i]` | index-insensitive: every write is a weak update; stores through it are checked like stores into the field (b10) |
+| array element | `a[i]`, `s.v[i]` | one place for every element. Of a one-element array (`typedef struct sb sb_t[1]`), it is tracked like a field, and an argument by decay is that element (h65). Of an array of more than one owner (or of structs holding owners), it has no state (`loose`: it may hold an owner or not), so correct code is accepted (f19) and mistakes go unseen (k05). Stores through it are checked like stores into the field (b10) |
 | global | `g`, `g.f` | owned globals take moves (f14); `ref(static)`/`ref(region)` globals check what they get |
 | out-parameter | `*out` | `T *own *uninit out`, `T *ref(a) *out` |
 | region-held | `x.name` with a `ref(region)` field | holds loans of the region it came from |
@@ -160,7 +162,38 @@ carry the tag together with their state on success (`okb`) and on failure
 `apply_site`). A variable holds either a status or a flag made from one
 (`failed = f(..) != 0`, f12). A join merges each status variable's two
 sides (f16). Constants and counts returned by the body are classified
-(`ret_outcome`, f11).
+(`ret_outcome`, f11). A status local holding different constants on the
+two sides of a join (`rc = -1; ... rc = 0; out: return rc;`) is pending on
+a pseudo site for the function's own test (`self_site`), so `return rc`
+is checked per outcome (f18).
+
+## Fail closed
+
+Every rule above needs a place, a value or an effect lendle can name.
+When it can't, that is an error with a stable tag, never a skipped check
+(round 4: each silent fallback was a hole). What it can name, it names
+the same way however it is spelled: `place_of` / `pointee_of` give
+`x`, `(x)`, `*&x`, `(&x)->f`, `(&x)[0]` and `&*p` one place, and
+ownership state is kept on the place an exact alias chain names
+(`canon`: `p = &v; q = p; q->s` is `v.s`).
+
+| Tag | When | Instead |
+|---|---|---|
+| `[untracked-place]` | an owner is freed, moved or overwritten through storage a call returned, one of two places (`c ? &a : &b`), `va_arg` or another expression lendle doesn't follow | name the owner as a plain place |
+| `[untracked-effect]` | an `uninit` / `drop` / `clear` effect on what such an argument points to | pass a plain place |
+| `[untracked-type]` | a pointer type spelled in a way the front end doesn't read | write the type out |
+| `[annotation-arg]` | an `ok_if` / `ok_unless` argument that isn't an integer constant or NULL | write a constant |
+| `[untracked-fnptr]` | a function pointer value whose function can't be told (a call's result whose type can't be read, a `void *` made into an annotated function pointer type) | convert the function by name |
+| `[repointed-param]` | a parameter with an exit obligation (`uninit`, `drop`, `clear`, an out-parameter) that the body assigns, steps or adds to | use another variable |
+| `[nesting-depth]` | owned fields nested more than 64 structs deep by value | hold the inner struct by pointer |
+
+Two things stay untracked by design and are listed as limitations, not
+silences: globals (except stores into annotated ones) and the elements of
+arrays of more than one owner. Value sources are followed too: an
+assignment's value is the place assigned (`a = b = x`, `if (!(p =
+malloc(n)))`), a statement expression's is its last expression, `alloca`
+memory is a borrow of the frame, and a `cleanup` attribute's function is
+called on the variable at its scope end.
 
 ## The matrix
 
@@ -179,18 +212,34 @@ param/out/global/element), init, escape, conflicts, lifetimes, contract
 (drop/clear/uninit/on_ok across contexts), regions, status (each way C
 tests a status; temporaries taken on one outcome).
 
+Generic dimensions cross the ownership primitives with the other ways C
+writes the same thing: **place spelling** (`(x)`, `*&x`, `(&x)[0]`,
+`(&v)->s`, `(*q).s`), **how a place is reached** (an alias, an alias of
+an alias, `**`, `&v.s`, a table of pointers, a struct holding a pointer,
+storage a call returned), **type spelling** (typedef, an annotation on a
+typedef, `__auto_type`, `typeof`, a const owner) and **value source**
+(assignment as a test and as a value, statement expression, `?:`, comma,
+cast, realloc). Rows cover function pointer contracts in every
+conversion spelling, a body re-pointing its parameter, scope-exit
+cleanup, status spelling (in the body and at the caller), the arena rule
+and arrays of owners.
+
 Cells known to be wrong carry a reason (`gap=` on the cell,
 `KNOWN_GAPS`, `fp=`, `KNOWN_FPS`). They become `known-gap` / `known-fp`
 markers, so one that starts working fails the run until its marker is
-flipped. Of 147 cells, 9 are known gaps today, from two limits the README
-already lists:
+flipped. Of 292 cells (39 with a Rust twin), 15 are known gaps today,
+from two limits the README already lists:
 
 * **globals** (6 cells: use after free/move, double free, overwrite,
   free or write while borrowed): globals aren't flow-tracked. Rust
   needs `unsafe` for a `static mut` anyway.
-* **array elements** (3 cells: use after free of an element of an array
-  of owners, `uninit`/`on_ok` given an element of a local array of
-  structs): elements aren't tracked one by one (k05, k07).
+* **array elements** (9 cells: mistakes with an element of an array of
+  more than one owner, or given to a call): elements aren't tracked one
+  by one (k05, k07).
+
+And 8 cells carry known false positives: a pointer kept in a table or a
+struct field isn't followed as an alias (`reach_table`, `reach_holder`),
+so the owner it reaches looks still owned at the end of the scope.
 
 A new feature should come with cells for every context it applies to. A
 hole then shows up as a failing cell, not as a report from a user.

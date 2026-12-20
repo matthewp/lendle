@@ -161,3 +161,48 @@ Still open (markers kept, reasons in the files):
 * `d03`, `d04`: by design (a libc redeclaration replaces the table entry;
   GNU line markers start system headers). Both are worth a warning
   someday.
+
+## Round 4
+
+The fourth review (2026-12-20, report `lendle-rust-gaps-4.md`) added 22
+cases at 5c75a76: holes `h60`-`h71`, bypasses `b12`-`b14`, false
+positives `f17`-`f21`, perf `p06` and known `k09`. Its finding: single
+funnels failed open. A place lendle couldn't name (a call's result, `c ?
+&a : &b`, an alias of an alias), a type it couldn't read (`auto`,
+`typeof`, `_Atomic`), a status it couldn't evaluate (`ok_if(NULL)`) or
+a function pointer it couldn't identify was silently skipped. The fix is
+a principle (`docs/core.md`, "Fail closed"): what lendle can't name is an
+error with a stable tag, and the common spellings are taught so they
+aren't refused. Each file's header says what became of it.
+
+Fixed:
+
+* fail closed: `h64` (call results: `[untracked-place]`,
+  `[untracked-effect]`), `b13` (one of two places), `h70`
+  (`[annotation-arg]`), `h66` (`[repointed-param]`), `k09`
+  (`[nesting-depth]`), `b12` (`[untracked-fnptr]` and every conversion
+  spelling);
+* spellings: `h60` (alias of an alias), `h61` (deduced and atomic types),
+  `h63` (`*&x`, `(&x)->f`, `&*p`), `h65` (an argument by decay; with
+  `k07`, the element of a one-element array is tracked like a field),
+  `h68` (`alloca`), `h69` (`cleanup` attribute), `h71` (an assignment's
+  value), `b14` (stores through alias chains);
+* arena rule: `h62` (memory inside an arena parameter isn't region
+  memory), `f21` (an arena kept in a local or a local context struct);
+* false positives: `f17` (assignment as a null test), `f18` (a status
+  local joined at a cleanup label), `f19` (correct uses of arrays of
+  owners), `f20` (a statement expression's value);
+* performance: `p06` (6000 redeclarations: over 120 s, now 1.5 s; runs
+  under a 20 s cap, `// time-limit:`).
+
+Still open (markers kept, reasons in the files):
+
+* `h60` (h): a pointer kept in a table (or a struct field) isn't followed
+  as an alias, so a drop through it is caught only at the end of the
+  scope. The matrix's `reach_table` / `reach_holder` cells show the same
+  limit as false positives on correct code.
+* `h67`: an owner passed in `...` is lent as far as the caller knows. The
+  callee's `va_arg` of it is refused, but the caller-side gap and leak
+  remain.
+* `h64` (d): after a refused free, the follow-on assignment reports a
+  leak (a known false positive of the refusal).

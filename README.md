@@ -654,34 +654,38 @@ demos/tokenize/tokenize.c:132:16: note: this region is open on one path but not 
   function, and the number of `unsafe { }` blocks may not exceed 2 (see
   "Self-check" below).
 
-* **Gap cases** (`tests/gaps/*.c`): the 103 cases of three reviews against
+* **Gap cases** (`tests/gaps/*.c`): the 126 cases of four reviews against
   Rust's rules, the 13 of the cgull trial and 11 of the curl trial
   (`tests/gaps/README.md`), the
-  perf cases among them. Besides `expect-error:`, these use two
+  perf cases among them (a perf case may set its own time cap with
+  `// time-limit: N`). Besides `expect-error:`, these use two
   markers that flip: `// known-gap: <text>` (Rust rejects this, lendle
   doesn't yet; the test fails once lendle reports it, so the marker gets
   changed to `expect-error`) and `// known-fp: <text>` (lendle wrongly
   reports it; the test fails once it stops). The runner prints how many of
   each are left. `python3 tests/run_tests.py gaps` runs just these.
 
-* **The matrix** (`tools/matrix.py`, also `make matrix`): 147 generated
+* **The matrix** (`tools/matrix.py`, also `make matrix`): 292 generated
   cells, one per primitive or annotation per context (local, field,
   nested field, heap, parameter, owned parameter, out-parameter, global,
   array element, `c ? &a : &b`; definition vs prototype; each way C tests
-  a status), each a bad function that must report the expected error and
-  an ok function that must be clean. 29 have Rust twins, which `make
-  matrix` compiles with `rustc` to check the verdict is Rust's. Known
-  wrong cells (9 known gaps: globals and array elements) carry a reason
-  and flip like the gap markers. See `docs/core.md`.
+  a status; each way C spells a place, reaches it, spells its type or
+  produces its value), each a bad function that must report the expected
+  error and an ok function that must be clean. 39 have Rust twins, which
+  `make matrix` compiles with `rustc` to check the verdict is Rust's.
+  Known wrong cells (15 known gaps: globals and array elements; 8 cells
+  with known false positives: a pointer kept in a table or struct field)
+  carry a reason and flip like the gap markers. See `docs/core.md`.
 
 Every lendle run in the tests is capped at 1500 MB of address space
 (`TEST_MEM_MB`) and 120 seconds, so a runaway analysis fails its test
 instead of taking the machine down.
 
-Current result: **399 passed, 0 failed** (6 demos with 30 bug variants, 45
+Current result: **567 passed, 0 failed** (6 demos with 30 bug variants, 46
 unit-test files, 2 of them also built without lendle, 7 self-check files
-plus the unsafe-block budget, 128 gap cases (131 runs) with 31 known gaps
-and 6 known false positives left, and 147 matrix cells with 9 known gaps).
+plus the unsafe-block budget, 150 gap cases (153 runs) with 32 known gaps
+and 8 known false positives left, and 292 matrix cells with 15 known gaps
+and 8 with known false positives).
 The runner also fails a test whose lendle run runs out of memory, crashes
 or times out.
 
@@ -1543,17 +1547,78 @@ struct's fields), all fixed before landing. After: cgull 0 diagnostics,
 0 diagnostics, 15 unsafe sites, 15/16 caught. `make bench` is within
 noise of ee8b6a2. `p05` (region loop 750) went from over 120 s to 2.6 s.
 
+### Fail closed (round 4)
+
+The fourth review against Rust (22 cases, `tests/gaps/README.md`) found
+that single funnels failed open: a place lendle couldn't name (a call's
+result, `c ? &a : &b`, an alias of an alias), a type it couldn't read
+(`__auto_type`, `typeof`, `_Atomic`), a status it couldn't evaluate
+(`ok_if(NULL)`) or a function pointer it couldn't identify was skipped
+without a word. The fix is a principle (`docs/core.md`, "Fail closed"):
+
+* **What lendle can't name is an error**, with a stable tag:
+  `[untracked-place]`, `[untracked-effect]`, `[untracked-type]`,
+  `[untracked-fnptr]`, `[annotation-arg]`, `[repointed-param]` (a
+  parameter with an exit obligation that the body points elsewhere) and
+  `[nesting-depth]`. `tests/unit/fail_closed.c` has one of each.
+* **What it can name, it names the same way however it is spelled**:
+  `(x)`, `*&x`, `(&x)->f`, `(&x)[0]`, `&*p`, exact alias chains
+  (`p = &v; q = p; q->s` is `v.s`), every function pointer conversion,
+  an argument by array decay, and value sources (an assignment as a
+  value or a null test, a statement expression, `alloca`, a `cleanup`
+  attribute).
+* **False positives** fixed on the way: a status local joined at a
+  cleanup label (`rc = -1; ... out: return rc;`) is checked per outcome
+  through a pseudo site for the function's own test (`f18`); correct
+  uses of arrays of owners are accepted (`f19`, their elements are
+  untracked, as listed below); an arena may be kept in a local or a
+  local context struct (`f21`); `if (!(p = malloc(n)))` and statement
+  expressions (`f17`, `f20`).
+* **The matrix** grew from 147 to 292 cells (29 to 39 Rust twins, all
+  agreeing with rustc) with generic dimensions: place spelling, how a
+  place is reached, type spelling and value source, and rows for
+  function pointer contracts, re-pointed parameters, `cleanup`, status
+  spellings, the arena rule and arrays of owners. 15 cells are known
+  gaps (6 globals, 9 array elements). It found one new limit: a pointer
+  kept in a table or a struct field isn't followed as an alias, which 8
+  cells carry as known false positives.
+* **Perf**: `p06` (6000 redeclarations of one function) took over 120 s
+  because the contract was merged per declaration; merging once per
+  canonical declaration makes it 1.5 s.
+
+Round 4: 19 of 22 fixed. Open, with markers and reasons in the files:
+`h60` (h), a drop through a pointer kept in a table (the alias limit
+above); `h67`'s caller side (an owner passed in `...` is only lent as
+far as the caller knows); and `h64` (d), a follow-on leak after a refused
+free (a known false positive). Fail closed cost nothing on the trials:
+none of the new tags fired. cgull: 0 diagnostics, 7 unsafe sites, 14/15
+planted bugs caught, its tests 90/90. The curl slice: 0 diagnostics, 15
+unsafe sites, 15/16 caught. `make bench` is within noise of 5c75a76, and
+an ASan build is clean over the tests.
+
 ## What is not checked (honest limitations)
 
 * **Intraprocedural only.** Callees are trusted to honour their
   signatures. Functions in system headers, `unsafe` functions and
   `unsafe(file)` files aren't checked at all, and a trusted callee is
   assumed not to keep the pointers it is given.
+* **Refused, not skipped.** What lendle can't name (an owner freed
+  through storage a call returned, `c ? &a : &b`, a type spelling it
+  can't read, a function pointer whose function it can't tell) is an
+  error with a tag (`[untracked-place]`, `[untracked-effect]`,
+  `[untracked-type]`, `[untracked-fnptr]`, `[annotation-arg]`,
+  `[repointed-param]`, `[nesting-depth]`; `docs/core.md`, "Fail closed"),
+  never a silently skipped check. Rewriting it as a plain place, or
+  `unsafe`, is the way out.
 * **One pointer level.** Ownership is tracked for the outermost pointer of
   each place. `char *own *own` (an array of owned strings) isn't tracked
   per element.
 * **Index-insensitive.** `a[i]` and `a[j]` are the same place, so borrowing
-  one element borrows the whole array.
+  one element borrows the whole array. The element of a one-element array
+  (`typedef struct sb sb_t[1]`) is tracked like a field. The elements of
+  a larger array of owners (or of structs holding owners) have no
+  ownership state: correct code is accepted (`f19`) and mistakes with
+  them go unseen (`k05`, the matrix's element cells).
 * **One loan set per variable for struct contents.** Fields are merged;
   only parameter loans are filtered by the field's lifetime. That can give
   false positives with several lifetimes on one struct inside one function.
@@ -1649,6 +1714,12 @@ noise of ee8b6a2. `p05` (region loop 750) went from over 120 s to 2.6 s.
     out-parameter before setting it isn't caught, `on_ok`/`on_err` refine
     the loans only for `*uninit` ones, and converting a function to a
     function pointer doesn't compare pointee lifetimes.
+  * From round 4: a pointer kept in a table or a struct field isn't
+    followed as an alias (`h60` (h)), so a drop through it is seen only
+    at the scope end, and correct code through it looks like a leak (the
+    matrix's `reach_table` / `reach_holder` cells, known false
+    positives). An owner passed in `...` is only lent as far as the
+    caller knows (`h67`).
   * A nested call in the *condition* of a `?:` argument (`f(view(b),
     bump(b) ? 1 : 0)`) isn't seen as a later argument of `f`.
   * Writes through a pointer read out of an unannotated slot use every
