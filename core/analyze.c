@@ -4871,6 +4871,15 @@ lifetimes(r) static int32_t ret_outcome(struct LT(fa, r) *F, const struct LT(sta
     return self_outcome(F, LENDLE_REL_EQ, 0);
   if (iset_size(v.status) == 1 && is_konst(v.status->v[0]))
     return self_outcome(F, LENDLE_REL_EQ, konst_val(v.status->v[0]));
+  // a pointer known not to be NULL: a string literal, &x, an array
+  if (F->self->ret.is_ptr) {
+    int32_t x = a;
+    while (x >= 0 && (F->nodes[x].kind == LENDLE_N_ICAST || F->nodes[x].kind == LENDLE_N_ECAST ||
+                      F->nodes[x].kind == LENDLE_N_FULL))
+      x = F->nodes[x].a;
+    if ((x >= 0 && F->nodes[x].kind == LENDLE_N_STRING) || (v.has_addr && !v.derived))
+      return self_outcome(F, LENDLE_REL_NE, 0);
+  }
   // (a flag holds a test of a status, not the status: f12)
   int32_t r = a;
   while (r >= 0 && (F->nodes[r].kind == LENDLE_N_ICAST || F->nodes[r].kind == LENDLE_N_FULL))

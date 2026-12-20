@@ -623,6 +623,9 @@ lifetimes(r) static void check_decl(const struct LT(tuctx, r) *T, struct diags *
         diag_note(D, d->sig_loc, LENDLE_N_Info, 1, "the definition, whose annotations calls in this file are checked against, is here", NULL);
     } else if (d->attr_mismatch || redecl_differs(T, d, false))
       diag_error(D, d->loc, LENDLE_D_RedeclMismatch, 1, tu->strs[d->name], NULL);
+    if (d->bad_ann_arg)
+      diag_error(D, d->loc, LENDLE_D_AnnArg, 2, d->bad_ann_arg == 1 ? "ok_if" : "ok_unless",
+                 tu->strs[d->name]);
     // on_ok / on_err need an effect to make conditional, and a result
     // that says what success is
     bool any_when = false, any_ptr = false;
@@ -781,8 +784,14 @@ int lendle_check(const struct lendle_tu *tu, const struct lendle_options *opts) 
   double t0 = prof_now();
   for (uint32_t i = 0; i < tu->ndecls; i++)
     check_decl(&T, D, &tu->decls[i]);
-  for (uint32_t i = 0; i + 2 < tu->fnconv.n; i += 3)
+  for (uint32_t i = 0; i + 2 < tu->fnconv.n; i += 3) {
+    // a function pointer value whose type lendle can't read (fail closed)
+    if (tu->fnconv.v[i + 1] < 0) {
+      diag_error(D, (lendle_loc)tu->fnconv.v[i], LENDLE_D_UntrackedFnConv, 1, "this value", NULL);
+      continue;
+    }
     check_fnconv(A, &T, D, (lendle_loc)tu->fnconv.v[i], tu->fnconv.v[i + 1], tu->fnconv.v[i + 2]);
+  }
   prof_add(P_DECLS, prof_now() - t0);
 
   for (uint32_t i = 0; i < tu->nfns; i++) {

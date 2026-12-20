@@ -32,10 +32,10 @@ static void right(const char *in) {
   const char *err = parse(in, &v);
   if (err) {
     puts(err);
-    return; // known-fp: 'v' leaks
+    return;
   }
-  puts(v); // known-fp: use of uninitialized owned pointer 'v'
-  free(v); // known-fp: use of uninitialized owned pointer 'v'
+  puts(v);
+  free(v);
 }
 
 // wrong: accepted
@@ -43,23 +43,23 @@ static void wrong(const char *in) {
   char *own v;
   const char *err = parse(in, &v);
   if (err) {
-    puts(v); // v was never set // known-gap: use of uninitialized owned pointer 'v'
-    free(v);
+    puts(v); // v was never set // expect-error: use of uninitialized owned pointer 'v'
+    free(v); // expect-error: use of uninitialized owned pointer 'v'
     return;
   }
-} // ...and on success v leaks // known-gap: 'v' leaks
+} // ...and on success v leaks // expect-error: 'v' leaks
 
 // a wrong body: success without setting *out
 ok_if(NULL) const char *ref(static) parse_lazy(const char *in, char *own *uninit on_ok out) {
   (void)in;
   (void)out;
-  return NULL; // known-gap: '*out' is not initialized before returning
+  return NULL; // expect-error: '*out' is not initialized before returning
 }
 
 // the same contract spelled with nullptr is understood...
 ok_if(nullptr) const char *ref(static) parse_np(const char *in, char *own *uninit on_ok out) {
   if (!*in)
-    return "empty input"; // ...except that a string literal isn't known to be non-NULL // known-fp: '*out' is not initialized before returning
+    return "empty input"; // ...except that a string literal isn't known to be non-NULL
   *out = strdup(in);
   return nullptr;
 }
@@ -87,7 +87,7 @@ int main(int argc, char **argv) {
 
 ok_if(NULL) const char *ref(static) parse(const char *in, char *own *uninit on_ok out) {
   if (!*in)
-    return "empty input"; // known-fp: '*out' is not initialized before returning
+    return "empty input";
   *out = strdup(in);
-  return NULL; // known-fp: '*out' holds an owned pointer on a return that fails
+  return NULL;
 }

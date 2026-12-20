@@ -49,7 +49,7 @@ static void plain(struct sb *b) {
 
 // (a) a conditional
 static void conditional(int c) {
-  visit_fn f = c ? sb_touch : sb_destroy; // known-gap: 'sb_destroy' doesn't match the function pointer type
+  visit_fn f = c ? sb_touch : sb_destroy; // expect-error: 'sb_destroy' doesn't match the function pointer type
   struct sb *own b = sb_new("a");
   if (!b)
     return;
@@ -59,7 +59,7 @@ static void conditional(int c) {
 
 // (b) pointer to pointer
 static void pointer_to_pointer(const struct ops *o) {
-  visit_fn f = o->destroy; // known-gap: doesn't match the function pointer type
+  visit_fn f = o->destroy; // expect-error: doesn't match the function pointer type
   struct sb *own b = sb_new("b");
   if (!b)
     return;
@@ -69,9 +69,9 @@ static void pointer_to_pointer(const struct ops *o) {
 
 // (c) other spellings of the function
 static void spelled(int which) {
-  visit_fn f = *sb_destroy; // known-gap: 'sb_destroy' doesn't match the function pointer type
+  visit_fn f = *sb_destroy; // expect-error: 'sb_destroy' doesn't match the function pointer type
   if (which)
-    f = ({ sb_destroy; }); // known-gap: 'sb_destroy' doesn't match the function pointer type
+    f = ({ sb_destroy; }); // expect-error: 'sb_destroy' doesn't match the function pointer type
   struct sb *own b = sb_new("c");
   if (!b)
     return;
@@ -82,7 +82,7 @@ static void spelled(int which) {
 // (d) a function-typed parameter: the call must move b
 static void apply(struct sb *own b, void fn(struct sb *own x)) {
   fn(b);
-  sb_destroy(b); // double free // known-gap: use of moved value 'b'
+  sb_destroy(b); // double free // expect-error: use of moved value 'b'
 }
 
 // (e) typeof and auto
@@ -97,7 +97,7 @@ static void deduced(int which) {
     auto g = sb_destroy;
     g(b);
   }
-  sb_destroy(b); // double free // known-gap: use of moved value 'b'
+  sb_destroy(b); // double free // expect-error: use of moved value 'b'
 }
 
 int main(int argc, char **argv) {

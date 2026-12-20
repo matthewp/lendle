@@ -131,6 +131,7 @@ struct lendle_decl {
                       // whose signature calls use (0 if this one or none)
   bool attr_mismatch; // FUNC: its ok_if/ok_unless or allocator attribute
                       // isn't the contract's (an earlier declaration's)
+  uint8_t bad_ann_arg; // FUNC: 1 / 2 if its ok_if / ok_unless argument can't be evaluated
   struct lendle_list lts; // FUNC: declared lifetimes
   const struct lendle_param *ref(static) params; // FUNC
   uint32_t nparams;

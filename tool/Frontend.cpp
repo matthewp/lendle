@@ -615,6 +615,7 @@ struct TUBuilder {
     uint8_t ok_rel = LENDLE_REL_NONE;
     int64_t ok_k = 0;
     uint8_t alloc = LENDLE_ALLOC_NONE;
+    int bad_arg = 0; // an ok_if (1) / ok_unless (2) whose argument can't be evaluated
   };
   DeclAttrs ownAttrs(const FunctionDecl *R) {
     DeclAttrs d;
@@ -622,12 +623,21 @@ struct TUBuilder {
       llvm::StringRef nm = A->getAnnotation();
       if ((nm == "lendle.ok_if" || nm == "lendle.ok_unless") && A->args_size()) {
         const Expr *K = *A->args_begin();
+        // clang keeps the argument as a ConstantExpr: NULL is (void *)0
+        // inside one, which isNullPointerConstant doesn't look through (h70)
+        const Expr *KS = K->IgnoreParens();
+        if (auto *CE = dyn_cast<ConstantExpr>(KS))
+          KS = CE->getSubExpr()->IgnoreParens();
         int64_t k = 0;
         Expr::EvalResult ER;
         if (K->EvaluateAsInt(ER, C))
           k = ER.Val.getInt().getExtValue();
-        else if (!K->isNullPointerConstant(C, Expr::NPC_ValueDependentIsNotNull))
+        else if (!KS->isNullPointerConstant(C, Expr::NPC_ValueDependentIsNotNull) &&
+                 !K->isNullPointerConstant(C, Expr::NPC_ValueDependentIsNotNull)) {
+          // fail closed: a status lendle can't read is an error, not none
+          d.bad_arg = nm == "lendle.ok_if" ? 1 : 2;
           continue;
+        }
         d.ok_rel = nm == "lendle.ok_if" ? LENDLE_REL_EQ : LENDLE_REL_NE;
         d.ok_k = k;
         // a bool result: true is anything but 0
@@ -736,6 +746,19 @@ struct TUBuilder {
         Q = ET->getNamedType();
       } else if (auto *MQ = dyn_cast<MacroQualifiedType>(ty)) {
         Q = MQ->getUnderlyingType();
+      } else if (auto *AdT = dyn_cast<AdjustedType>(ty)) {
+        // a function-typed parameter: the pointer it decays to
+        Q = AdT->getAdjustedType();
+      } else if (auto *TO = dyn_cast<TypeOfType>(ty)) {
+        Q = TO->getUnmodifiedType();
+      } else if (auto *TE = dyn_cast<TypeOfExprType>(ty)) {
+        Q = TE->getUnderlyingExpr()->getType();
+      } else if (auto *DT = dyn_cast<DeducedType>(ty)) {
+        if (DT->getDeducedType().isNull())
+          break;
+        Q = DT->getDeducedType();
+      } else if (auto *AtT = dyn_cast<AtomicType>(ty)) {
+        Q = AtT->getValueType();
       } else if (auto *PT = dyn_cast<PointerType>(ty)) {
         if (sawPtr)
           break;
@@ -1810,27 +1833,65 @@ public:
       C.getDiagnostics().Report(CE->getBeginLoc(), enumRetId)
           << FD->getName() << ET->getDecl()->getName() << (konst ? 0 : 1);
     };
+    // Every function value converted to a function pointer type is
+    // compared with it: a function named in any spelling (f, &f, *f, (f),
+    // c ? f : g, ({ f; }), a cast of it), and otherwise the value's own
+    // function pointer type (o->destroy, a call's result, an element).
+    // One lendle can't read either way is an error (b12).
     vis.onConv = [&](const Expr *E, QualType Dst) {
-      const Expr *X = E->IgnoreParenImpCasts();
-      if (auto *UO = dyn_cast<UnaryOperator>(X); UO && UO->getOpcode() == UO_AddrOf)
-        X = UO->getSubExpr()->IgnoreParenImpCasts();
-      auto *DR = dyn_cast<DeclRefExpr>(X);
-      auto *FD = DR ? dyn_cast<FunctionDecl>(DR->getDecl()) : nullptr;
-      if (!FD)
+      if (!Dst->isFunctionPointerType() && !Dst->isFunctionType())
         return;
-      SourceLocation L = X->getBeginLoc();
-      if (!isChecked(L) || (vis.curFn && T.markedUnsafe(vis.curFn)))
+      SourceLocation L0 = E->getBeginLoc();
+      if (!isChecked(L0) || (vis.curFn && T.markedUnsafe(vis.curFn)))
         return;
       lendle_id dst = T.fnTypeSigId(Dst);
       if (dst < 0)
         return;
-      lendle_id src = T.sigId(FD);
-      lendle_id l = (lendle_id)T.loc(L);
-      if (!T.fnconvSeen.insert({l, src, dst}).second)
-        return;
-      T.fnconv.push_back(l);
-      T.fnconv.push_back(src);
-      T.fnconv.push_back(dst);
+      auto add = [&](SourceLocation L, lendle_id src) {
+        lendle_id l = (lendle_id)T.loc(L);
+        if (src == dst || !T.fnconvSeen.insert({l, src, dst}).second)
+          return;
+        T.fnconv.push_back(l);
+        T.fnconv.push_back(src);
+        T.fnconv.push_back(dst);
+      };
+      std::function<void(const Expr *, int)> walk = [&](const Expr *X, int depth) {
+        if (!X || depth > 64)
+          return;
+        X = X->IgnoreParenImpCasts();
+        if (auto *UO = dyn_cast<UnaryOperator>(X);
+            UO && (UO->getOpcode() == UO_AddrOf || UO->getOpcode() == UO_Deref) &&
+            UO->getSubExpr()->IgnoreParenImpCasts()->getType()->isFunctionType())
+          return walk(UO->getSubExpr(), depth + 1);
+        if (auto *DR = dyn_cast<DeclRefExpr>(X))
+          if (auto *FD = dyn_cast<FunctionDecl>(DR->getDecl()))
+            return add(X->getBeginLoc(), T.sigId(FD));
+        if (auto *CO = dyn_cast<AbstractConditionalOperator>(X)) {
+          if (auto *BCO = dyn_cast<BinaryConditionalOperator>(CO))
+            walk(BCO->getCommon(), depth + 1);
+          else
+            walk(CO->getTrueExpr(), depth + 1);
+          return walk(CO->getFalseExpr(), depth + 1);
+        }
+        if (auto *BO = dyn_cast<BinaryOperator>(X); BO && BO->getOpcode() == BO_Comma)
+          return walk(BO->getRHS(), depth + 1);
+        if (auto *SE = dyn_cast<StmtExpr>(X)) {
+          const CompoundStmt *CS = SE->getSubStmt();
+          if (CS && !CS->body_empty())
+            if (auto *Last = dyn_cast<Expr>(CS->body_back()))
+              return walk(Last, depth + 1);
+        }
+        if (auto *CE = dyn_cast<CStyleCastExpr>(X);
+            CE && CE->getSubExpr()->IgnoreParenImpCasts()->getType()->isFunctionType())
+          return walk(CE->getSubExpr(), depth + 1);
+        // a function pointer value: its own type says what it is
+        QualType ST = X->getType();
+        if (!ST->isFunctionPointerType() && !ST->isFunctionType())
+          return; // NULL, an integer: nothing to compare
+        lendle_id src = T.fnTypeSigId(ST);
+        add(X->getBeginLoc(), src); // -1: lendle can't read it (fail closed)
+      };
+      walk(E, 0);
     };
 
     std::vector<const FunctionDecl *> fns;
@@ -1860,6 +1921,7 @@ public:
             d.sig_loc = T.loc(B->getLocation());
         }
         d.attr_mismatch = T.contractMismatch(F);
+        d.bad_ann_arg = (uint8_t)T.ownAttrs(F).bad_arg;
         d.rec = -1;
         d.is_main = F->isMain();
         d.lts = T.strList(declLifetimes(F));
