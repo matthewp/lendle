@@ -32,6 +32,16 @@ typedef uint32_t lendle_loc; // location id, 0 for none
 // Pointer kind of one pointer level.
 enum lendle_pk { LENDLE_PK_NONE, LENDLE_PK_OWN, LENDLE_PK_REF, LENDLE_PK_MUT };
 
+// Status-correlated effects: a relation between a value and a constant
+// (`ret == K`, the true edge of `if (rc != 0)`, ...).
+enum lendle_rel { LENDLE_REL_NONE, LENDLE_REL_EQ, LENDLE_REL_NE, LENDLE_REL_LT, LENDLE_REL_LE,
+                  LENDLE_REL_GT, LENDLE_REL_GE };
+// When a parameter's effect happens (on_ok / on_err).
+enum lendle_when { LENDLE_WHEN_ALWAYS, LENDLE_WHEN_OK, LENDLE_WHEN_ERR };
+// Allocator wrappers (alloc_like, ...).
+enum lendle_alloc { LENDLE_ALLOC_NONE, LENDLE_ALLOC_ALLOC, LENDLE_ALLOC_ZALLOC,
+                    LENDLE_ALLOC_REALLOC, LENDLE_ALLOC_DEALLOC };
+
 // A list of indices (string ids, type ids, node ids, ...).
 struct lendle_list {
   const lendle_id *ref(static) v;
@@ -47,6 +57,8 @@ struct lendle_type {
   bool is_void;       // void itself (what a void * points to)
   bool is_uninit;     // uninit pointer: the owned fields it reaches aren't set yet
   bool is_drop;       // drop pointer: the callee releases the owned fields it reaches
+  bool is_clear;      // clear pointer: ...and leaves them null (the struct stays usable)
+  uint8_t when;       // enum lendle_when: on_ok / on_err
   uint8_t kind;       // enum lendle_pk of the outermost pointer
   uint8_t inner_kind; // second level (T *own *own)
   lendle_id lt;           // its lifetime name (string), -1 if none
@@ -87,6 +99,11 @@ struct lendle_sig {
   bool unsafe_file; // a file marked #pragma lendle unsafe(file): trusted
   bool unsafe_fn;   // marked unsafe: trusted, body not checked
   bool is_main;     // main: its parameters stay unannotated
+  // ok_if(K) / ok_unless(K): the call succeeds when its result is EQ / NE
+  // ok_k (a bool result's are normalized to NE/EQ 0); REL_NONE if unsaid
+  uint8_t ok_rel;
+  uint8_t alloc;    // enum lendle_alloc
+  int64_t ok_k;
 };
 
 struct lendle_param {
@@ -120,6 +137,7 @@ struct lendle_var {
   lendle_loc loc;
   lendle_id param; // parameter index, -1 if not a parameter
   bool local;  // local storage (params and automatic variables)
+  bool addr_taken; // &v appears somewhere (its value may change behind its back)
 };
 
 enum lendle_node_kind {
@@ -158,6 +176,7 @@ enum lendle_node_flag {
   LENDLE_F_ASSIGN_LHS = 8, // VAR: the left side of a plain assignment
   LENDLE_F_DEREF_BASE = 16, // only used as the base of *p, p->f or p[i]
   LENDLE_F_DISCARDED = 32, // CALL: the result is thrown away
+  LENDLE_F_ICONST = 64,    // an integer constant expression: its value is ival
 };
 
 struct lendle_node {
@@ -172,6 +191,7 @@ struct lendle_node {
   lendle_id sig;
   lendle_id free_sig; // ICAST LTOR: signature of the call it is an argument of
   struct lendle_list list;
+  int64_t ival; // LENDLE_F_ICONST: the value
 };
 
 enum lendle_elem_kind { LENDLE_E_STMT, LENDLE_E_END };
@@ -198,6 +218,17 @@ struct lendle_block {
   // null_node is the pointer, null when the condition is null_when_true.
   lendle_id null_node;
   bool null_when_true;
+  // The branch condition compares a value with a constant: on the first
+  // successor (the true edge), cond_node REL cond_k holds; on the second,
+  // its negation. cond_node is a variable or a call (a status). For a
+  // switch, cond_rel is REL_NONE and case_kind[k] says what successor k is
+  // (0: unknown, 1: case case_k[k], 2: default, after the cases case_k[]
+  // of kind 1).
+  lendle_id cond_node;
+  uint8_t cond_rel;
+  int64_t cond_k;
+  const int64_t *ref(static) case_k;
+  const uint8_t *ref(static) case_kind;
 };
 
 struct lendle_fn {
@@ -243,7 +274,8 @@ enum lendle_diag_kind {
   LENDLE_D_LeakParam, LENDLE_D_Overwrite, LENDLE_D_FreeLeaksField, LENDLE_D_MovePartial,
   LENDLE_D_BorrowPartial, LENDLE_D_OwnArith,
   LENDLE_D_MoveOutOfRef, LENDLE_D_MovedOutOfBorrow, LENDLE_D_MovedOutOfBorrowLocal,
-  LENDLE_D_UninitAtReturn, LENDLE_D_DropAtReturn, LENDLE_D_InitLeaks, LENDLE_D_FnPtrMismatch,
+  LENDLE_D_UninitAtReturn, LENDLE_D_DropAtReturn, LENDLE_D_ClearAtReturn, LENDLE_D_ClearNotNull,
+  LENDLE_D_StatusKept, LENDLE_D_StatusNotTaken, LENDLE_D_InitLeaks, LENDLE_D_FnPtrMismatch,
   LENDLE_D_OwnFromBorrow, LENDLE_D_OwnFromRaw, LENDLE_D_OwnFromUnannotated, LENDLE_D_OwnerAsPlainPP,
   LENDLE_D_OwnTempDiscarded, LENDLE_D_OwnTempBorrowed, LENDLE_D_VoidOwnFields,
   // borrows
@@ -260,6 +292,7 @@ enum lendle_diag_kind {
   // declarations
   LENDLE_D_NeedAnn, LENDLE_D_UndeclaredLt, LENDLE_D_ElideFail, LENDLE_D_ElideNoInput,
   LENDLE_D_ElideSeveral, LENDLE_D_ReturnOwnNeedsOwn, LENDLE_D_FieldLtArgs, LENDLE_D_RedeclMismatch,
+  LENDLE_D_StatusNoPred, LENDLE_D_StatusNoEffect, LENDLE_D_AllocNoParam,
   // limits
   LENDLE_D_GaveUp,
   // notes

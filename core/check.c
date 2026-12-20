@@ -136,6 +136,8 @@ lifetimes(r) struct ann ann_of(const struct LT(tuctx, r) *T, lendle_id type) {
   a.args = t->args;
   a.is_uninit = t->is_uninit;
   a.is_drop = t->is_drop;
+  a.is_clear = t->is_clear;
+  a.when = t->when;
   return a;
 }
 
@@ -198,6 +200,10 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
   s->elision_failed = false;
   s->ret_inferred = false;
   s->ret_fail = RET_OK;
+  s->take = -1;
+  s->status = false;
+  s->ok_rel = b->ok_rel;
+  s->ok_k = b->ok_k;
   s->ret = ann_of(T, b->ret);
   s->np = b->params.n;
   s->params = arena_alloc(A, (b->params.n + 1) * sizeof(struct ann));
@@ -221,6 +227,8 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
       s->builtin = B_ZALLOC;
     else if (name_is(tu, n, "memset"))
       s->builtin = B_MEMSET;
+    else if (name_is(tu, n, "memmove"))
+      s->builtin = B_MEMMOVE;
     else if (name_is(tu, n, "strdup") || name_is(tu, n, "strndup") || name_is(tu, n, "fopen") ||
              name_is(tu, n, "fdopen") || name_is(tu, n, "tmpfile") ||
              name_is(tu, n, "open_memstream"))
@@ -270,13 +278,44 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
     if (s->builtin == B_ALLOC || s->builtin == B_ZALLOC || s->builtin == B_OWNRET ||
         s->builtin == B_REALLOC)
       s->ret.kind = LENDLE_PK_OWN;
-    if ((s->builtin == B_FREE || s->builtin == B_REALLOC) && s->np > 0)
+    if ((s->builtin == B_FREE || s->builtin == B_REALLOC) && s->np > 0) {
       s->params[0].kind = LENDLE_PK_OWN;
+      s->take = 0;
+    }
     // *lineptr (*strp, *memptr) is an owned pointer the callee may free,
     // replace or allocate: as if declared char *own *lineptr
     if (s->builtin == B_OUTOWN && s->np > 0)
       s->params[0].inner_kind = LENDLE_PK_OWN;
   }
+
+  // Allocator wrappers (alloc_like, ...): the libc behaviour of their
+  // kind. The pointer they take is the first owned parameter, else the
+  // first pointer parameter; any other parameter is only lent for the call
+  // (curl_dbg_malloc(n, __LINE__, __FILE__)), and an own result borrows
+  // nothing.
+  if (b->alloc != LENDLE_ALLOC_NONE) {
+    static const uint8_t kinds[] = {B_NONE, B_ALLOC, B_ZALLOC, B_REALLOC, B_FREE};
+    s->builtin = kinds[b->alloc];
+    if (s->builtin == B_FREE || s->builtin == B_REALLOC) {
+      for (uint32_t i = 0; i < s->np && s->take < 0; i++)
+        if (ann_own(&s->params[i]))
+          s->take = (int32_t)i;
+      for (uint32_t i = 0; i < s->np && s->take < 0; i++)
+        if (s->params[i].is_ptr && !s->params[i].fn_ptr)
+          s->take = (int32_t)i;
+      if (s->take >= 0)
+        s->params[s->take].kind = LENDLE_PK_OWN;
+      else
+        s->builtin = B_NONE; // (an error at the declaration)
+    }
+    if (s->builtin != B_FREE && s->builtin != B_NONE && s->ret.is_ptr)
+      s->ret.kind = LENDLE_PK_OWN;
+  }
+  // realloc fails without taking its pointer: the old block is still the
+  // caller's when the result is NULL (Rust's realloc returns Err and
+  // leaves the allocation alone)
+  if (s->builtin == B_REALLOC && s->take >= 0)
+    s->params[s->take].when = LENDLE_WHEN_OK;
 
   // Defaults for checked code: an unannotated pointer parameter is a
   // borrow with a fresh lifetime, shared if it points to const and mutable
@@ -348,6 +387,24 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
   s->rargs.v = rargs;
   s->rargs.n = s->ret.args.n;
   s->elision_failed = failed;
+
+  // Status-correlated effects: what success is. A pointer result succeeds
+  // when it isn't NULL, unless ok_if/ok_unless says otherwise; anything
+  // else must say (an error at the declaration, and the effects happen
+  // always).
+  for (uint32_t i = 0; i < s->np; i++)
+    if (s->params[i].when != LENDLE_WHEN_ALWAYS)
+      s->status = true;
+  if (s->status && s->ok_rel == LENDLE_REL_NONE) {
+    if (s->ret.is_ptr) {
+      s->ok_rel = LENDLE_REL_NE;
+      s->ok_k = 0;
+    } else {
+      s->status = false;
+      for (uint32_t i = 0; i < s->np; i++)
+        s->params[i].when = LENDLE_WHEN_ALWAYS;
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -386,7 +443,7 @@ lifetimes(r) static bool ann_differs(const struct LT(tuctx, r) *T, lendle_id x, 
   if (a.is_ptr != b.is_ptr || a.fn_ptr)
     return false;
   if (a.kind != b.kind || a.inner_kind != b.inner_kind || a.is_uninit != b.is_uninit ||
-      a.is_drop != b.is_drop)
+      a.is_drop != b.is_drop || a.is_clear != b.is_clear || a.when != b.when)
     return true;
   return ann_borrow(&a) && a.lt != b.lt;
 }
@@ -419,6 +476,26 @@ lifetimes(r) static void check_decl(const struct LT(tuctx, r) *T, struct diags *
     if (d->sig_loc && redecl_differs(T, d))
       if (diag_error(D, d->loc, LENDLE_D_RedeclMismatch, 1, tu->strs[d->name], NULL))
         diag_note(D, d->sig_loc, LENDLE_N_Info, 1, "the definition, whose annotations calls in this file are checked against, is here", NULL);
+    // on_ok / on_err need an effect to make conditional, and a result
+    // that says what success is
+    bool any_when = false, any_ptr = false;
+    for (uint32_t i = 0; i < d->nparams; i++) {
+      struct ann a = ann_of(T, d->params[i].type);
+      if (a.is_ptr && !a.fn_ptr)
+        any_ptr = true;
+      if (a.when == LENDLE_WHEN_ALWAYS)
+        continue;
+      any_when = true;
+      if (!(a.is_ptr && (a.kind == LENDLE_PK_OWN || a.is_uninit || a.is_drop || a.is_clear)))
+        diag_error(D, d->params[i].loc, LENDLE_D_StatusNoEffect, 2, tu->strs[d->params[i].name],
+                   tu->strs[d->name]);
+    }
+    const struct lendle_sig *bs = &tu->sigs[d->sig];
+    if (any_when && bs->ok_rel == LENDLE_REL_NONE && !ann_of(T, d->type).is_ptr)
+      diag_error(D, d->loc, LENDLE_D_StatusNoPred, 1, tu->strs[d->name], NULL);
+    if ((bs->alloc == LENDLE_ALLOC_REALLOC || bs->alloc == LENDLE_ALLOC_DEALLOC) && !any_ptr)
+      diag_error(D, d->loc, LENDLE_D_AllocNoParam, 2, tu->strs[d->name],
+                 bs->alloc == LENDLE_ALLOC_REALLOC ? "realloc_like" : "dealloc_like");
     if (s->elision_failed)
       diag_error(D, d->loc, LENDLE_D_ElideFail, 1, tu->strs[d->name], NULL);
     if (s->ret_fail == RET_NO_INPUT)
@@ -480,12 +557,13 @@ lifetimes(r) static void check_fnconv(const struct arena *ref(r) A,
       snprintf(msg, 200, "parameter %u points to %s in the function but not in the pointer type",
                i + 1, a.inner_kind == LENDLE_PK_OWN ? "an owned pointer" : "a borrowed pointer");
     // drop and uninit change what the caller's struct holds afterwards
-    else if (a.is_drop != b.is_drop || a.is_uninit != b.is_uninit) {
-      const char *what = a.is_drop != b.is_drop ? "a drop" : "an uninit";
-      bool in_fn = a.is_drop != b.is_drop ? a.is_drop : a.is_uninit;
+    else if (a.is_drop != b.is_drop || a.is_uninit != b.is_uninit || a.is_clear != b.is_clear) {
+      const char *what = a.is_drop != b.is_drop ? "a drop" : a.is_clear != b.is_clear ? "a clear" : "an uninit";
+      bool in_fn = a.is_drop != b.is_drop ? a.is_drop : a.is_clear != b.is_clear ? a.is_clear : a.is_uninit;
       snprintf(msg, 200, "parameter %u is %s parameter in the %s but not in the %s", i + 1, what,
                in_fn ? "function" : "pointer type", in_fn ? "pointer type" : "function");
-    }
+    } else if (a.when != b.when)
+      snprintf(msg, 200, "parameter %u's effect depends on success (on_ok/on_err) differently in the function and the pointer type", i + 1);
   }
   struct ann a = f->ret, b = t->ret;
   if (!msg[0] && a.is_ptr && b.is_ptr && !a.fn_ptr && !b.fn_ptr && a.kind != LENDLE_PK_NONE &&

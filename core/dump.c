@@ -13,6 +13,7 @@ static const char *ref(static) const binop_names[] = {"other", "=", "op=", ",", 
 static const char *ref(static) const cast_names[] = {
     "other", "ltor", "decay", "null", "func", "noop", "lbitcast", "bitcast", "ptrtoint", "ptrtobool"};
 static const char *ref(static) const pk_names[] = {"", "own", "ref", "mut"};
+static const char *ref(static) const rel_names[] = {"?", "==", "!=", "<", "<=", ">", ">="};
 
 static const char *ref(static) str(const struct lendle_tu *tu, lendle_id s) {
   return s >= 0 && (uint32_t)s < tu->nstrs ? tu->strs[s] : "";
@@ -46,6 +47,10 @@ static void print_type(const struct lendle_tu *tu, lendle_id t) {
       printf(" const");
     if (ty->fn_ptr)
       printf(" fn");
+    if (ty->is_clear)
+      printf(" clear");
+    if (ty->when)
+      printf(" %s", ty->when == LENDLE_WHEN_OK ? "on_ok" : "on_err");
   }
   if (ty->rec >= 0)
     printf(" struct %s", str(tu, tu->records[ty->rec].name));
@@ -121,6 +126,8 @@ static void print_node(const struct lendle_tu *tu, const struct lendle_fn *fn, l
     printf(" deref-base");
   if (n->flags & LENDLE_F_DISCARDED)
     printf(" discarded");
+  if (n->flags & LENDLE_F_ICONST)
+    printf(" =%lld", (long long)n->ival);
   if (n->type >= 0) {
     printf("  : ");
     print_type(tu, n->type);
@@ -135,8 +142,8 @@ static void print_fn(const struct lendle_tu *tu, const struct lendle_fn *fn) {
   printf("  entry B%d exit B%d\n", fn->entry, fn->exit);
   for (uint32_t v = 0; v < fn->nvars; v++) {
     const struct lendle_var *var = &fn->vars[v];
-    printf("  v%u %s%s%s : ", v, str(tu, var->name), var->param >= 0 ? " param" : "",
-           var->local ? "" : " global");
+    printf("  v%u %s%s%s%s : ", v, str(tu, var->name), var->param >= 0 ? " param" : "",
+           var->local ? "" : " global", var->addr_taken ? " addr-taken" : "");
     print_type(tu, var->type);
     printf("  @%u\n", var->loc);
   }
@@ -153,6 +160,18 @@ static void print_fn(const struct lendle_tu *tu, const struct lendle_fn *fn) {
              bb->null_when_true ? "true" : "false");
     if (bb->no_return)
       printf("  noreturn");
+    if (bb->cond_node >= 0 && bb->case_k && bb->case_kind) {
+      printf("  switch n%d:", bb->cond_node);
+      for (uint32_t i = 0; i < bb->succs.n; i++) {
+        if (bb->case_kind[i] == 1)
+          printf(" %lld", (long long)bb->case_k[i]);
+        else
+          printf(" %s", bb->case_kind[i] == 2 ? "default" : "?");
+      }
+    } else if (bb->cond_node >= 0 && bb->cond_rel < 7) {
+      printf("  status-test n%d %s %lld", bb->cond_node, rel_names[bb->cond_rel],
+             (long long)bb->cond_k);
+    }
     printf("\n");
     for (uint32_t i = 0; i < bb->nelems; i++) {
       const struct lendle_elem *el = &bb->elems[i];
@@ -217,8 +236,15 @@ void lendle_dump_ir(const struct lendle_tu *tu) {
     }
     printf("%s) -> ", sig->variadic ? ", ..." : "");
     print_type(tu, sig->ret);
-    printf("%s%s%s\n", sig->annotated ? "" : " (unannotated)", sig->mark ? " region_mark" : "",
+    printf("%s%s%s", sig->annotated ? "" : " (unannotated)", sig->mark ? " region_mark" : "",
            sig->release ? " region_release" : "");
+    if (sig->ok_rel != LENDLE_REL_NONE && sig->ok_rel < 7)
+      printf(" ok when %s %lld", rel_names[sig->ok_rel], (long long)sig->ok_k);
+    static const char *ref(static) const alloc_names[] = {"", " alloc_like", " zalloc_like",
+                                                           " realloc_like", " dealloc_like"};
+    if (sig->alloc < 5)
+      printf("%s", alloc_names[sig->alloc]);
+    printf("\n");
   }
   printf("declarations: %u\n", tu->ndecls);
   for (uint32_t i = 0; i < tu->nfns; i++)

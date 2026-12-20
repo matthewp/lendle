@@ -8,7 +8,7 @@ struct sb {
   char *own data;
 };
 
-void clear(struct sb b[static 1]) { free(b->data); } // expect-error: 'b->data' is moved out of a borrowed struct
+void zap(struct sb b[static 1]) { free(b->data); } // expect-error: 'b->data' is moved out of a borrowed struct
 
 void reset(struct sb b[1]) {
   free(b->data);

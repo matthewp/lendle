@@ -52,6 +52,8 @@ struct ann {
   struct lendle_list args;
   bool is_uninit; // T *uninit: what it reaches is initialized through it
   bool is_drop;   // T *drop: the callee releases the owned fields it reaches
+  bool is_clear;  // T *clear: ...and leaves them null (the struct stays usable)
+  uint8_t when;   // enum lendle_when: the effect happens on success / failure only
 };
 
 // Lifetime names are string ids of the IR, or one of these.
@@ -76,8 +78,9 @@ static inline bool ann_own(const struct ann *a) {
 // B_SEARCH: returns char * into its const char * argument (strchr).
 // B_ZALLOC: calloc, the memory is zeroed. B_MEMSET: memset.
 // B_STRTOL: strtol & co., *endptr points into the string.
+// B_MEMMOVE: memmove, its two pointers may overlap (Rust's copy_within).
 enum builtin { B_NONE, B_ALLOC, B_OWNRET, B_FREE, B_REALLOC, B_OUTOWN, B_SCANF, B_SEARCH,
-               B_ZALLOC, B_MEMSET, B_STRTOL };
+               B_ZALLOC, B_MEMSET, B_STRTOL, B_MEMMOVE };
 
 // A list of lifetime names the core made up (resolved elisions).
 struct lifetimes(r) idlist {
@@ -98,6 +101,12 @@ struct lifetimes(r) sig {
   uint8_t builtin;
   bool ret_inferred; // the result is an unannotated pointer, read as a borrow
   uint8_t ret_fail;  // ...whose lifetime couldn't be inferred: RET_NO_INPUT, RET_SEVERAL
+  // Status-correlated effects: success is `result ok_rel ok_k` (a pointer
+  // result: != NULL); `status` if some parameter's effect depends on it
+  bool status;
+  int32_t take; // B_FREE / B_REALLOC: the parameter freed or taken, else -1
+  uint8_t ok_rel;
+  int64_t ok_k;
 };
 
 enum { RET_OK, RET_NO_INPUT, RET_SEVERAL };

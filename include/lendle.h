@@ -10,12 +10,35 @@
 // T *uninit p    an init function's parameter: it fills every owned field
 // T *drop p      a destructor's parameter: it frees every owned field
 // T *own *uninit an out-only owned out-parameter
+// T *clear p     a reset function's parameter: it frees every owned field
+//                and leaves it NULL (the struct stays usable, empty)
+//
+// Status-correlated effects (see the README):
+//   ok_if(K) / ok_unless(K)   before a function: it succeeds when its result
+//                             is (is not) K; a pointer result succeeds when
+//                             it isn't NULL
+//   on_ok / on_err            after a parameter's other annotations: its
+//                             effect (own: taken, T *own *uninit: written,
+//                             drop/clear: released, uninit: filled) happens
+//                             only when the call succeeds (fails)
+//
+// Allocator wrappers, before a function (Rust's GlobalAlloc):
+//   alloc_like    returns new owned memory, like malloc (or strdup, fopen)
+//   zalloc_like   ...zeroed, like calloc
+//   realloc_like  like realloc: takes its first owned (or pointer)
+//                 parameter when the result isn't NULL
+//   dealloc_like  like free: frees its first owned (or pointer) parameter
+//   Other parameters (__FILE__, __LINE__, a context) are only lent for the
+//   call.
 #ifdef __LENDLE__
   #define own        [[clang::annotate_type("lendle.own")]]
   #define ref(a)     [[clang::annotate_type("lendle.ref", #a)]]
   #define mut(a)     [[clang::annotate_type("lendle.mut", #a)]]
   #define uninit     [[clang::annotate_type("lendle.uninit")]]
   #define drop       [[clang::annotate_type("lendle.drop")]]
+  #define clear      [[clang::annotate_type("lendle.clear")]]
+  #define on_ok      [[clang::annotate_type("lendle.on_ok")]]
+  #define on_err     [[clang::annotate_type("lendle.on_err")]]
   #define lifetimes(...) [[clang::annotate("lendle.lt", #__VA_ARGS__)]]
   #define unsafe     _Pragma("lendle unsafe")
   #define unchecked  _Pragma("lendle unchecked") // deprecated: use unsafe
@@ -25,6 +48,9 @@
   #define mut(a)
   #define uninit
   #define drop
+  #define clear
+  #define on_ok
+  #define on_err
   #define lifetimes(...)
   #define unsafe
   #define unchecked
@@ -33,8 +59,20 @@
   #define LT(name, ...) name [[clang::annotate_type("lendle.args", #__VA_ARGS__)]]
   #define region_mark    [[clang::annotate("lendle.region_mark")]]
   #define region_release [[clang::annotate("lendle.region_release")]]
+  #define ok_if(k)       [[clang::annotate("lendle.ok_if", (k))]]
+  #define ok_unless(k)   [[clang::annotate("lendle.ok_unless", (k))]]
+  #define alloc_like     [[clang::annotate("lendle.alloc_like")]]
+  #define zalloc_like    [[clang::annotate("lendle.zalloc_like")]]
+  #define realloc_like   [[clang::annotate("lendle.realloc_like")]]
+  #define dealloc_like   [[clang::annotate("lendle.dealloc_like")]]
 #else
   #define LT(name, ...) name
   #define region_mark
   #define region_release
+  #define ok_if(k)
+  #define ok_unless(k)
+  #define alloc_like
+  #define zalloc_like
+  #define realloc_like
+  #define dealloc_like
 #endif

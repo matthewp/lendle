@@ -6,7 +6,9 @@
 #include <string.h>
 #include "lendle.h"
 
-static void *own grow(void *own p, size_t n) { p = realloc(p, n); if (!p) abort(); return p; }
+// (realloc keeps p when it fails, so `p = realloc(p, n)` would leak it:
+// see tests/unit/alloc_like.c)
+static void *own grow(void *own p, size_t n) { void *q = realloc(p, n); if (!q) abort(); return q; }
 static int *items;
 static int *own oitems;
 void a(void) { items = grow(items, 8); } // expect-error: cannot take ownership of an unannotated pointer (a global needs 'own' in its declaration

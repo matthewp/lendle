@@ -67,10 +67,14 @@ struct lkey {
 };
 
 // Ownership state of one place; states keep them sorted by ord.
+// ver: a call site (1..255) whose status-correlated effect produced bits,
+// which are okb on success and errb on failure (see refine_status); any
+// other write sets it back to 0.
 struct ownent {
   int32_t ord;
   lendle_loc where; // last move / free
   uint8_t bits;
+  uint8_t ver, okb, errb;
 };
 
 struct lifetimes(r) ownvec {
@@ -96,6 +100,10 @@ struct lifetimes(r) state {
   struct LT(vmap, r) outer, inner, marks;
   struct LT(vmap, r) alias; // borrow variable -> places it points to (place ids)
   struct LT(vmap, r) same;  // borrow variable -> the owned pointer place it equals
+  // variable -> the call sites its value is the status of ({0}: something
+  // else on some path), and what this function's own result would be if it
+  // returned it ({OUT_OK} or {OUT_ERR}; none: unknown)
+  struct LT(vmap, r) status, okv;
   struct LT(ivec, r) regions;
 };
 
@@ -121,7 +129,12 @@ struct lifetimes(r) absval {
   int32_t inner_owner;
   lendle_id callee;
   int32_t arm_a, arm_b; // c ? a : b: the arms' nodes (each is moved/borrowed), else -1
+  const struct iset *ref(r) status; // the call sites it is the status of (see state)
+  uint8_t okc; // OUT_OK / OUT_ERR: as this function's result, success or failure
 };
+
+// Outcomes of a status (enum lendle_rel tests, see outcome()).
+enum { OUT_UNKNOWN, OUT_OK, OUT_ERR };
 
 enum { A_READ, A_READSHALLOW, A_WRITE, A_ASSIGN, A_MOVE, A_FREE, A_BORROWSHARED, A_BORROWMUT };
 
@@ -213,6 +226,14 @@ struct lifetimes(r) fa {
   uint32_t vstamp;
   struct LT(ivec, r) queue;
   struct LT(ownvec, r) jscratch;
+
+  // status-correlated effects: call sites by node (1..255, 0: none yet)
+  // and back, and how each block's return ends (OUT_*, or a call site
+  // whose status it returns as its own, negated)
+  uint8_t *mut(r) site_of;
+  int32_t *mut(r) site_node;
+  uint32_t nsites;
+  int32_t *mut(r) ret_out;
 };
 
 // ---------------------------------------------------------------------------
@@ -780,6 +801,8 @@ lifetimes(r) static void state_copy(const struct arena *ref(r) A, struct LT(stat
   vm_copy(A, &d->marks, &s->marks);
   vm_copy(A, &d->alias, &s->alias);
   vm_copy(A, &d->same, &s->same);
+  vm_copy(A, &d->status, &s->status);
+  vm_copy(A, &d->okv, &s->okv);
   ivec_copy(A, &d->regions, &s->regions);
 }
 
@@ -787,6 +810,7 @@ lifetimes(r) static void state_clear(struct LT(state, r) *s) {
   s->reached = false;
   s->owned.n = s->fresh.n = s->regions.n = 0;
   s->outer.n = s->inner.n = s->marks.n = s->alias.n = s->same.n = 0;
+  s->status.n = s->okv.n = 0;
 }
 
 // (one lifetime for both: each gets what the other borrowed)
@@ -802,12 +826,15 @@ lifetimes(r) static bool state_eq(const struct LT(state, r) *a,
   if (a->reached != b->reached || !ivec_eq(&a->fresh, &b->fresh) ||
       !vm_eq(&a->outer, &b->outer) || !vm_eq(&a->inner, &b->inner) ||
       !vm_eq(&a->marks, &b->marks) || !vm_eq(&a->alias, &b->alias) ||
-      !vm_eq(&a->same, &b->same) ||
+      !vm_eq(&a->same, &b->same) || !vm_eq(&a->status, &b->status) ||
+      !vm_eq(&a->okv, &b->okv) ||
       !ivec_eq(&a->regions, &b->regions) ||
       a->owned.n != b->owned.n)
     return false;
   for (uint32_t i = 0; i < a->owned.n; i++)
-    if (a->owned.v[i].ord != b->owned.v[i].ord || a->owned.v[i].bits != b->owned.v[i].bits)
+    if (a->owned.v[i].ord != b->owned.v[i].ord || a->owned.v[i].bits != b->owned.v[i].bits ||
+        a->owned.v[i].ver != b->owned.v[i].ver || a->owned.v[i].okb != b->owned.v[i].okb ||
+        a->owned.v[i].errb != b->owned.v[i].errb)
       return false;
   return true;
 }
@@ -815,6 +842,7 @@ lifetimes(r) static bool state_eq(const struct LT(state, r) *a,
 struct owninfo {
   uint8_t bits;
   lendle_loc where;
+  uint8_t ver; // a status-correlated effect's call site (see ownent)
 };
 
 // Projections k.. of P are all field steps.
@@ -831,10 +859,11 @@ lifetimes(r) static struct owninfo lookup_own(struct LT(fa, r) *F,
   int32_t ord = place_ord(F, p);
   bool found;
   uint32_t i = own_find(&S->owned, ord, &found);
-  struct owninfo o = {0, 0};
+  struct owninfo o = {0, 0, 0};
   if (found) {
     o.bits = S->owned.v[i].bits;
     o.where = S->owned.v[i].where;
+    o.ver = S->owned.v[i].ver;
     return o;
   }
   uint32_t n = p_depth(F, p);
@@ -870,6 +899,7 @@ lifetimes(r) static void set_own(struct LT(fa, r) *F, struct LT(state, r) *S,
   }
   S->owned.v[i].bits = bits;
   S->owned.v[i].where = where;
+  S->owned.v[i].ver = S->owned.v[i].okb = S->owned.v[i].errb = 0;
 }
 
 // Forget the ownership states of places below P.
@@ -1053,11 +1083,16 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
   own_reserve(F->A, &out, into->owned.n + from->owned.n);
   uint32_t a = 0, b = 0;
   while (a < into->owned.n || b < from->owned.n) {
+    // (a status tag survives a join only if both sides have it)
     if (b == from->owned.n || (a < into->owned.n && into->owned.v[a].ord < from->owned.v[b].ord)) {
       struct ownent e = into->owned.v[a];
       uint8_t nb = e.bits | lookup_own(F, from, ord_place(F, e.ord)).bits;
       if (nb != e.bits) {
         e.bits = nb;
+        changed = true;
+      }
+      if (e.ver) {
+        e.ver = e.okb = e.errb = 0;
         changed = true;
       }
       out.v[out.n++] = e;
@@ -1068,18 +1103,29 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
       e.bits = d.bits | e.bits;
       if (d.where)
         e.where = d.where;
+      e.ver = e.okb = e.errb = 0;
       out.v[out.n++] = e;
       changed = true;
       b++;
     } else {
       struct ownent e = into->owned.v[a];
-      uint8_t nb = e.bits | from->owned.v[b].bits;
+      struct ownent f = from->owned.v[b];
+      uint8_t nb = e.bits | f.bits;
       if (nb != e.bits) {
         e.bits = nb;
         changed = true;
       }
       if (!e.where)
-        e.where = from->owned.v[b].where;
+        e.where = f.where;
+      if (e.ver != f.ver) {
+        if (e.ver)
+          changed = true;
+        e.ver = e.okb = e.errb = 0;
+      } else if (e.ver && ((e.okb | f.okb) != e.okb || (e.errb | f.errb) != e.errb)) {
+        e.okb |= f.okb;
+        e.errb |= f.errb;
+        changed = true;
+      }
       out.v[out.n++] = e;
       a++;
       b++;
@@ -1116,6 +1162,27 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
       dsts[m]->v[j].s = u;
     }
   }
+  // a status: the call sites of both sides, and 0 (something else) for a
+  // side that has none; what it would mean as this function's result,
+  // only if both sides agree
+  for (uint32_t i = 0; i < into->status.n; i++)
+    if (!vm_get(&from->status, into->status.v[i].var) && !iset_has(into->status.v[i].s, 0)) {
+      into->status.v[i].s = iset_add(F->A, into->status.v[i].s, 0);
+      changed = true;
+    }
+  for (uint32_t i = 0; i < from->status.n; i++) {
+    const struct iset *old = vm_get(&into->status, from->status.v[i].var);
+    const struct iset *u = iset_union(F->A, old ? old : iset_one(F->A, 0), from->status.v[i].s);
+    if (!iset_eq(u, old)) {
+      vm_set(F->A, &into->status, from->status.v[i].var, u);
+      changed = true;
+    }
+  }
+  for (uint32_t i = into->okv.n; i-- > 0;)
+    if (!iset_eq(into->okv.v[i].s, vm_get(&from->okv, into->okv.v[i].var))) {
+      vm_erase(&into->okv, into->okv.v[i].var);
+      changed = true;
+    }
   // what a borrow equals holds after the join only if it held on both sides
   for (uint32_t i = into->same.n; i-- > 0;) {
     const struct iset *a = into->same.v[i].s, *b = vm_get(&from->same, into->same.v[i].var);
@@ -1141,6 +1208,56 @@ lifetimes(r) static struct LT(absval, r) av_unknown(void) {
   v.callee = CALLEE_NONE;
   v.arm_a = v.arm_b = -1;
   return v;
+}
+
+// The values satisfying `x REL k`: an interval, or everything but one
+// value (ne).
+struct rset {
+  bool ne;
+  int64_t lo, hi;
+};
+
+static struct rset rel_set(uint8_t rel, int64_t k) {
+  struct rset s = {false, INT64_MIN, INT64_MAX};
+  switch (rel) {
+  case LENDLE_REL_EQ: s.lo = s.hi = k; break;
+  case LENDLE_REL_NE: s.ne = true; s.lo = s.hi = k; break;
+  case LENDLE_REL_LT: s.hi = k == INT64_MIN ? k : k - 1; break;
+  case LENDLE_REL_LE: s.hi = k; break;
+  case LENDLE_REL_GT: s.lo = k == INT64_MAX ? k : k + 1; break;
+  case LENDLE_REL_GE: s.lo = k; break;
+  default: break;
+  }
+  return s;
+}
+
+// Whether a value known to be in E is a success (in P), a failure (not in
+// P), or either.
+static uint8_t outcome(struct rset e, struct rset p) {
+  if (!e.ne && !p.ne) {
+    if (p.lo <= e.lo && e.hi <= p.hi)
+      return OUT_OK;
+    if (e.hi < p.lo || e.lo > p.hi)
+      return OUT_ERR;
+    return OUT_UNKNOWN;
+  }
+  if (!e.ne) { // P is everything but p.lo
+    if (e.hi < p.lo || e.lo > p.lo)
+      return OUT_OK;
+    if (e.lo == p.lo && e.hi == p.lo)
+      return OUT_ERR;
+    return OUT_UNKNOWN;
+  }
+  if (!p.ne) // E is everything but e.lo
+    return p.lo == e.lo && p.hi == e.lo ? OUT_ERR : OUT_UNKNOWN;
+  return e.lo == p.lo ? OUT_OK : OUT_UNKNOWN;
+}
+
+// What `x REL k` says about this function's own result, as a status.
+lifetimes(r) static uint8_t self_outcome(const struct LT(fa, r) *F, uint8_t rel, int64_t k) {
+  if (!F->self->status)
+    return OUT_UNKNOWN;
+  return outcome(rel_set(rel, k), rel_set(F->self->ok_rel, F->self->ok_k));
 }
 
 lifetimes(r) static struct LT(absval, r) val(const struct LT(fa, r) *F, int32_t e) {
@@ -2460,8 +2577,10 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
   same_forget(F, S, p);
   if (ann_own(a) && !a->is_array) {
     struct owninfo old = lookup_own(F, S, p);
-    if (old.bits & INIT)
-      err(F, loc, LENDLE_D_Overwrite, 1, place_name(F, p), NULL);
+    if ((old.bits & INIT) && err(F, loc, LENDLE_D_Overwrite, 1, place_name(F, p), NULL) &&
+        old.ver && old.where)
+      note(F, old.where, LENDLE_N_Info, 1,
+           "it still holds its old value when this call fails (p = realloc(p, n) leaks)");
     struct dest d = {DEST_PLACE, p};
     uint8_t nb = flow_own(F, S, v, d, loc);
     erase_sub(F, S, p);
@@ -2518,6 +2637,16 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
     lset(F, &S->outer, root, outer);
     lset(F, &S->inner, root, inner);
     vm_set(F->A, &S->marks, root, v->marks);
+    // a status, and what it would mean returned (not for a variable
+    // whose address is taken: it may change behind the analysis's back)
+    if (v->status && !F->vars[root].addr_taken)
+      vm_set(F->A, &S->status, root, v->status);
+    else
+      vm_erase(&S->status, root);
+    if (v->okc && !F->vars[root].addr_taken)
+      vm_set(F->A, &S->okv, root, iset_one(F->A, v->okc));
+    else
+      vm_erase(&S->okv, root);
     if (is_borrow_var(F, root)) {
       // a borrow pointed elsewhere: what was known about the fields it
       // reached is about the old target (a cursor moving along a list),
@@ -2612,6 +2741,10 @@ lifetimes(r) static struct LT(absval, r) read_place(struct LT(fa, r) *F,
     v.outer = vm_get(&S->outer, root);
     v.inner = vm_get(&S->inner, root);
     v.marks = vm_get(&S->marks, root);
+    v.status = vm_get(&S->status, root);
+    const struct iset *ok = vm_get(&S->okv, root);
+    if (iset_size(ok) == 1)
+      v.okc = (uint8_t)ok->v[0];
     v.inner_owner = root;
   } else {
     v.outer = field_loans(F, S, p, &a);
@@ -2754,6 +2887,8 @@ lifetimes(r) static void complit(struct LT(fa, r) *F, struct LT(state, r) *S, in
   vm_erase(&S->marks, var);
   vm_erase(&S->alias, var);
   vm_erase(&S->same, var);
+  vm_erase(&S->status, var);
+  vm_erase(&S->okv, var);
   ivec_erase_sorted(&S->fresh, var);
   erase_sub(F, S, var);
   struct ann a = var_ann(F, var);
@@ -2777,6 +2912,8 @@ lifetimes(r) static void decl_stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
     vm_erase(&S->marks, var);
     vm_erase(&S->alias, var);
     vm_erase(&S->same, var);
+    vm_erase(&S->status, var);
+    vm_erase(&S->okv, var);
     ivec_erase_sorted(&S->fresh, var);
     erase_sub(F, S, var);
     if (ann_own(&a) && !a.is_array) {
@@ -2853,8 +2990,128 @@ lifetimes(r) static bool void_own(const struct LT(fa, r) *F, lendle_id type) {
          F->tu->types[t->pointee].is_void;
 }
 
-static const struct sig no_sig = {CALLEE_FNPTR, 0, NULL, NULL, NULL, {false, false, false, false, 0, 0, LT_NONE, -1, {NULL, 0}, false, false},
-                                  LT_NONE, {NULL, 0}, false, false, false, false, B_NONE, false, RET_OK};
+// A mutable borrow of struct storage Q given to a callee (not drop, clear
+// or memset): it may rewrite the owned fields, which stay owned (an init
+// function, `init`, fills them in).
+lifetimes(r) static void lend_mut(struct LT(fa, r) *F, struct LT(state, r) *S, int32_t q,
+                                  lendle_loc aloc, bool init) {
+  // an init function fills in fields that were moved out or dropped too;
+  // any other callee is taken to leave those alone
+  if (init)
+    erase_sub(F, S, q);
+  else
+    erase_live(F, S, q);
+  if (p_depth(F, q) == 1)
+    ivec_erase_sorted(&S->fresh, p_root(F, q));
+  // a local struct's owned fields are still owned afterwards, and so are
+  // those of a struct inside fresh memory (an init function)
+  if (!p_has_deref(F, q) || ivec_has_sorted(&S->fresh, p_root(F, q)))
+    own_fields_init(F, S, q, aloc, !init);
+  const struct iset *as = aliases(F, S, q);
+  for (uint32_t k = 0; k < iset_size(as); k++) {
+    if (as->v[k] == ALIAS_UNKNOWN)
+      continue;
+    if (init)
+      erase_sub(F, S, as->v[k]);
+    else
+      erase_live(F, S, as->v[k]);
+    if (!p_has_deref(F, as->v[k]))
+      own_fields_init(F, S, as->v[k], aloc, !init);
+  }
+}
+
+// The owned fields of struct storage Q (record REC) are freed and null.
+lifetimes(r) static void clear_fields(struct LT(fa, r) *F, struct LT(state, r) *S, int32_t q,
+                                      lendle_id rec, lendle_loc aloc) {
+  erase_sub(F, S, q);
+  if (p_depth(F, q) == 1)
+    ivec_erase_sorted(&S->fresh, p_root(F, q));
+  set_fields(F, S, q, rec, NUL, aloc, 0, false);
+  const struct iset *as = aliases(F, S, q);
+  for (uint32_t k = 0; k < iset_size(as); k++) {
+    if (as->v[k] == ALIAS_UNKNOWN)
+      continue;
+    erase_sub(F, S, as->v[k]);
+    set_fields(F, S, as->v[k], rec, NUL, aloc, 0, false);
+  }
+}
+
+// Add `bits` to every owned field of struct storage P (nested members
+// included).
+lifetimes(r) static void fields_or(struct LT(fa, r) *F, struct LT(state, r) *S, int32_t p,
+                                   lendle_id rec, uint8_t bits, uint32_t depth) {
+  const struct lendle_record *R = &F->tu->records[rec];
+  if (!R->has_def || R->is_union || depth > 8)
+    return;
+  for (uint32_t i = 0; i < R->fields.n; i++) {
+    int32_t f = R->fields.v[i];
+    struct ann fa = type_ann(F, F->tu->fields[f].type);
+    int32_t fp = p_field(F, p, f);
+    if (ann_own(&fa) && !fa.is_array) {
+      struct owninfo o = lookup_own(F, S, fp);
+      set_own(F, S, fp, o.bits | bits, o.where);
+    } else if (struct_owns(F, &fa))
+      fields_or(F, S, fp, fa.rec, bits, depth + 1);
+  }
+}
+
+// What argument v lends a callee: the storage behind it, or -1.
+lifetimes(r) static int32_t lent_place(struct LT(fa, r) *F, const struct LT(absval, r) *v) {
+  if (v->has_addr)
+    return v->addr;
+  if (v->has_place && (ann_own(&v->ann) || v->ann.kind == LENDLE_PK_MUT ||
+                       (ann_borrow(&v->ann) && v->ann.inner_kind == LENDLE_PK_OWN)))
+    return p_deref(F, v->place);
+  return -1;
+}
+
+// A status-correlated effect of call site SITE on parameter PA (argument
+// v) has been applied to S; F->cs_none is the state before it. Make
+// cs_none the state where it doesn't happen, and S the join of the two,
+// with the ownership entries that differ tagged with the site and what
+// they hold on success and on failure (refine_status picks one at a test
+// of the status). On failure an out-parameter or init function's
+// storage is left alone or set to null; a drop or clear parameter is lent
+// as a plain mutable borrow; an owned parameter stays the caller's.
+lifetimes(r) static void cond_effect(struct LT(fa, r) *F, struct LT(state, r) *S,
+                                     struct LT(state, r) *none, const struct LT(absval, r) *v,
+                                     const struct ann *pa, uint8_t site, lendle_loc aloc) {
+  if (pa->is_ptr && pa->kind != LENDLE_PK_OWN) {
+    int32_t q = lent_place(F, v);
+    struct ann qa = q >= 0 ? place_ann(F, q) : *pa;
+    if (q >= 0 && pa->inner_kind == LENDLE_PK_OWN && ann_own(&qa) && !qa.is_array) {
+      if (pa->is_uninit) {
+        struct owninfo o = lookup_own(F, none, q);
+        set_own(F, none, q, o.bits | NUL, o.where);
+      }
+    } else if (q >= 0 && struct_owns(F, &qa)) {
+      if (pa->is_drop || pa->is_clear)
+        lend_mut(F, none, q, aloc, false);
+      else if (pa->is_uninit)
+        fields_or(F, none, q, qa.rec, NUL, 0);
+    }
+  }
+  struct LT(state, r) eff;
+  memset(&eff, 0, sizeof eff);
+  state_copy(F->A, &eff, S);
+  join_into(F, S, none);
+  bool when_ok = pa->when == LENDLE_WHEN_OK;
+  for (uint32_t i = 0; i < S->owned.n; i++) {
+    int32_t p = ord_place(F, S->owned.v[i].ord);
+    struct owninfo a = lookup_own(F, &eff, p), b = lookup_own(F, none, p);
+    if (a.bits == b.bits)
+      continue;
+    S->owned.v[i].ver = site;
+    S->owned.v[i].okb = when_ok ? a.bits : b.bits;
+    S->owned.v[i].errb = when_ok ? b.bits : a.bits;
+    if (!S->owned.v[i].where)
+      S->owned.v[i].where = a.where ? a.where : aloc;
+  }
+}
+
+static const struct sig no_sig = {CALLEE_FNPTR, 0, NULL, NULL, NULL, {false, false, false, false, 0, 0, LT_NONE, -1, {NULL, 0}, false, false, false, 0},
+                                  LT_NONE, {NULL, 0}, false, false, false, false, B_NONE, false, RET_OK,
+                                  false, -1, 0, 0};
 
 lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
                                               struct LT(state, r) *S, int32_t e) {
@@ -2872,212 +3129,228 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
   struct LT(ltmap, r) byLt = {NULL, NULL, 0, 0};
   const struct iset *allPtrLoans = NULL;
   bool moved = false; // an earlier argument of this call moved something
+  struct LT(state, r) none; // the state if a status-correlated effect doesn't happen
+  memset(&none, 0, sizeof none);
+
+  // a status-correlated call: its site, which tags the effects that
+  // depend on its result
+  uint8_t site = 0;
+  if (direct && sig->status) {
+    site = F->site_of[e];
+    if (!site && F->nsites < 255) {
+      site = (uint8_t)++F->nsites;
+      F->site_of[e] = site;
+      F->site_node[site] = e;
+    }
+  }
 
   for (uint32_t i = 0; i < na; i++) {
     int32_t arg = n->list.v[2 * i];
     lendle_loc aloc = (lendle_loc)n->list.v[2 * i + 1];
     av[i] = val(F, arg);
     struct LT(absval, r) v = av[i];
-    // sink2(p, p): the arguments were read before any of them moved, so
-    // check again what an earlier one moved
-    if (moved && v.has_place)
-      own_use(F, S, v.place, aloc, true, false);
-    // a struct passed by value moves its owned fields into the callee
-    struct ann ta = type_ann(F, nodes[arg].type);
-    if (struct_owns(F, &ta)) {
-      move_struct(F, S, &v, -1, ta.rec, aloc);
-      moved = true;
-    }
-    struct ann pa = {0};
-    pa.lt = LT_NONE;
-    pa.rec = -1;
-    bool known = direct && i < sig->np;
-    if (known)
-      pa = sig->params[i];
-    else if (nodes[arg].flags & LENDLE_F_PTR) {
-      pa.is_ptr = true;
-      // variadic / unknown: assume read only, except scanf's outputs
-      pa.pointee_const = !(direct && sig->builtin == B_SCANF);
-    }
-    if (pa.is_ptr && pa.kind == LENDLE_PK_OWN) {
-      struct dest d = {DEST_PARAM, sig->name};
-      // read_sink(p, p): lent to this call by an earlier argument, so it
-      // can't be moved (or freed) by this one
-      if (v.has_place && F->reporting)
-        for (uint32_t j = 0; j < i; j++)
-          for (uint32_t k = 0; k < created[j].n; k++) {
-            struct loan L = F->loans[created[j].v[k]];
-            if (L.place < 0 || !is_prefix(F, v.place, L.place))
-              continue;
-            if (err(F, aloc, sig->builtin == B_FREE ? LENDLE_D_FreeBorrowed : LENDLE_D_MoveBorrowed,
-                    1, place_name(F, v.place), NULL))
-              note(F, L.loc, LENDLE_N_BorrowHere, 1, place_name(F, L.place));
-            j = i;
-            break;
+    // an effect that happens only on success (failure): the state if it
+    // doesn't, joined in afterwards
+    bool cond = site && i < sig->np && sig->params[i].when != LENDLE_WHEN_ALWAYS;
+    if (cond)
+      state_copy(A, &none, S);
+    do {
+      // sink2(p, p): the arguments were read before any of them moved, so
+      // check again what an earlier one moved
+      if (moved && v.has_place)
+        own_use(F, S, v.place, aloc, true, false);
+      // a struct passed by value moves its owned fields into the callee
+      struct ann ta = type_ann(F, nodes[arg].type);
+      if (struct_owns(F, &ta)) {
+        move_struct(F, S, &v, -1, ta.rec, aloc);
+        moved = true;
+      }
+      struct ann pa = {0};
+      pa.lt = LT_NONE;
+      pa.rec = -1;
+      bool known = direct && i < sig->np;
+      if (known)
+        pa = sig->params[i];
+      else if (nodes[arg].flags & LENDLE_F_PTR) {
+        pa.is_ptr = true;
+        // variadic / unknown: assume read only, except scanf's outputs
+        pa.pointee_const = !(direct && sig->builtin == B_SCANF);
+      }
+      if (pa.is_ptr && pa.kind == LENDLE_PK_OWN) {
+        struct dest d = {DEST_PARAM, sig->name};
+        // read_sink(p, p): lent to this call by an earlier argument, so it
+        // can't be moved (or freed) by this one
+        if (v.has_place && F->reporting)
+          for (uint32_t j = 0; j < i; j++)
+            for (uint32_t k = 0; k < created[j].n; k++) {
+              struct loan L = F->loans[created[j].v[k]];
+              if (L.place < 0 || !is_prefix(F, v.place, L.place))
+                continue;
+              if (err(F, aloc, sig->builtin == B_FREE ? LENDLE_D_FreeBorrowed : LENDLE_D_MoveBorrowed,
+                      1, place_name(F, v.place), NULL))
+                note(F, L.loc, LENDLE_N_BorrowHere, 1, place_name(F, L.place));
+              j = i;
+              break;
+            }
+        if (sig->builtin == B_FREE && (int32_t)i == sig->take) {
+          free_value(F, S, &v, d, n->loc, aloc);
+        } else {
+          flow_own(F, S, &v, d, aloc);
+        }
+        moved = true;
+        for (uint32_t j = 0; j < sig->pargs[i].n; j++)
+          lt_union(A, &byLt, sig->pargs[i].v[j], v.inner);
+        continue;
+      }
+      if (pa.is_ptr) {
+        bool mutDest = pa.kind == LENDLE_PK_MUT || (pa.kind == LENDLE_PK_NONE && !pa.pointee_const);
+        // storage given to an init function may have had its owned fields
+        // moved out or dropped (or, for an out-parameter, hold nothing yet):
+        // it is being filled in again
+        // (memset(p, 0, n) overwrites fields that were dropped, too)
+        F->lend_uninit = (known && pa.is_uninit) ||
+                         (i == 0 && sig->builtin == B_MEMSET && na >= 2 &&
+                          (nodes[n->list.v[2]].flags & LENDLE_F_NPC));
+        argLoans[i] = flow_borrow(F, S, &v, mutDest, arg, aloc, &created[i]);
+        F->lend_uninit = false;
+        createdMut[i] = mutDest;
+        // &owner for a checked T ** parameter: the callee may put a borrowed
+        // pointer where the caller keeps an owner (Rust: &mut Box<T> isn't
+        // &mut &T)
+        if (known && v.has_addr && mutDest && !pa.pointee_const && pa.inner_kind != LENDLE_PK_OWN &&
+            F->reporting && !F->tu->sigs[n->sig].system && !F->tu->sigs[n->sig].unsafe_file) {
+          struct ann oa = place_ann(F, v.addr);
+          lendle_id pt = nodes[arg].type >= 0 ? F->tu->types[nodes[arg].type].pointee : -1;
+          if (ann_own(&oa) && !oa.is_array && pt >= 0 && F->tu->types[pt].is_ptr)
+            err(F, aloc, LENDLE_D_OwnerAsPlainPP, 2, place_name(F, v.addr),
+                callee_name(F, sig->name, "the callee"));
+        }
+        if (known && ann_borrow(&pa) &&
+            (sig->plt[i] == F->T->s_static || !region_result(F, sig)))
+          check_lt_dest(F, sig->plt[i], iset_union(A, argLoans[i], v.inner), aloc);
+        // &p for a T ** (strtok_r's saveptr, strtol's end): the result may
+        // point where p points, not at p itself
+        lendle_id at = nodes[arg].type;
+        if (v.has_addr && at >= 0 && F->tu->types[at].pointee >= 0 &&
+            F->tu->types[F->tu->types[at].pointee].is_ptr)
+          allPtrLoans = iset_union(A, allPtrLoans, v.inner);
+        else
+          allPtrLoans = iset_union(A, allPtrLoans, argLoans[i]);
+        if (known && ann_borrow(&pa))
+          lt_union(A, &byLt, sig->plt[i], argLoans[i]);
+        if (known)
+          for (uint32_t j = 0; j < sig->pargs[i].n; j++)
+            lt_union(A, &byLt, sig->pargs[i].v[j], v.inner);
+        // &p passed for a T *own * parameter (getline's lineptr, an out
+        // parameter): the callee may free or replace *p and leaves it owning
+        // a value, so p must be valid before and is owned afterwards.
+        // ...or an out-parameter passed on (call_keep(args, data) with data
+        // a T *own * itself): *data
+        if (pa.inner_kind == LENDLE_PK_OWN &&
+            (v.has_addr || (v.has_place && !v.derived && v.ann.is_ptr &&
+                            v.ann.inner_kind == LENDLE_PK_OWN && ann_borrow(&v.ann)))) {
+          int32_t q = v.has_addr ? v.addr : p_deref(F, v.place);
+          struct ann qa = place_ann(F, q);
+          if (ann_own(&qa) && !qa.is_array) {
+            // T *own *uninit: out only. The callee sets *p without reading
+            // or freeing it, so p may hold nothing, but must not still own
+            // something (it would leak).
+            if (known && pa.is_uninit) {
+              if (F->reporting && (lookup_own(F, S, q).bits & INIT))
+                err(F, aloc, LENDLE_D_InitLeaks, 2, place_name(F, q), place_name(F, q));
+            } else
+              own_use(F, S, q, aloc, true, false);
+            // T *own *clear: the callee frees *p and leaves it null
+            uint8_t nb = known && pa.is_clear ? NUL : INIT;
+            erase_sub(F, S, q);
+            set_own(F, S, q, nb, aloc);
+            set_own_aliases(F, S, q, nb, aloc);
+            continue;
           }
-      if (sig->builtin == B_FREE) {
-        free_value(F, S, &v, d, n->loc, aloc);
-      } else {
-        flow_own(F, S, &v, d, aloc);
+        }
+        // a mut borrow lets the callee rewrite owned fields of the pointee
+        if (mutDest) {
+          int32_t q = -1;
+          if (v.has_addr)
+            q = v.addr;
+          else if (v.has_place && (ann_own(&v.ann) || v.ann.kind == LENDLE_PK_MUT))
+            q = p_deref(F, v.place);
+          struct ann qa = q >= 0 ? place_ann(F, q) : pa;
+          // T *uninit: the callee sets the owned fields without freeing
+          // what they held, so they must not hold anything
+          bool zero = i == 0 && sig->builtin == B_MEMSET && na >= 2 &&
+                      (nodes[n->list.v[2]].flags & LENDLE_F_NPC);
+          if (q >= 0 && F->reporting && ((known && pa.is_uninit) || zero) && struct_owns(F, &qa)) {
+            int32_t held = field_with(F, S, q, qa.rec, INIT, 0);
+            if (held >= 0) {
+              if (zero)
+                err(F, aloc, LENDLE_D_Overwrite, 1, place_name(F, held), NULL);
+              else
+                err(F, aloc, LENDLE_D_InitLeaks, 2, place_name(F, q), place_name(F, held));
+            }
+          }
+          if (q >= 0 && zero) {
+            // memset(&s, 0, sizeof s): its owned fields are null now
+            if (ann_own(&qa) && !qa.is_array) {
+              if (F->reporting && (lookup_own(F, S, q).bits & INIT))
+                err(F, aloc, LENDLE_D_Overwrite, 1, place_name(F, q), NULL);
+              erase_sub(F, S, q);
+              set_own(F, S, q, NUL, 0);
+            } else if (struct_owns(F, &qa)) {
+              erase_live(F, S, q);
+              set_fields(F, S, q, qa.rec, NUL, 0, 0, false);
+            }
+            continue;
+          }
+          // T *drop: the callee releases the owned fields (a destructor of a
+          // struct the caller owns, like Rust's drop_in_place). They must
+          // hold values (or null) now, and are moved out afterwards: using
+          // them is an error until they are set again (an init function, or
+          // an assignment).
+          if (q >= 0 && known && pa.is_drop && struct_owns(F, &qa)) {
+            if (F->reporting) {
+              int32_t un = field_with(F, S, q, qa.rec, UNINIT, 0);
+              if (un >= 0)
+                err(F, aloc, LENDLE_D_UseUninit, 1, place_name(F, un), NULL);
+            }
+            erase_live(F, S, q);
+            if (p_depth(F, q) == 1)
+              ivec_erase_sorted(&S->fresh, p_root(F, q));
+            set_fields(F, S, q, qa.rec, MOVED, aloc, 0, true);
+            const struct iset *as = aliases(F, S, q);
+            for (uint32_t k = 0; k < iset_size(as); k++) {
+              if (as->v[k] == ALIAS_UNKNOWN)
+                continue;
+              erase_live(F, S, as->v[k]);
+              set_fields(F, S, as->v[k], qa.rec, MOVED, aloc, 0, true);
+            }
+            continue;
+          }
+          // T *clear: the callee frees the owned fields and leaves them
+          // null (Vec::clear, curl's Curl_dyn_free): the struct stays
+          // usable, empty. They must hold values (or null) now.
+          if (q >= 0 && known && pa.is_clear && struct_owns(F, &qa)) {
+            if (F->reporting) {
+              int32_t un = field_with(F, S, q, qa.rec, UNINIT, 0);
+              if (un >= 0)
+                err(F, aloc, LENDLE_D_UseUninit, 1, place_name(F, un), NULL);
+            }
+            clear_fields(F, S, q, qa.rec, aloc);
+            continue;
+          }
+          if (q >= 0)
+            lend_mut(F, S, q, aloc, known && pa.is_uninit);
+        }
+        continue;
       }
-      moved = true;
-      for (uint32_t j = 0; j < sig->pargs[i].n; j++)
-        lt_union(A, &byLt, sig->pargs[i].v[j], v.inner);
-      continue;
-    }
-    if (pa.is_ptr) {
-      bool mutDest = pa.kind == LENDLE_PK_MUT || (pa.kind == LENDLE_PK_NONE && !pa.pointee_const);
-      // storage given to an init function may have had its owned fields
-      // moved out or dropped (or, for an out-parameter, hold nothing yet):
-      // it is being filled in again
-      F->lend_uninit = known && pa.is_uninit;
-      argLoans[i] = flow_borrow(F, S, &v, mutDest, arg, aloc, &created[i]);
-      F->lend_uninit = false;
-      createdMut[i] = mutDest;
-      // &owner for a checked T ** parameter: the callee may put a borrowed
-      // pointer where the caller keeps an owner (Rust: &mut Box<T> isn't
-      // &mut &T)
-      if (known && v.has_addr && mutDest && !pa.pointee_const && pa.inner_kind != LENDLE_PK_OWN &&
-          F->reporting && !F->tu->sigs[n->sig].system && !F->tu->sigs[n->sig].unsafe_file) {
-        struct ann oa = place_ann(F, v.addr);
-        lendle_id pt = nodes[arg].type >= 0 ? F->tu->types[nodes[arg].type].pointee : -1;
-        if (ann_own(&oa) && !oa.is_array && pt >= 0 && F->tu->types[pt].is_ptr)
-          err(F, aloc, LENDLE_D_OwnerAsPlainPP, 2, place_name(F, v.addr),
-              callee_name(F, sig->name, "the callee"));
-      }
-      if (known && ann_borrow(&pa) &&
-          (sig->plt[i] == F->T->s_static || !region_result(F, sig)))
-        check_lt_dest(F, sig->plt[i], iset_union(A, argLoans[i], v.inner), aloc);
-      // &p for a T ** (strtok_r's saveptr, strtol's end): the result may
-      // point where p points, not at p itself
-      lendle_id at = nodes[arg].type;
-      if (v.has_addr && at >= 0 && F->tu->types[at].pointee >= 0 &&
-          F->tu->types[F->tu->types[at].pointee].is_ptr)
-        allPtrLoans = iset_union(A, allPtrLoans, v.inner);
-      else
-        allPtrLoans = iset_union(A, allPtrLoans, argLoans[i]);
-      if (known && ann_borrow(&pa))
-        lt_union(A, &byLt, sig->plt[i], argLoans[i]);
       if (known)
         for (uint32_t j = 0; j < sig->pargs[i].n; j++)
           lt_union(A, &byLt, sig->pargs[i].v[j], v.inner);
-      // &p passed for a T *own * parameter (getline's lineptr, an out
-      // parameter): the callee may free or replace *p and leaves it owning
-      // a value, so p must be valid before and is owned afterwards.
-      // ...or an out-parameter passed on (call_keep(args, data) with data
-      // a T *own * itself): *data
-      if (pa.inner_kind == LENDLE_PK_OWN &&
-          (v.has_addr || (v.has_place && !v.derived && v.ann.is_ptr &&
-                          v.ann.inner_kind == LENDLE_PK_OWN && ann_borrow(&v.ann)))) {
-        int32_t q = v.has_addr ? v.addr : p_deref(F, v.place);
-        struct ann qa = place_ann(F, q);
-        if (ann_own(&qa) && !qa.is_array) {
-          // T *own *uninit: out only. The callee sets *p without reading
-          // or freeing it, so p may hold nothing, but must not still own
-          // something (it would leak).
-          if (known && pa.is_uninit) {
-            if (F->reporting && (lookup_own(F, S, q).bits & INIT))
-              err(F, aloc, LENDLE_D_InitLeaks, 2, place_name(F, q), place_name(F, q));
-          } else
-            own_use(F, S, q, aloc, true, false);
-          erase_sub(F, S, q);
-          set_own(F, S, q, INIT, aloc);
-          set_own_aliases(F, S, q, INIT, aloc);
-          continue;
-        }
-      }
-      // a mut borrow lets the callee rewrite owned fields of the pointee
-      if (mutDest) {
-        int32_t q = -1;
-        if (v.has_addr)
-          q = v.addr;
-        else if (v.has_place && (ann_own(&v.ann) || v.ann.kind == LENDLE_PK_MUT))
-          q = p_deref(F, v.place);
-        struct ann qa = q >= 0 ? place_ann(F, q) : pa;
-        // T *uninit: the callee sets the owned fields without freeing
-        // what they held, so they must not hold anything
-        bool zero = i == 0 && sig->builtin == B_MEMSET && na >= 2 &&
-                    (nodes[n->list.v[2]].flags & LENDLE_F_NPC);
-        if (q >= 0 && F->reporting && ((known && pa.is_uninit) || zero) && struct_owns(F, &qa)) {
-          int32_t held = field_with(F, S, q, qa.rec, INIT, 0);
-          if (held >= 0) {
-            if (zero)
-              err(F, aloc, LENDLE_D_Overwrite, 1, place_name(F, held), NULL);
-            else
-              err(F, aloc, LENDLE_D_InitLeaks, 2, place_name(F, q), place_name(F, held));
-          }
-        }
-        if (q >= 0 && zero) {
-          // memset(&s, 0, sizeof s): its owned fields are null now
-          if (ann_own(&qa) && !qa.is_array) {
-            if (F->reporting && (lookup_own(F, S, q).bits & INIT))
-              err(F, aloc, LENDLE_D_Overwrite, 1, place_name(F, q), NULL);
-            erase_sub(F, S, q);
-            set_own(F, S, q, NUL, 0);
-          } else if (struct_owns(F, &qa)) {
-            erase_live(F, S, q);
-            set_fields(F, S, q, qa.rec, NUL, 0, 0, false);
-          }
-          continue;
-        }
-        // T *drop: the callee releases the owned fields (a destructor of a
-        // struct the caller owns, like Rust's drop_in_place). They must
-        // hold values (or null) now, and are moved out afterwards: using
-        // them is an error until they are set again (an init function, or
-        // an assignment).
-        if (q >= 0 && known && pa.is_drop && struct_owns(F, &qa)) {
-          if (F->reporting) {
-            int32_t un = field_with(F, S, q, qa.rec, UNINIT, 0);
-            if (un >= 0)
-              err(F, aloc, LENDLE_D_UseUninit, 1, place_name(F, un), NULL);
-          }
-          erase_live(F, S, q);
-          if (p_depth(F, q) == 1)
-            ivec_erase_sorted(&S->fresh, p_root(F, q));
-          set_fields(F, S, q, qa.rec, MOVED, aloc, 0, true);
-          const struct iset *as = aliases(F, S, q);
-          for (uint32_t k = 0; k < iset_size(as); k++) {
-            if (as->v[k] == ALIAS_UNKNOWN)
-              continue;
-            erase_live(F, S, as->v[k]);
-            set_fields(F, S, as->v[k], qa.rec, MOVED, aloc, 0, true);
-          }
-          continue;
-        }
-        if (q >= 0) {
-          // an init function fills in fields that were moved out or
-          // dropped too; any other callee is taken to leave those alone
-          bool init = known && pa.is_uninit;
-          if (init)
-            erase_sub(F, S, q);
-          else
-            erase_live(F, S, q);
-          if (p_depth(F, q) == 1)
-            ivec_erase_sorted(&S->fresh, p_root(F, q));
-          // a local struct's owned fields are still owned afterwards, and
-          // so are those of a struct inside fresh memory (an init function)
-          if (!p_has_deref(F, q) || ivec_has_sorted(&S->fresh, p_root(F, q)))
-            own_fields_init(F, S, q, aloc, !init);
-          const struct iset *as = aliases(F, S, q);
-          for (uint32_t k = 0; k < iset_size(as); k++) {
-            if (as->v[k] == ALIAS_UNKNOWN)
-              continue;
-            if (init)
-              erase_sub(F, S, as->v[k]);
-            else
-              erase_live(F, S, as->v[k]);
-            if (!p_has_deref(F, as->v[k]))
-              own_fields_init(F, S, as->v[k], aloc, !init);
-          }
-        }
-      }
-      continue;
-    }
-    if (known)
-      for (uint32_t j = 0; j < sig->pargs[i].n; j++)
-        lt_union(A, &byLt, sig->pargs[i].v[j], v.inner);
-    if (v.own_temp && F->reporting)
-      err(F, aloc, LENDLE_D_OwnTempBorrowed, 1, callee_name(F, v.callee, ""), NULL);
+      if (v.own_temp && F->reporting)
+        err(F, aloc, LENDLE_D_OwnTempBorrowed, 1, callee_name(F, v.callee, ""), NULL);
+    } while (0);
+    if (cond)
+      cond_effect(F, S, &none, &v, &sig->params[i], site, aloc);
   }
 
   // A trusted callee (libc) given &p for a T ** parameter may store in p a
@@ -3110,6 +3383,9 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
         struct loan L = F->loans[created[i].v[c]];
         for (uint32_t j = 0; j < na; j++) {
           if (j == i)
+            continue;
+          // memmove's two pointers may overlap (Rust's copy_within)
+          if (sig->builtin == B_MEMMOVE && i + j == 1)
             continue;
           // what the argument carries inside (a struct value's borrowed
           // fields, what *pp points to) counts too
@@ -3222,8 +3498,8 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
         res.fresh = !given;
       }
       res.zeroed = sig->builtin == B_ZALLOC;
-      if (sig->builtin == B_REALLOC && na > 0)
-        res.inner = av[0].inner; // the block keeps what was stored in it
+      if (sig->builtin == B_REALLOC && sig->take >= 0 && (uint32_t)sig->take < na)
+        res.inner = av[sig->take].inner; // the block keeps what was stored in it
       for (uint32_t j = 0; j < sig->rargs.n; j++)
         res.inner = iset_union(A, res.inner, lt_get(A, &byLt, sig->rargs.v[j]));
     } else if (ann_borrow(&r)) {
@@ -3259,7 +3535,34 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
 
   if ((res.own_temp || res.own_struct) && (n->flags & LENDLE_F_DISCARDED))
     err(F, n->loc, LENDLE_D_OwnTempDiscarded, 1, callee_name(F, sig->name, ""), NULL);
+  if (site)
+    res.status = iset_one(A, site);
   return res;
+}
+
+// Whether returning node A is a success or a failure of this function
+// (OUT_*), or the status of call site s with the same idea of success
+// (-s: `return g(&x);`, `rc = g(&x); return rc;`).
+lifetimes(r) static int32_t ret_outcome(struct LT(fa, r) *F, const struct LT(state, r) *S,
+                                        int32_t a) {
+  const struct lendle_node *rn = &F->nodes[a];
+  if (rn->flags & LENDLE_F_ICONST)
+    return self_outcome(F, LENDLE_REL_EQ, rn->ival);
+  struct LT(absval, r) v = val(F, a);
+  if (v.k == V_NULL)
+    return self_outcome(F, LENDLE_REL_EQ, 0);
+  if (v.okc)
+    return v.okc;
+  if (F->self->ret.is_ptr && v.has_place && ann_own(&v.ann) && !v.derived &&
+      lookup_own(F, S, v.place).bits == NUL)
+    return self_outcome(F, LENDLE_REL_EQ, 0);
+  if (iset_size(v.status) == 1 && v.status->v[0] > 0) {
+    int32_t site = v.status->v[0];
+    const struct LT(sig, r) *cs = &F->sigs[F->nodes[F->site_node[site]].sig];
+    if (cs->ok_rel == F->self->ok_rel && cs->ok_k == F->self->ok_k)
+      return -site;
+  }
+  return OUT_UNKNOWN;
 }
 
 lifetimes(r) static void return_stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
@@ -3268,6 +3571,8 @@ lifetimes(r) static void return_stmt(struct LT(fa, r) *F, struct LT(state, r) *S
   const struct lendle_node *n = &nodes[e];
   if (n->a < 0)
     return;
+  if (F->self->status && F->cur_block >= 0)
+    F->ret_out[F->cur_block] = ret_outcome(F, S, n->a);
   struct LT(absval, r) v = val(F, n->a);
   const struct LT(sig, r) *self = F->self;
   struct ann r = self->ret;
@@ -3510,8 +3815,11 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
         if (through_ref(F, p, p_depth(F, p)))
           err(F, n->loc, LENDLE_D_AssignThroughRef, 1, place_name(F, p), NULL);
         access(F, S, p, A_WRITE, n->loc, -1);
-        if (p_depth(F, p) == 0)
+        if (p_depth(F, p) == 0) {
           v.outer = vm_get(&S->outer, p_root(F, p)); // p++ on a borrow keeps its loans
+          vm_erase(&S->status, p_root(F, p));
+          vm_erase(&S->okv, p_root(F, p));
+        }
       }
       v.k = V_SCALAR;
     } else if (n->op != LENDLE_U_DEREF) {
@@ -3542,6 +3850,10 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
           err(F, n->loc, LENDLE_D_AssignThroughRef, 1, place_name(F, p), NULL);
         access(F, S, p, A_READ, n->loc, -1);
         access(F, S, p, A_WRITE, n->loc, -1);
+        if (p_depth(F, p) == 0) {
+          vm_erase(&S->status, p_root(F, p));
+          vm_erase(&S->okv, p_root(F, p));
+        }
       }
       v.k = V_SCALAR;
     } else if (n->op == LENDLE_B_COMMA) {
@@ -3568,6 +3880,8 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
     v.outer = iset_union(A, v.outer, b.outer);
     v.inner = iset_union(A, v.inner, b.inner);
     v.marks = iset_union(A, v.marks, b.marks);
+    v.status = NULL;
+    v.okc = a.okc == b.okc ? a.okc : OUT_UNKNOWN;
     v.own_temp = a.own_temp || b.own_temp;
     if (a.k == V_NULL && b.k == V_NULL)
       v.k = V_NULL;
@@ -3607,6 +3921,11 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
   }
   if ((n->flags & LENDLE_F_NPC) && !(n->flags & LENDLE_F_INT))
     v.k = V_NULL;
+  // CURLE_OK, -1, NULL: as this function's result, a success or not
+  if (n->flags & LENDLE_F_ICONST)
+    v.okc = self_outcome(F, LENDLE_REL_EQ, n->ival);
+  else if (v.k == V_NULL)
+    v.okc = self_outcome(F, LENDLE_REL_EQ, 0);
   F->vals[e] = v;
   F->has_val[e] = 1;
 }
@@ -3671,6 +3990,8 @@ lifetimes(r) static void lifetime_ends(struct LT(fa, r) *F, struct LT(state, r) 
   vm_erase(&S->marks, v);
   vm_erase(&S->alias, v);
   vm_erase(&S->same, v);
+  vm_erase(&S->status, v);
+  vm_erase(&S->okv, v);
   ivec_erase_sorted(&S->fresh, v);
   erase_sub(F, S, v);
   bool found;
@@ -3698,6 +4019,106 @@ lifetimes(r) static void transfer(struct LT(fa, r) *F, struct LT(state, r) *S,
 // ---------------------------------------------------------------------------
 // Function exit, branch refinement, the driver
 
+lifetimes(r) static void apply_site(struct LT(fa, r) *F, struct LT(state, r) *S, int32_t site,
+                                    uint8_t out);
+
+// What parameter P (annotation a) must have done by a return, when its
+// effect happens there: an owned parameter is consumed, an uninit one
+// filled, a drop one emptied, a clear one emptied and nulled. Whether it
+// reported something.
+lifetimes(r) static bool param_done(struct LT(fa, r) *F, const struct LT(state, r) *S, int32_t p,
+                                    const struct ann *a, lendle_loc loc) {
+  const struct lendle_var *vars = F->vars;
+  bool hit = false;
+  if (ann_own(a) && !a->is_array) {
+    struct owninfo o = lookup_own(F, S, p);
+    if (o.bits & INIT)
+      if ((hit = err(F, loc, LENDLE_D_LeakParam, 1, var_name(F, p), NULL)))
+        note(F, vars[p].loc, LENDLE_N_DeclaredHere, 1, var_name(F, p));
+  }
+  if (!a->is_ptr)
+    return hit;
+  int32_t d = p_deref(F, p);
+  // T *uninit p: every owned field it reaches is set before returning
+  if (a->is_uninit && a->rec >= 0 && rec_has_own(F, a->rec, 0)) {
+    int32_t f = field_with(F, S, d, a->rec, UNINIT, 0);
+    if (f >= 0 && (hit = err(F, loc, LENDLE_D_UninitAtReturn, 2, place_name(F, f), var_name(F, p))))
+      note(F, vars[p].loc, LENDLE_N_DeclaredHere, 1, var_name(F, p));
+  }
+  // T *own *uninit out: *out is set (or null) before returning
+  if (a->is_uninit && a->inner_kind == LENDLE_PK_OWN && (lookup_own(F, S, d).bits & UNINIT))
+    if ((hit = err(F, loc, LENDLE_D_UninitAtReturn, 2, place_name(F, d), var_name(F, p))))
+      note(F, vars[p].loc, LENDLE_N_DeclaredHere, 1, var_name(F, p));
+  // T *drop p: every owned field it reaches is freed, moved out or null
+  // before returning
+  if (a->is_drop && a->rec >= 0 && rec_has_own(F, a->rec, 0)) {
+    int32_t f = field_with(F, S, d, a->rec, INIT, 0);
+    if (f >= 0 && (hit = err(F, loc, LENDLE_D_DropAtReturn, 2, place_name(F, f), var_name(F, p))))
+      note(F, vars[p].loc, LENDLE_N_DeclaredHere, 1, var_name(F, p));
+  }
+  // T *clear p: every owned field it reaches is null before returning
+  // (freed and reset, or never set); T *own *clear p: *p is
+  if (a->is_clear) {
+    int32_t f = -1, g = -1;
+    if (a->inner_kind == LENDLE_PK_OWN) {
+      uint8_t bits = lookup_own(F, S, d).bits;
+      f = (bits & (INIT | UNKNOWN)) ? d : -1;
+      g = (bits & (MOVED | FREED | UNINIT)) ? d : -1;
+    } else if (a->rec >= 0 && rec_has_own(F, a->rec, 0)) {
+      f = field_with(F, S, d, a->rec, INIT | UNKNOWN, 0);
+      g = field_with(F, S, d, a->rec, MOVED | FREED | UNINIT, 0);
+    }
+    if (f >= 0) {
+      if ((hit = err(F, loc, LENDLE_D_ClearAtReturn, 2, place_name(F, f), var_name(F, p))))
+        note(F, vars[p].loc, LENDLE_N_DeclaredHere, 1, var_name(F, p));
+    } else if (g >= 0) {
+      struct owninfo o = lookup_own(F, S, g);
+      if ((hit = err(F, loc, LENDLE_D_ClearNotNull, 2, place_name(F, g), var_name(F, p))) && o.where)
+        note(F, o.where, (o.bits & FREED) ? LENDLE_N_FreedHere : LENDLE_N_MovedHere, 0, NULL);
+    }
+  }
+  return hit;
+}
+
+// ...and when it doesn't happen (an on_ok parameter on a return that
+// fails, `word`): an owned parameter is still the caller's, an
+// out-parameter or init function leaves nothing owned (untouched, or
+// null), and a drop or clear parameter is left valid, as any mutable
+// borrow.
+lifetimes(r) static bool param_untouched(struct LT(fa, r) *F, const struct LT(state, r) *S,
+                                         int32_t p, const struct ann *a, lendle_loc loc,
+                                         const char *word) {
+  bool hit = false;
+  if (ann_own(a) && !a->is_array) {
+    struct owninfo o = lookup_own(F, S, p);
+    if ((o.bits & (MOVED | FREED)) &&
+        (hit = err(F, loc, LENDLE_D_StatusKept, 2, var_name(F, p), word)) && o.where)
+      note(F, o.where, (o.bits & FREED) ? LENDLE_N_FreedHere : LENDLE_N_MovedHere, 0, NULL);
+    return hit;
+  }
+  if (!a->is_ptr)
+    return hit;
+  int32_t d = p_deref(F, p);
+  int32_t f = -1;
+  if (a->is_uninit && a->inner_kind == LENDLE_PK_OWN) {
+    if (lookup_own(F, S, d).bits & (INIT | MOVED | FREED | UNKNOWN))
+      f = d;
+  } else if (a->is_uninit && a->rec >= 0 && rec_has_own(F, a->rec, 0)) {
+    f = field_with(F, S, d, a->rec, INIT | MOVED | FREED | UNKNOWN, 0);
+  } else if ((a->is_drop || a->is_clear) && a->rec >= 0 && rec_has_own(F, a->rec, 0)) {
+    int32_t g = field_with(F, S, d, a->rec, MOVED | FREED, 0);
+    if (g >= 0) {
+      struct owninfo o = lookup_own(F, S, g);
+      if ((hit = err(F, loc, LENDLE_D_MovedOutOfBorrow, 1, place_name(F, g), NULL)) && o.where)
+        note(F, o.where, (o.bits & FREED) ? LENDLE_N_FreedHere : LENDLE_N_MovedHere, 0, NULL);
+    }
+    return hit;
+  }
+  if (f >= 0)
+    hit = err(F, loc, LENDLE_D_StatusNotTaken, 2, place_name(F, f), word);
+  return hit;
+}
+
 lifetimes(r) static void exit_checks(struct LT(fa, r) *F, struct LT(state, r) *S,
                                      int32_t b) {
   const struct lendle_fn *fn = F->fn;
@@ -3715,35 +4136,52 @@ lifetimes(r) static void exit_checks(struct LT(fa, r) *F, struct LT(state, r) *S
   bool saved = F->reporting;
   if (F->reporting && diag_unchecked(F->D, loc))
     F->reporting = false;
+  // A function with status-correlated effects: what this return is. A
+  // constant or a tested status is one outcome; the status of a call with
+  // the same idea of success is both, each with that call's effects as
+  // they are then; anything else may be either, so both outcomes'
+  // requirements apply.
+  const struct LT(state, r) *Sok = S;
+  const struct LT(state, r) *Serr = S;
+  struct LT(state, r) sok, serr;
+  memset(&sok, 0, sizeof sok);
+  memset(&serr, 0, sizeof serr);
+  bool either = false;
+  if (F->self->status) {
+    int32_t ro = F->ret_out[b];
+    if (ro == OUT_OK) {
+      Serr = NULL;
+    } else if (ro == OUT_ERR) {
+      Sok = NULL;
+    } else if (ro < 0) {
+      state_copy(F->A, &sok, S);
+      apply_site(F, &sok, -ro, OUT_OK);
+      state_copy(F->A, &serr, S);
+      apply_site(F, &serr, -ro, OUT_ERR);
+      Sok = &sok;
+      Serr = &serr;
+    } else {
+      either = true;
+    }
+  }
   for (uint32_t i = 0; i < fn->params.n; i++) {
     int32_t p = fn->params.v[i];
     struct ann a = var_ann(F, p);
-    if (ann_own(&a) && !a.is_array) {
-      struct owninfo o = lookup_own(F, S, p);
-      if (o.bits & INIT)
-        if (err(F, loc, LENDLE_D_LeakParam, 1, var_name(F, p), NULL))
-          note(F, vars[p].loc, LENDLE_N_DeclaredHere, 1, var_name(F, p));
+    if (a.when == LENDLE_WHEN_ALWAYS || !F->self->status) {
+      param_done(F, S, p, &a, loc);
+      continue;
     }
-    // T *uninit p: every owned field it reaches is set before returning
-    if (a.is_uninit && a.is_ptr && a.rec >= 0 && rec_has_own(F, a.rec, 0)) {
-      int32_t f = field_with(F, S, p_deref(F, p), a.rec, UNINIT, 0);
-      if (f >= 0 && err(F, loc, LENDLE_D_UninitAtReturn, 2, place_name(F, f), var_name(F, p)))
-        note(F, vars[p].loc, LENDLE_N_DeclaredHere, 1, var_name(F, p));
-    }
-    // T *own *uninit out: *out is set (or null) before returning
-    if (a.is_uninit && a.is_ptr && a.inner_kind == LENDLE_PK_OWN &&
-        (lookup_own(F, S, p_deref(F, p)).bits & UNINIT)) {
-      int32_t d = p_deref(F, p);
-      if (err(F, loc, LENDLE_D_UninitAtReturn, 2, place_name(F, d), var_name(F, p)))
-        note(F, vars[p].loc, LENDLE_N_DeclaredHere, 1, var_name(F, p));
-    }
-    // T *drop p: every owned field it reaches is freed, moved out or null
-    // before returning
-    if (a.is_drop && a.is_ptr && a.rec >= 0 && rec_has_own(F, a.rec, 0)) {
-      int32_t f = field_with(F, S, p_deref(F, p), a.rec, INIT, 0);
-      if (f >= 0 && err(F, loc, LENDLE_D_DropAtReturn, 2, place_name(F, f), var_name(F, p)))
-        note(F, vars[p].loc, LENDLE_N_DeclaredHere, 1, var_name(F, p));
-    }
+    bool when_ok = a.when == LENDLE_WHEN_OK;
+    const struct LT(state, r) *Sdo = when_ok ? Sok : Serr;
+    const struct LT(state, r) *Snot = when_ok ? Serr : Sok;
+    bool hit = false;
+    if (Sdo)
+      hit = param_done(F, Sdo, p, &a, loc);
+    if (Snot)
+      hit = param_untouched(F, Snot, p, &a, loc, when_ok ? "fails" : "succeeds") || hit;
+    if (hit && either)
+      note(F, loc, LENDLE_N_Info, 1,
+           "this return may succeed or fail: return a constant, or test the status first");
   }
   for (uint32_t i = 0; i < S->owned.n; i++) {
     struct ownent o = S->owned.v[i];
@@ -3759,10 +4197,14 @@ lifetimes(r) static void exit_checks(struct LT(fa, r) *F, struct LT(state, r) *S
       continue;
     if (!is_borrow_var(F, root))
       continue;
-    // a drop parameter's owned fields are meant to be gone
+    // a drop parameter's owned fields are meant to be gone, and a clear
+    // parameter's are checked above (both, when their effect depends on
+    // the status, on the returns where it doesn't happen too)
     struct ann ra = var_ann(F, root);
-    if (ra.is_drop && p_depth(F, op) >= 2 && fields_only(F, op, 1))
+    if ((ra.is_drop || ra.is_clear) && p_depth(F, op) >= 2 && fields_only(F, op, 1))
       continue;
+    if (ra.is_clear && ra.inner_kind == LENDLE_PK_OWN && p_depth(F, op) == 1)
+      continue; // T *own *clear pp: *pp is checked above too
     if (err(F, loc, LENDLE_D_MovedOutOfBorrow, 1, place_name(F, op), NULL))
       note(F, o.where, (o.bits & FREED) ? LENDLE_N_FreedHere : LENDLE_N_MovedHere, 0, NULL);
   }
@@ -3791,8 +4233,8 @@ lifetimes(r) static void refine_own(struct LT(fa, r) *F, struct LT(state, r) *S,
 }
 
 // Null refinement on the edge to successor number `succ`.
-lifetimes(r) static void refine(struct LT(fa, r) *F, struct LT(state, r) *S,
-                                int32_t b, uint32_t succ) {
+lifetimes(r) static void refine_null(struct LT(fa, r) *F, struct LT(state, r) *S,
+                                     int32_t b, uint32_t succ) {
   const struct lendle_block *bb = &F->blocks[b];
   if (bb->succs.n != 2 || bb->null_node < 0)
     return;
@@ -3816,6 +4258,99 @@ lifetimes(r) static void refine(struct LT(fa, r) *F, struct LT(state, r) *S,
       set_own(F, S, p_deref(F, p), NUL, 0);
     }
   }
+}
+
+static uint8_t neg_rel(uint8_t r) {
+  switch (r) {
+  case LENDLE_REL_EQ: return LENDLE_REL_NE;
+  case LENDLE_REL_NE: return LENDLE_REL_EQ;
+  case LENDLE_REL_LT: return LENDLE_REL_GE;
+  case LENDLE_REL_LE: return LENDLE_REL_GT;
+  case LENDLE_REL_GT: return LENDLE_REL_LE;
+  case LENDLE_REL_GE: return LENDLE_REL_LT;
+  default: return LENDLE_REL_NONE;
+  }
+}
+
+// What taking successor `succ` of block BB says about its tested value,
+// as a status that succeeds when `x prel pk`.
+static uint8_t edge_outcome(const struct lendle_block *bb, uint32_t succ, uint8_t prel,
+                            int64_t pk) {
+  struct rset P = rel_set(prel, pk);
+  if (bb->case_kind) {
+    uint8_t kind = bb->case_kind[succ];
+    if (kind == 1)
+      return outcome(rel_set(LENDLE_REL_EQ, bb->case_k[succ]), P);
+    if (kind != 2 || (prel != LENDLE_REL_EQ && prel != LENDLE_REL_NE))
+      return OUT_UNKNOWN;
+    // default: none of the cases, so not pk if that is one of them
+    for (uint32_t j = 0; j < bb->succs.n; j++)
+      if (bb->case_kind[j] == 1 && bb->case_k[j] == pk)
+        return prel == LENDLE_REL_EQ ? OUT_ERR : OUT_OK;
+    return OUT_UNKNOWN;
+  }
+  if (bb->succs.n != 2 || bb->cond_rel == LENDLE_REL_NONE)
+    return OUT_UNKNOWN;
+  uint8_t rel = succ == 0 ? bb->cond_rel : neg_rel(bb->cond_rel);
+  return outcome(rel_set(rel, bb->cond_k), P);
+}
+
+// The effects of call site SITE as they are when it succeeded (failed).
+lifetimes(r) static void apply_site(struct LT(fa, r) *F, struct LT(state, r) *S, int32_t site,
+                                    uint8_t out) {
+  (void)F;
+  for (uint32_t i = 0; i < S->owned.n; i++) {
+    struct ownent *o = &S->owned.v[i];
+    if (o->ver != site)
+      continue;
+    uint8_t nb = out == OUT_OK ? o->okb : o->errb;
+    if (nb)
+      o->bits = nb;
+  }
+}
+
+// Status refinement on the edge to successor `succ`: if the branch tests
+// the status of a call with status-correlated effects (`rc = f(&out); if
+// (rc) ...`, `if (f(&out) != CURLE_OK)`, `switch (rc)`), its effects are
+// what they are on that outcome. The value must have come from that one
+// call on every path, and an ownership entry only changes if nothing has
+// touched it since the call (its tag says so). In a function that has
+// status-correlated effects itself, the test also says what returning the
+// variable would mean.
+lifetimes(r) static void refine_status(struct LT(fa, r) *F, struct LT(state, r) *S,
+                                       int32_t b, uint32_t succ) {
+  const struct lendle_block *bb = &F->blocks[b];
+  if (bb->cond_node < 0)
+    return;
+  const struct lendle_node *cn = &F->nodes[bb->cond_node];
+  const struct iset *st = NULL;
+  int32_t var = -1;
+  if (cn->kind == LENDLE_N_VAR) {
+    if (cn->var < 0 || !F->vars[cn->var].local || F->vars[cn->var].addr_taken)
+      return;
+    var = cn->var;
+    st = vm_get(&S->status, var);
+  } else {
+    st = val(F, bb->cond_node).status;
+  }
+  if (var >= 0 && F->self->status) {
+    uint8_t o = edge_outcome(bb, succ, F->self->ok_rel, F->self->ok_k);
+    if (o)
+      vm_set(F->A, &S->okv, var, iset_one(F->A, o));
+  }
+  if (iset_size(st) != 1 || st->v[0] <= 0)
+    return;
+  int32_t site = st->v[0];
+  const struct LT(sig, r) *cs = &F->sigs[F->nodes[F->site_node[site]].sig];
+  uint8_t o = edge_outcome(bb, succ, cs->ok_rel, cs->ok_k);
+  if (o)
+    apply_site(F, S, site, o);
+}
+
+lifetimes(r) static void refine(struct LT(fa, r) *F, struct LT(state, r) *S,
+                                int32_t b, uint32_t succ) {
+  refine_null(F, S, b, succ);
+  refine_status(F, S, b, succ);
 }
 
 lifetimes(r) static void entry_state(struct LT(fa, r) *F, struct LT(state, r) *S) {
@@ -3865,6 +4400,12 @@ lifetimes(r) static void prune(struct LT(fa, r) *F, struct LT(state, r) *S,
   for (uint32_t i = S->same.n; i-- > 0;)
     if (!live_in_has(F, b, S->same.v[i].var))
       vm_erase(&S->same, S->same.v[i].var);
+  for (uint32_t i = S->status.n; i-- > 0;)
+    if (!live_in_has(F, b, S->status.v[i].var))
+      vm_erase(&S->status, S->status.v[i].var);
+  for (uint32_t i = S->okv.n; i-- > 0;)
+    if (!live_in_has(F, b, S->okv.v[i].var))
+      vm_erase(&S->okv, S->okv.v[i].var);
   struct LT(vmap, r) *mut(_) maps[4] = {&S->outer, &S->inner, &S->marks, &S->alias};
   for (int m = 0; m < 4; m++) {
     struct LT(vmap, r) *vm = maps[m];
@@ -3936,6 +4477,7 @@ lifetimes(r) static void run_block(struct LT(fa, r) *F, struct LT(state, r) *S,
   vm_drop_empty(&S->marks);
   vm_drop_empty(&S->alias);
   vm_drop_empty(&S->same);
+  vm_drop_empty(&S->okv);
   F->def_cur = -1;
   F->reporting = false;
 }
@@ -4461,6 +5003,9 @@ lifetimes(r) void analyze_fn(const struct arena *A, const struct LT(tuctx, r) *T
   F.cur = arena_zalloc(A, F.nwords * sizeof(uint64_t));
   F.block_stamp = arena_zalloc(A, (fn->nblocks + 1) * sizeof(uint32_t));
   F.var_stamp = arena_zalloc(A, (fn->nvars + 1) * sizeof(uint32_t));
+  F.site_of = arena_zalloc(A, fn->nnodes + 1);
+  F.site_node = arena_zalloc(A, 256 * sizeof(int32_t));
+  F.ret_out = arena_zalloc(A, (fn->nblocks + 1) * sizeof(int32_t));
 
   double t0 = prof_now();
   compute_use_def(&F);

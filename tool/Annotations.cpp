@@ -71,16 +71,20 @@ static QualType peel(QualType T, std::vector<const AnnotateTypeAttr *> *out) {
 
 static void applyPtrAttrs(const std::vector<const AnnotateTypeAttr *> &attrs,
                           PK &kind, std::string &lt, bool *isUninit = nullptr,
-                          bool *isDrop = nullptr) {
+                          bool *isDrop = nullptr, bool *isClear = nullptr,
+                          int *when = nullptr) {
   for (auto *A : attrs) {
     llvm::StringRef n = A->getAnnotation();
-    if (n == "lendle.uninit" || n == "lendle.drop") {
+    if (n == "lendle.on_ok" || n == "lendle.on_err") {
+      if (when)
+        *when = n == "lendle.on_ok" ? 1 : 2;
+    } else if (n == "lendle.uninit" || n == "lendle.drop" || n == "lendle.clear") {
       // a mutable borrow (of the elided lifetime unless mut(a) says which)
       if (kind == PK::None) {
         kind = PK::Mut;
         lt = "_";
       }
-      bool *flag = n == "lendle.uninit" ? isUninit : isDrop;
+      bool *flag = n == "lendle.uninit" ? isUninit : n == "lendle.drop" ? isDrop : isClear;
       if (flag)
         *flag = true;
     } else if (n == "lendle.own") {
@@ -134,7 +138,7 @@ Ann readAnn(QualType T) {
   }
   if (auto *PT = dyn_cast<PointerType>(T.getTypePtr())) {
     r.isPtr = true;
-    applyPtrAttrs(attrs, r.kind, r.lt, &r.isUninit, &r.isDrop);
+    applyPtrAttrs(attrs, r.kind, r.lt, &r.isUninit, &r.isDrop, &r.isClear, &r.when);
     QualType pe = PT->getPointeeType();
     r.pointeeConst = pe.getCanonicalType().isConstQualified();
     r.fnPtr = pe->isFunctionType();
@@ -166,6 +170,14 @@ std::vector<std::string> declLifetimes(const Decl *D) {
           if (std::find(out.begin(), out.end(), s) == out.end())
             out.push_back(s);
   return out;
+}
+
+const AnnotateAttr *declAnnotation(const Decl *D, llvm::StringRef name) {
+  for (const Decl *R : D->redecls())
+    for (auto *A : R->specific_attrs<AnnotateAttr>())
+      if (A->getAnnotation() == name)
+        return A;
+  return nullptr;
 }
 
 bool hasDeclAnnotation(const Decl *D, llvm::StringRef name) {

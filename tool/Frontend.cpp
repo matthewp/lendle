@@ -40,6 +40,17 @@
 #undef LT
 #undef region_mark
 #undef region_release
+#undef uninit
+#undef drop
+#undef clear
+#undef on_ok
+#undef on_err
+#undef ok_if
+#undef ok_unless
+#undef alloc_like
+#undef zalloc_like
+#undef realloc_like
+#undef dealloc_like
 
 using namespace clang;
 
@@ -111,6 +122,10 @@ static const DiagSpec kDiags[] = {
     {DiagnosticsEngine::Error, "'%0' is moved out of a borrowed struct and not replaced before '%1' changes or goes out of scope"},
     {DiagnosticsEngine::Error, "'%0' is not initialized before returning, but '%1' is an uninit parameter"},
     {DiagnosticsEngine::Error, "'%0' still holds an owned pointer when the function returns, but '%1' is a drop parameter: free it, move it out or set it to NULL"},
+    {DiagnosticsEngine::Error, "'%0' still holds an owned pointer when the function returns, but '%1' is a clear parameter: free it and set it to NULL"},
+    {DiagnosticsEngine::Error, "'%0' is freed or moved out but not set to NULL when the function returns, but '%1' is a clear parameter: the caller may use it again"},
+    {DiagnosticsEngine::Error, "owned parameter '%0' is moved or freed, but the caller keeps it on a return that %1"},
+    {DiagnosticsEngine::Error, "'%0' holds an owned pointer on a return that %1, but the caller doesn't take it then: free it or set it to NULL"},
     {DiagnosticsEngine::Error, "passing '%0' as uninit leaks '%1', which still holds an owned pointer"},
     {DiagnosticsEngine::Error, "'%0' doesn't match the function pointer type it is converted to: %1"},
     {DiagnosticsEngine::Error, "cannot store a borrowed pointer in owned '%0'"},
@@ -161,6 +176,9 @@ static const DiagSpec kDiags[] = {
     {DiagnosticsEngine::Error, "'%0' returns owned memory, but its return type has no 'own' (an unannotated pointer result is a borrow of its pointer parameter); write 'own' after the '*'"},
     {DiagnosticsEngine::Error, "field '%0' needs lifetime arguments for 'struct %1', which has lifetime parameters: write LT(%1, a) with lifetimes(a) on the containing struct"},
     {DiagnosticsEngine::Error, "this declaration of '%0' doesn't have the annotations of its definition: code that sees only this declaration is checked against a different signature"},
+    {DiagnosticsEngine::Error, "'%0' has on_ok or on_err parameters but doesn't return a pointer: say what success is with ok_if(K) or ok_unless(K)"},
+    {DiagnosticsEngine::Error, "on_ok/on_err on parameter '%0' of '%1' changes nothing: it applies to own, uninit, drop and clear parameters and T *own *uninit out-parameters"},
+    {DiagnosticsEngine::Error, "'%0' is %1 but has no pointer parameter to take"},
     {DiagnosticsEngine::Error, "lendle gave up on '%0': its dataflow did not settle within the iteration limit, so it is not fully checked"},
     {DiagnosticsEngine::Note, "moved here"},
     {DiagnosticsEngine::Note, "freed here"},
@@ -195,6 +213,8 @@ struct TUBuilder {
   std::deque<std::vector<lendle_node>> nodeLists;
   std::deque<std::vector<lendle_elem>> elemLists;
   std::deque<std::vector<lendle_block>> blockLists;
+  std::deque<std::vector<int64_t>> caseKs;
+  std::deque<std::vector<uint8_t>> caseKinds;
 
   std::vector<lendle_type> types;
   llvm::DenseMap<void *, lendle_id> typeIds;
@@ -386,6 +406,8 @@ struct TUBuilder {
     t.is_void = T->isVoidType();
     t.is_uninit = a.isUninit;
     t.is_drop = a.isDrop;
+    t.is_clear = a.isClear;
+    t.when = (uint8_t)a.when;
     t.kind = (uint8_t)a.kind;
     t.inner_kind = (uint8_t)a.innerKind;
     t.lt = a.lt.empty() ? -1 : str(a.lt);
@@ -455,7 +477,8 @@ struct TUBuilder {
 
   static bool annotatedAt(QualType T) {
     Ann a = readAnn(T);
-    return a.kind != PK::None || !a.args.empty() || a.isUninit || a.isDrop;
+    return a.kind != PK::None || !a.args.empty() || a.isUninit || a.isDrop || a.isClear ||
+           a.when;
   }
 
   static bool sigHasAnn(const FunctionDecl *FD) {
@@ -515,6 +538,31 @@ struct TUBuilder {
     s.unsafe_fn = markedUnsafe(FD);
     s.is_main = FD->isMain();
     s.ret = typeId(writtenResult(best));
+    // ok_if(K) / ok_unless(K): K is a constant expression (an enum, 0,
+    // true, NULL), which clang has checked
+    s.ok_rel = LENDLE_REL_NONE;
+    for (const char *nm : {"lendle.ok_if", "lendle.ok_unless"})
+      if (const AnnotateAttr *A = declAnnotation(FD, nm); A && A->args_size()) {
+        const Expr *K = *A->args_begin();
+        int64_t k = 0;
+        Expr::EvalResult R;
+        if (K->EvaluateAsInt(R, C))
+          k = R.Val.getInt().getExtValue();
+        else if (!K->isNullPointerConstant(C, Expr::NPC_ValueDependentIsNotNull))
+          continue;
+        s.ok_rel = nm[10] == 'i' ? LENDLE_REL_EQ : LENDLE_REL_NE;
+        s.ok_k = k;
+        // a bool result: true is anything but 0
+        if (writtenResult(best)->isBooleanType() && k != 0) {
+          s.ok_rel = s.ok_rel == LENDLE_REL_EQ ? LENDLE_REL_NE : LENDLE_REL_EQ;
+          s.ok_k = 0;
+        }
+      }
+    s.alloc = hasDeclAnnotation(FD, "lendle.alloc_like")     ? LENDLE_ALLOC_ALLOC
+              : hasDeclAnnotation(FD, "lendle.zalloc_like")  ? LENDLE_ALLOC_ZALLOC
+              : hasDeclAnnotation(FD, "lendle.realloc_like") ? LENDLE_ALLOC_REALLOC
+              : hasDeclAnnotation(FD, "lendle.dealloc_like") ? LENDLE_ALLOC_DEALLOC
+                                                             : LENDLE_ALLOC_NONE;
     std::vector<lendle_id> ps;
     for (auto *P : best->parameters())
       ps.push_back(typeId(P->getType()));
@@ -680,9 +728,19 @@ private:
           out->push_back(VD);
         return true;
       }
+      std::set<const VarDecl *> *taken;
+      bool VisitUnaryOperator(UnaryOperator *U) {
+        if (U->getOpcode() == UO_AddrOf)
+          if (auto *DRE = dyn_cast<DeclRefExpr>(U->getSubExpr()->IgnoreParenImpCasts()))
+            if (auto *VD = dyn_cast<VarDecl>(DRE->getDecl()))
+              taken->insert(VD);
+        return true;
+      }
     } vis;
     std::vector<const VarDecl *> all;
+    std::set<const VarDecl *> taken;
     vis.out = &all;
+    vis.taken = &taken;
     for (auto *P : FD->parameters())
       all.push_back(P);
     vis.TraverseStmt(FD->getBody());
@@ -694,6 +752,8 @@ private:
     all.erase(std::unique(all.begin(), all.end()), all.end());
     for (const VarDecl *VD : all)
       addVar(VD);
+    for (const VarDecl *VD : taken)
+      vars[addVar(VD)].addr_taken = true;
   }
 
   lendle_id addVar(const VarDecl *VD) {
@@ -922,10 +982,27 @@ private:
       kind = LENDLE_N_FULL;
       a = node(FE->getSubExpr());
     }
+    // integer constants as written (CURLE_OK, -1, 0): what a status is
+    int64_t ival = 0;
+    {
+      const Expr *L = E;
+      if (auto *UO = dyn_cast<UnaryOperator>(L); UO && UO->getOpcode() == UO_Minus)
+        L = UO->getSubExpr()->IgnoreParenImpCasts();
+      bool leaf = isa<IntegerLiteral>(L) || isa<CharacterLiteral>(L);
+      if (auto *DRE = dyn_cast<DeclRefExpr>(L))
+        leaf = isa<EnumConstantDecl>(DRE->getDecl());
+      Expr::EvalResult ER;
+      if (leaf && E->getType()->isIntegralOrEnumerationType() && !E->isValueDependent() &&
+          E->EvaluateAsInt(ER, C)) {
+        flags |= LENDLE_F_ICONST;
+        ival = ER.Val.getInt().getExtValue();
+      }
+    }
     lendle_node &n = nodes[id];
     n.kind = kind;
     n.op = op;
     n.flags = flags;
+    n.ival = ival;
     n.type = type;
     n.a = a;
     n.b = b;
@@ -966,6 +1043,16 @@ private:
     lendle_id id = newNode(RS, LENDLE_N_RETURN);
     lendle_id v = node(RS->getRetValue());
     nodes[id].a = v;
+    // return CURLE_OK; and the like: which outcome it is (status effects)
+    if (v >= 0) {
+      const Expr *R = RS->getRetValue();
+      Expr::EvalResult ER;
+      if (R->getType()->isIntegralOrEnumerationType() && !R->isValueDependent() &&
+          R->EvaluateAsInt(ER, C)) {
+        nodes[v].flags |= LENDLE_F_ICONST;
+        nodes[v].ival = ER.Val.getInt().getExtValue();
+      }
+    }
     return id;
   }
 
@@ -1024,6 +1111,195 @@ private:
       return;
     out.null_node = node(X);
     out.null_when_true = nullIfTrue != neg;
+  }
+
+  static uint8_t negRel(uint8_t r) {
+    switch (r) {
+    case LENDLE_REL_EQ: return LENDLE_REL_NE;
+    case LENDLE_REL_NE: return LENDLE_REL_EQ;
+    case LENDLE_REL_LT: return LENDLE_REL_GE;
+    case LENDLE_REL_LE: return LENDLE_REL_GT;
+    case LENDLE_REL_GT: return LENDLE_REL_LE;
+    case LENDLE_REL_GE: return LENDLE_REL_LT;
+    default: return LENDLE_REL_NONE;
+    }
+  }
+  static uint8_t swapRel(uint8_t r) { // K < x is x > K
+    switch (r) {
+    case LENDLE_REL_LT: return LENDLE_REL_GT;
+    case LENDLE_REL_LE: return LENDLE_REL_GE;
+    case LENDLE_REL_GT: return LENDLE_REL_LT;
+    case LENDLE_REL_GE: return LENDLE_REL_LE;
+    default: return r;
+    }
+  }
+
+  // An integer constant (or a null pointer constant, 0).
+  bool constOf(const Expr *E, int64_t &k) {
+    if (E->isValueDependent())
+      return false;
+    Expr::EvalResult R;
+    if (E->getType()->isIntegralOrEnumerationType() && E->EvaluateAsInt(R, C)) {
+      k = R.Val.getInt().getExtValue();
+      return true;
+    }
+    if (E->getType()->isPointerType() &&
+        E->isNullPointerConstant(C, Expr::NPC_ValueDependentIsNotNull)) {
+      k = 0;
+      return true;
+    }
+    return false;
+  }
+
+  // What a status test tests: a local variable (through (v = f()) too) or
+  // a call, else -1.
+  lendle_id statusNode(const Expr *X) {
+    X = X->IgnoreParenImpCasts();
+    while (auto *AO = dyn_cast<BinaryOperator>(X)) {
+      if (AO->getOpcode() != BO_Assign)
+        break;
+      X = AO->getLHS()->IgnoreParenImpCasts();
+    }
+    if (auto *DRE = dyn_cast<DeclRefExpr>(X)) {
+      auto *VD = dyn_cast<VarDecl>(DRE->getDecl());
+      if (!VD || !VD->hasLocalStorage())
+        return -1;
+      return node(X);
+    }
+    if (isa<CallExpr>(X) && !cast<CallExpr>(X)->getBuiltinCallee())
+      return node(X);
+    return -1;
+  }
+
+  // A branch on a status: `if (rc)`, `if (!ok)`, `if (f(&out) != CURLE_OK)`,
+  // `if ((rc = f()) < 0)`, `switch (rc)`: what it tests and how.
+  void condTest(const CFGBlock *B, lendle_block &out) {
+    out.cond_node = -1;
+    out.cond_rel = LENDLE_REL_NONE;
+    out.cond_k = 0;
+    out.case_k = nullptr;
+    out.case_kind = nullptr;
+    const Stmt *Tm = B->getTerminatorStmt();
+    if (!Tm)
+      return;
+    if (auto *SW = dyn_cast<SwitchStmt>(Tm)) {
+      if (!SW->getCond())
+        return;
+      lendle_id x = statusNode(SW->getCond());
+      if (x < 0)
+        return;
+      std::vector<int64_t> ks;
+      std::vector<uint8_t> kinds;
+      unsigned i = 0, n = B->succ_size();
+      for (const CFGBlock *S : B->succs()) {
+        int64_t k = 0;
+        uint8_t kind = 0;
+        const Stmt *L = S ? S->getLabel() : nullptr;
+        if (auto *CS = dyn_cast_or_null<CaseStmt>(L)) {
+          if (!CS->getRHS() && constOf(CS->getLHS(), k))
+            kind = 1;
+        } else if (i + 1 == n) {
+          kind = 2; // default, or past the switch when no case matched
+        }
+        ks.push_back(k);
+        kinds.push_back(kind);
+        i++;
+      }
+      // Like a Rust match, a switch on an enum is taken to see only its
+      // enumerators: a default that is left exactly one of them is that
+      // case.
+      if (!kinds.empty() && kinds.back() == 2) {
+        QualType CT = SW->getCond()->IgnoreParenImpCasts()->getType();
+        if (auto *ET = CT->getAs<EnumType>()) {
+          std::set<int64_t> seen;
+          for (const SwitchCase *SC = SW->getSwitchCaseList(); SC; SC = SC->getNextSwitchCase())
+            if (auto *CS = dyn_cast<CaseStmt>(SC)) {
+              int64_t k;
+              if (CS->getRHS() || !constOf(CS->getLHS(), k))
+                goto done;
+              seen.insert(k);
+            }
+          {
+            int left = 0;
+            int64_t only = 0;
+            for (auto *EC : ET->getDecl()->enumerators()) {
+              int64_t v = EC->getInitVal().getExtValue();
+              if (!seen.count(v) && (left == 0 || v != only)) {
+                left++;
+                only = v;
+              }
+            }
+            if (left == 1) {
+              kinds.back() = 1;
+              ks.back() = only;
+            }
+          }
+        }
+      }
+    done:
+      T.caseKs.push_back(std::move(ks));
+      T.caseKinds.push_back(std::move(kinds));
+      out.cond_node = x;
+      out.case_k = T.caseKs.back().data();
+      out.case_kind = T.caseKinds.back().data();
+      return;
+    }
+    if (B->succ_size() != 2)
+      return;
+    const Expr *Cd = dyn_cast_or_null<Expr>(B->getTerminatorCondition(false));
+    if (!Cd)
+      return;
+    Cd = Cd->IgnoreParenImpCasts();
+    bool neg = false;
+    for (;;) {
+      if (auto *UO = dyn_cast<UnaryOperator>(Cd); UO && UO->getOpcode() == UO_LNot) {
+        neg = !neg;
+        Cd = UO->getSubExpr()->IgnoreParenImpCasts();
+        continue;
+      }
+      if (auto *CE = dyn_cast<CallExpr>(Cd); CE && CE->getNumArgs() >= 1 &&
+          (CE->getBuiltinCallee() == Builtin::BI__builtin_expect ||
+           CE->getBuiltinCallee() == Builtin::BI__builtin_expect_with_probability)) {
+        Cd = CE->getArg(0)->IgnoreParenImpCasts();
+        continue;
+      }
+      break;
+    }
+    uint8_t rel = LENDLE_REL_NE;
+    int64_t k = 0;
+    const Expr *X = Cd;
+    if (auto *BO = dyn_cast<BinaryOperator>(Cd); BO && BO->isComparisonOp()) {
+      switch (BO->getOpcode()) {
+      case BO_EQ: rel = LENDLE_REL_EQ; break;
+      case BO_NE: rel = LENDLE_REL_NE; break;
+      case BO_LT: rel = LENDLE_REL_LT; break;
+      case BO_LE: rel = LENDLE_REL_LE; break;
+      case BO_GT: rel = LENDLE_REL_GT; break;
+      case BO_GE: rel = LENDLE_REL_GE; break;
+      default: return;
+      }
+      if (constOf(BO->getRHS(), k))
+        X = BO->getLHS();
+      else if (constOf(BO->getLHS(), k)) {
+        X = BO->getRHS();
+        rel = swapRel(rel);
+      } else
+        return;
+      // ok == true on a bool is ok != 0
+      if (X->IgnoreParenImpCasts()->getType()->isBooleanType() && k != 0 &&
+          (rel == LENDLE_REL_EQ || rel == LENDLE_REL_NE)) {
+        rel = negRel(rel);
+        k = 0;
+      }
+    } else if (auto *BO = dyn_cast<BinaryOperator>(Cd); BO && BO->isLogicalOp()) {
+      return;
+    }
+    lendle_id x = statusNode(X);
+    if (x < 0)
+      return;
+    out.cond_node = x;
+    out.cond_rel = neg ? negRel(rel) : rel;
+    out.cond_k = k;
   }
 
   void lower() {
@@ -1088,6 +1364,7 @@ private:
         bb.term_loc = T.loc(Tm->getBeginLoc());
       bb.no_return = B->hasNoReturnElement();
       nullTest(B, bb);
+      condTest(B, bb);
     }
     lendle_fn f{};
     f.name = T.str(FD->getName());
