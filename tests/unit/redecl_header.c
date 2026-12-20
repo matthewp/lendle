@@ -15,6 +15,10 @@ void set_body(struct fetch *f, const char *ref(region) data, size_t n) {
 char *own make(size_t n) { return malloc(n); }
 const char *name_of(const struct fetch *f) { return f->body; }
 void forward(char *own p) { free(p); }
+lifetimes(a, b) void pick(const char *ref(b) *out, const char *ref(a) s, const char *ref(b) t) {
+  *out = t;
+  (void)s;
+}
 
 static void local_fwd(char *p);
 static void local_fwd(char *own p) { free(p); }
