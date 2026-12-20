@@ -2840,6 +2840,16 @@ lifetimes(r) static const struct iset *ref(r) lt_get(const struct arena *ref(r) 
   return m->set[i];
 }
 
+// An owned 'void *' type: raw memory. Nothing in it is typed, so it can't
+// hold owned fields the caller knows about.
+lifetimes(r) static bool void_own(const struct LT(fa, r) *F, lendle_id type) {
+  if (type < 0)
+    return false;
+  const struct lendle_type *t = &F->tu->types[type];
+  return t->is_ptr && t->kind == LENDLE_PK_OWN && t->pointee >= 0 &&
+         F->tu->types[t->pointee].is_void;
+}
+
 static const struct sig no_sig = {CALLEE_FNPTR, 0, NULL, NULL, NULL, {false, false, false, false, 0, 0, LT_NONE, -1, {NULL, 0}, false, false},
                                   LT_NONE, {NULL, 0}, false, false, false, false, B_NONE, false, RET_OK};
 
@@ -3191,6 +3201,19 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
       res.k = V_OWN;
       res.own_temp = true;
       res.fresh = sig->builtin == B_ALLOC;
+      // A 'void *own' result from a call that was given no owner (every
+      // own parameter got NULL, or it has none) is new memory: a user's
+      // allocator, xmalloc(n) or xrealloc(NULL, n), like malloc. (A
+      // checked function can't return typed owners as 'void *own'; see
+      // return_stmt.)
+      if (!res.fresh && direct && (void_own(F, F->tu->sigs[n->sig].ret) ||
+                                   sig->builtin == B_REALLOC)) {
+        bool given = false;
+        for (uint32_t i = 0; i < na && i < sig->np; i++)
+          if (ann_own(&sig->params[i]) && !(nodes[n->list.v[2 * i]].flags & LENDLE_F_NPC))
+            given = true;
+        res.fresh = !given;
+      }
       res.zeroed = sig->builtin == B_ZALLOC;
       if (sig->builtin == B_REALLOC && na > 0)
         res.inner = av[0].inner; // the block keeps what was stored in it
@@ -3257,6 +3280,14 @@ lifetimes(r) static void return_stmt(struct LT(fa, r) *F, struct LT(state, r) *S
     return;
   }
   if (ann_own(&r)) {
+    // returned as 'void *own', which callers take for fresh memory: the
+    // owned fields of what it points to must hold nothing
+    if (F->reporting && v.has_place && ann_own(&v.ann) && !v.ann.is_array && v.ann.rec >= 0 &&
+        void_own(F, F->tu->sigs[F->fn->sig].ret) && rec_has_own(F, v.ann.rec, 0)) {
+      int32_t held = field_with(F, S, p_deref(F, v.place), v.ann.rec, INIT | UNKNOWN, 0);
+      if (held >= 0)
+        err(F, n->loc, LENDLE_D_VoidOwnFields, 2, place_name(F, v.place), place_name(F, held));
+    }
     struct dest d = {DEST_RETURN, -1};
     flow_own(F, S, &v, d, n->loc);
     // struct LT(lexer, a) *own: what the object holds must live for 'a
