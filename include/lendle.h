@@ -11,6 +11,7 @@
   #define ref(a)     [[clang::annotate_type("lendle.ref", #a)]]
   #define mut(a)     [[clang::annotate_type("lendle.mut", #a)]]
   #define uninit     [[clang::annotate_type("lendle.uninit")]]
+  #define drop       [[clang::annotate_type("lendle.drop")]]
   #define lifetimes(...) [[clang::annotate("lendle.lt", #__VA_ARGS__)]]
   #define unsafe     _Pragma("lendle unsafe")
   #define unchecked  _Pragma("lendle unchecked") // deprecated: use unsafe
@@ -19,6 +20,7 @@
   #define ref(a)
   #define mut(a)
   #define uninit
+  #define drop
   #define lifetimes(...)
   #define unsafe
   #define unchecked

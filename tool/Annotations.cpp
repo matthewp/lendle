@@ -70,17 +70,19 @@ static QualType peel(QualType T, std::vector<const AnnotateTypeAttr *> *out) {
 }
 
 static void applyPtrAttrs(const std::vector<const AnnotateTypeAttr *> &attrs,
-                          PK &kind, std::string &lt, bool *isUninit = nullptr) {
+                          PK &kind, std::string &lt, bool *isUninit = nullptr,
+                          bool *isDrop = nullptr) {
   for (auto *A : attrs) {
     llvm::StringRef n = A->getAnnotation();
-    if (n == "lendle.uninit") {
+    if (n == "lendle.uninit" || n == "lendle.drop") {
       // a mutable borrow (of the elided lifetime unless mut(a) says which)
       if (kind == PK::None) {
         kind = PK::Mut;
         lt = "_";
       }
-      if (isUninit)
-        *isUninit = true;
+      bool *flag = n == "lendle.uninit" ? isUninit : isDrop;
+      if (flag)
+        *flag = true;
     } else if (n == "lendle.own") {
       kind = PK::Own;
     } else if (n == "lendle.ref" || n == "lendle.mut") {
@@ -132,7 +134,7 @@ Ann readAnn(QualType T) {
   }
   if (auto *PT = dyn_cast<PointerType>(T.getTypePtr())) {
     r.isPtr = true;
-    applyPtrAttrs(attrs, r.kind, r.lt, &r.isUninit);
+    applyPtrAttrs(attrs, r.kind, r.lt, &r.isUninit, &r.isDrop);
     QualType pe = PT->getPointeeType();
     r.pointeeConst = pe.getCanonicalType().isConstQualified();
     r.fnPtr = pe->isFunctionType();

@@ -14,7 +14,7 @@ typedef void sb_dtor(struct sb *own b);
 typedef char *own make_fn(size_t n);
 
 struct ops {
-  void (*drop)(struct sb *own b);
+  void (*dtor)(struct sb *own b);
   size_t (*len)(const struct sb *b);
   void (*append)(struct sb *b, const char *s);
 };
@@ -28,14 +28,14 @@ void vtable(const struct ops *o, struct sb *own b) {
   size_t n = o->len(b);
   (void)n;
   o->append(b, "x");
-  o->drop(b);
+  o->dtor(b);
 }
 
 void vtable_shared_then_mut(const struct ops *o, struct sb *own b) {
   const char *d = b->data;
   o->append(b, "x"); // expect-error: cannot borrow '*b' as mutable because it is also borrowed as shared
   (void)d[0];
-  o->drop(b);
+  o->dtor(b);
 }
 
 void owned_result(make_fn *mk) {

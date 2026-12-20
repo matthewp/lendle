@@ -51,6 +51,7 @@ struct ann {
   lendle_id rec; // struct, -1 if none
   struct lendle_list args;
   bool is_uninit; // T *uninit: what it reaches is initialized through it
+  bool is_drop;   // T *drop: the callee releases the owned fields it reaches
 };
 
 // Lifetime names are string ids of the IR, or one of these.

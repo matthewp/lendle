@@ -135,6 +135,7 @@ lifetimes(r) struct ann ann_of(const struct LT(tuctx, r) *T, lendle_id type) {
   a.rec = t->rec;
   a.args = t->args;
   a.is_uninit = t->is_uninit;
+  a.is_drop = t->is_drop;
   return a;
 }
 
@@ -452,6 +453,13 @@ lifetimes(r) static void check_fnconv(const struct arena *ref(r) A,
     else if ((a.inner_kind == LENDLE_PK_OWN) != (b.inner_kind == LENDLE_PK_OWN) && !trusted)
       snprintf(msg, 200, "parameter %u points to %s in the function but not in the pointer type",
                i + 1, a.inner_kind == LENDLE_PK_OWN ? "an owned pointer" : "a borrowed pointer");
+    // drop and uninit change what the caller's struct holds afterwards
+    else if (a.is_drop != b.is_drop || a.is_uninit != b.is_uninit) {
+      const char *what = a.is_drop != b.is_drop ? "a drop" : "an uninit";
+      bool in_fn = a.is_drop != b.is_drop ? a.is_drop : a.is_uninit;
+      snprintf(msg, 200, "parameter %u is %s parameter in the %s but not in the %s", i + 1, what,
+               in_fn ? "function" : "pointer type", in_fn ? "pointer type" : "function");
+    }
   }
   struct ann a = f->ret, b = t->ret;
   if (!msg[0] && a.is_ptr && b.is_ptr && !a.fn_ptr && !b.fn_ptr && a.kind != LENDLE_PK_NONE &&

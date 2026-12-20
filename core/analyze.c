@@ -183,6 +183,8 @@ struct lifetimes(r) fa {
                                       // against the other arguments in call)
   lendle_loc held_loc;
   const struct iset *ref(r) access_except; // loans access() doesn't check against
+  bool lend_uninit; // the borrow being made is for a T *uninit parameter: its
+                    // owned fields may be moved out (it fills them in)
 
   // liveness
   uint32_t nwords;
@@ -2092,7 +2094,7 @@ lifetimes(r) static void borrow_at(struct LT(fa, r) *F, struct LT(state, r) *S,
                                    int32_t q, bool mut_dest, int32_t site, lendle_loc loc,
                                    const struct iset *ref(r) *mut(_) out,
                                    struct LT(ivec, r) *created) {
-  if (F->reporting) {
+  if (F->reporting && !F->lend_uninit) {
     struct ann qa = place_ann(F, q);
     if (!qa.is_ptr && !qa.is_array && qa.rec >= 0 && rec_has_own(F, qa.rec, 0)) {
       borrow_partial(F, S, q, q, loc);
@@ -2838,7 +2840,7 @@ lifetimes(r) static const struct iset *ref(r) lt_get(const struct arena *ref(r) 
   return m->set[i];
 }
 
-static const struct sig no_sig = {CALLEE_FNPTR, 0, NULL, NULL, NULL, {false, false, false, false, 0, 0, LT_NONE, -1, {NULL, 0}, false},
+static const struct sig no_sig = {CALLEE_FNPTR, 0, NULL, NULL, NULL, {false, false, false, false, 0, 0, LT_NONE, -1, {NULL, 0}, false, false},
                                   LT_NONE, {NULL, 0}, false, false, false, false, B_NONE, false, RET_OK};
 
 lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
@@ -2912,7 +2914,11 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
     }
     if (pa.is_ptr) {
       bool mutDest = pa.kind == LENDLE_PK_MUT || (pa.kind == LENDLE_PK_NONE && !pa.pointee_const);
+      // storage given to an init function may have had its owned fields
+      // moved out or dropped: it is being filled in again
+      F->lend_uninit = known && pa.is_uninit;
       argLoans[i] = flow_borrow(F, S, &v, mutDest, arg, aloc, &created[i]);
+      F->lend_uninit = false;
       createdMut[i] = mutDest;
       // &owner for a checked T ** parameter: the callee may put a borrowed
       // pointer where the caller keeps an owner (Rust: &mut Box<T> isn't
@@ -2989,21 +2995,54 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
           }
           continue;
         }
-        if (q >= 0) {
+        // T *drop: the callee releases the owned fields (a destructor of a
+        // struct the caller owns, like Rust's drop_in_place). They must
+        // hold values (or null) now, and are moved out afterwards: using
+        // them is an error until they are set again (an init function, or
+        // an assignment).
+        if (q >= 0 && known && pa.is_drop && struct_owns(F, &qa)) {
+          if (F->reporting) {
+            int32_t un = field_with(F, S, q, qa.rec, UNINIT, 0);
+            if (un >= 0)
+              err(F, aloc, LENDLE_D_UseUninit, 1, place_name(F, un), NULL);
+          }
           erase_live(F, S, q);
           if (p_depth(F, q) == 1)
             ivec_erase_sorted(&S->fresh, p_root(F, q));
-          // a local struct's owned fields are still owned afterwards, and
-          // so are those of a struct inside fresh memory (an init function)
-          if (!p_has_deref(F, q) || ivec_has_sorted(&S->fresh, p_root(F, q)))
-            own_fields_init(F, S, q, aloc, true);
+          set_fields(F, S, q, qa.rec, MOVED, aloc, 0, true);
           const struct iset *as = aliases(F, S, q);
           for (uint32_t k = 0; k < iset_size(as); k++) {
             if (as->v[k] == ALIAS_UNKNOWN)
               continue;
             erase_live(F, S, as->v[k]);
+            set_fields(F, S, as->v[k], qa.rec, MOVED, aloc, 0, true);
+          }
+          continue;
+        }
+        if (q >= 0) {
+          // an init function fills in fields that were moved out or
+          // dropped too; any other callee is taken to leave those alone
+          bool init = known && pa.is_uninit;
+          if (init)
+            erase_sub(F, S, q);
+          else
+            erase_live(F, S, q);
+          if (p_depth(F, q) == 1)
+            ivec_erase_sorted(&S->fresh, p_root(F, q));
+          // a local struct's owned fields are still owned afterwards, and
+          // so are those of a struct inside fresh memory (an init function)
+          if (!p_has_deref(F, q) || ivec_has_sorted(&S->fresh, p_root(F, q)))
+            own_fields_init(F, S, q, aloc, !init);
+          const struct iset *as = aliases(F, S, q);
+          for (uint32_t k = 0; k < iset_size(as); k++) {
+            if (as->v[k] == ALIAS_UNKNOWN)
+              continue;
+            if (init)
+              erase_sub(F, S, as->v[k]);
+            else
+              erase_live(F, S, as->v[k]);
             if (!p_has_deref(F, as->v[k]))
-              own_fields_init(F, S, as->v[k], aloc, true);
+              own_fields_init(F, S, as->v[k], aloc, !init);
           }
         }
       }
@@ -3645,6 +3684,13 @@ lifetimes(r) static void exit_checks(struct LT(fa, r) *F, struct LT(state, r) *S
       if (f >= 0 && err(F, loc, LENDLE_D_UninitAtReturn, 2, place_name(F, f), var_name(F, p)))
         note(F, vars[p].loc, LENDLE_N_DeclaredHere, 1, var_name(F, p));
     }
+    // T *drop p: every owned field it reaches is freed, moved out or null
+    // before returning
+    if (a.is_drop && a.is_ptr && a.rec >= 0 && rec_has_own(F, a.rec, 0)) {
+      int32_t f = field_with(F, S, p_deref(F, p), a.rec, INIT, 0);
+      if (f >= 0 && err(F, loc, LENDLE_D_DropAtReturn, 2, place_name(F, f), var_name(F, p)))
+        note(F, vars[p].loc, LENDLE_N_DeclaredHere, 1, var_name(F, p));
+    }
   }
   for (uint32_t i = 0; i < S->owned.n; i++) {
     struct ownent o = S->owned.v[i];
@@ -3659,6 +3705,10 @@ lifetimes(r) static void exit_checks(struct LT(fa, r) *F, struct LT(state, r) *S
     if (!is_param(F, root) || p_depth(F, op) == 0 || !(o.bits & (MOVED | FREED)))
       continue;
     if (!is_borrow_var(F, root))
+      continue;
+    // a drop parameter's owned fields are meant to be gone
+    struct ann ra = var_ann(F, root);
+    if (ra.is_drop && p_depth(F, op) >= 2 && fields_only(F, op, 1))
       continue;
     if (err(F, loc, LENDLE_D_MovedOutOfBorrow, 1, place_name(F, op), NULL))
       note(F, o.where, (o.bits & FREED) ? LENDLE_N_FreedHere : LENDLE_N_MovedHere, 0, NULL);
