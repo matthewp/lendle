@@ -1527,11 +1527,12 @@ kept finding. The fix was a restructure, not 32 patches (`docs/core.md`):
   `c ? &a : &b`.
 * **The matrix** (`tools/matrix.py`, 147 cells, 29 Rust twins that agree
   with rustc) checks each primitive in each context. Building it turned
-  up two holes and a false positive the hunts had missed: a local stored
-  into a `ref(static)` global, a global store through a pointer that made
-  no loan, and an FP after a drop through `c ? &a : &b`. All three are
-  fixed. 9 cells are known gaps (globals and array elements, both listed
-  below).
+  up a hole and two false positives. The hole: a local stored into a
+  `ref(static)` global wasn't checked, because the store made no loan.
+  The false positives: one after a drop through `c ? &a : &b` (the
+  analysis pruned a NULL entry of a variable whose address was taken),
+  and `n < 0` as a status test (`f10`). All three are fixed. 9 cells are
+  known gaps (globals and array elements, both listed below).
 
 Round 3: 27 of 32 fixed. `h57` and `h59` stay known gaps, `k08` a known
 false positive (by design), and `d03`/`d04` by design. Each file says
