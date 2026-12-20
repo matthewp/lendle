@@ -6,6 +6,10 @@
 // back through an out-parameter or a struct field is taken for a sink.
 // Rust: fn label<'r>(a: &'r Arena, out: &mut &'r str) is fine with a local
 // arena, as long as `out` doesn't outlive it.
+// FIXED (restructure): a 'region borrow of a struct that holds no region
+// memory is an arena (README, Regions): callers may pass a local one, and
+// what is allocated from it borrows it; the body may keep what it
+// allocates, not the arena itself (keep_arena below).
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +37,13 @@ void label_out(const struct arena *ref(region) a, int id, const char *ref(region
 }
 void person_fill(const struct arena *ref(region) a, person *p) { p->name = arena_strdup(a, "ada"); }
 
+struct holder {
+  const struct arena *ref(region) a;
+};
+void keep_arena(struct holder *h, const struct arena *ref(region) a) {
+  h->a = a; // expect-error: 'a' is an arena
+}
+
 int main(void) {
   struct arena a = {malloc(256), 0, 256};
   if (!a.base)
@@ -40,10 +51,10 @@ int main(void) {
   size_t m = arena_mark(&a);
   puts(label(&a, 0));
   const char *s;
-  label_out(&a, 1, &s); // known-fp: a 'region' borrow is needed here, but this one borrows local variable 'a'
+  label_out(&a, 1, &s);
   puts(s);
   person p = {NULL};
-  person_fill(&a, &p); // known-fp: a 'region' borrow is needed here, but this one borrows local variable 'a'
+  person_fill(&a, &p);
   puts(p.name);
   arena_release(&a, m);
   free(a.base);

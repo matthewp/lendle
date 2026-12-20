@@ -5,7 +5,8 @@
 #include "lendle.h"
 
 char *mut(_) advance(char *mut(_) p);
-int *mut(region) get(const int *ref(region) pool);
+struct pool; // an arena: a struct with no region memory in it (README, Regions)
+int *mut(region) get(const struct pool *ref(region) pool);
 struct lifetimes(r) list { const int *ref(r) v; };
 
 void reborrow_assign(char *mut(_) p) {
@@ -15,7 +16,7 @@ void reborrow_assign(char *mut(_) p) {
   *p = 'y';
 }
 
-lifetimes(r) void fresh_per_iteration(struct LT(list, r) *mut(_) out, const int *ref(r) pool) {
+lifetimes(r) void fresh_per_iteration(struct LT(list, r) *mut(_) out, const struct pool *ref(r) pool) {
   for (int i = 0; i < 3; i++) {
     int *mut(r) a = get(pool);
     a[0] = i;

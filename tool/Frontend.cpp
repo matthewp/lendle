@@ -180,7 +180,7 @@ static const DiagSpec kDiags[] = {
     {DiagnosticsEngine::Error, "a 'region' borrow is needed here, but this one borrows local variable '%0', which doesn't live as long as the region"},
     {DiagnosticsEngine::Error, "a 'region' borrow is needed here, but this one borrows data owned by '%0'"},
     {DiagnosticsEngine::Error, "a 'region' borrow is needed here, but this one has lifetime '%0'"},
-    {DiagnosticsEngine::Error, "'%0' is the arena this function's 'region result comes from, not region memory, so it can't be kept here: callers pass a local arena for it"},
+    {DiagnosticsEngine::Error, "'%0' is an arena (a 'region borrow of a struct that holds no region memory), not region memory, so it can't be kept here: callers may pass a local arena for it"},
     {DiagnosticsEngine::Error, "region released while '%0' still points into it"},
     {DiagnosticsEngine::Error, "cannot tell which region '%0' releases: pass the value returned by a region_mark function"},
     {DiagnosticsEngine::Error, "region released by '%0' is not open here (already released?)"},
