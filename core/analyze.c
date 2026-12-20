@@ -254,6 +254,12 @@ struct lifetimes(r) fa {
   uint8_t *mut(r) flag_node;
   int32_t *mut(r) site_node;
   uint32_t nsites;
+  // a pseudo call site for this function's own status, in a function
+  // that has one: a status local whose constant differs between the two
+  // sides of a join (`rc = -1; ... rc = 0; out: return rc;`) is pending
+  // on it, as if it were a call's result tested by the function's caller
+  // (f18). 0: none.
+  uint32_t self_site;
   int32_t *mut(r) ret_out;
 
   // regions as an implicit lifetime (README, "Regions")
@@ -1369,9 +1375,18 @@ lifetimes(r) static bool const_of(const struct LT(fa, r) *F, int32_t e, int64_t 
 // SITE's test, if anything.
 lifetimes(r) static uint8_t settled_out(const struct LT(fa, r) *F, int32_t x, int32_t site);
 
+// The contract whose test decides call site SITE: the callee's, or this
+// function's own for its pseudo site.
+lifetimes(r) static const struct LT(sig, r) *ref(r)
+    site_sig(const struct LT(fa, r) *F, int32_t site) {
+  if ((uint32_t)site == F->self_site)
+    return F->self;
+  return F->sigs + F->nodes[F->site_node[site]].sig;
+}
+
 lifetimes(r) static bool same_pred(const struct LT(fa, r) *F, int32_t s1, int32_t s2) {
-  const struct LT(sig, r) *a = &F->sigs[F->nodes[F->site_node[s1]].sig];
-  const struct LT(sig, r) *b = &F->sigs[F->nodes[F->site_node[s2]].sig];
+  const struct LT(sig, r) *a = site_sig(F, s1);
+  const struct LT(sig, r) *b = site_sig(F, s2);
   return a->ok_rel == b->ok_rel && a->ok_k == b->ok_k;
 }
 
@@ -1389,6 +1404,21 @@ lifetimes(r) static uint8_t settled_out(const struct LT(fa, r) *F, int32_t x, in
   if (is_konst(x))
     return site_outcome(F, site, konst_val(x));
   return OUT_UNKNOWN;
+}
+
+// The one status variable VAR holds in S for join_into (0: none, or more
+// than one): its status, or, for a local that holds none but a constant
+// whose outcome returned is known (okv), that outcome decided under the
+// function's own pseudo site.
+lifetimes(r) static int32_t join_status(const struct LT(fa, r) *F, const struct LT(state, r) *S,
+                                        int32_t var) {
+  const struct iset *s = vm_get(&S->status, var);
+  if (s)
+    return iset_size(s) == 1 ? s->v[0] : 0;
+  const struct iset *o = vm_get(&S->okv, var);
+  if (!F->self_site || iset_size(o) != 1 || (o->v[0] != OUT_OK && o->v[0] != OUT_ERR))
+    return 0;
+  return decided((int32_t)F->self_site, (uint8_t)o->v[0]);
 }
 
 // Join `from` into `into`; whether `into` changed (ignoring move/free
@@ -1423,12 +1453,15 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
     bool repend;
   } J[JMAX];
   uint32_t nj = 0;
-  for (uint32_t i = 0; i < into->status.n && nj < JMAX; i++) {
-    const struct iset *sa = into->status.v[i].s;
-    const struct iset *sb = vm_get(&from->status, into->status.v[i].var);
-    if (iset_size(sa) != 1 || iset_size(sb) != 1)
+  // (a status local without a call's status, holding a constant that
+  // says how returning it would come out, counts as decided under this
+  // function's own test: join_status)
+  for (uint32_t i = 0; i < into->status.n + into->okv.n && nj < JMAX; i++) {
+    bool st = i < into->status.n;
+    int32_t var = st ? into->status.v[i].var : into->okv.v[i - into->status.n].var;
+    if (!st && vm_get(&into->status, var))
       continue;
-    int32_t x = sa->v[0], y = sb->v[0];
+    int32_t x = join_status(F, into, var), y = join_status(F, from, var);
     if (x == y || x == 0 || y == 0)
       continue;
     int32_t jm = 0, jx = 0, jy = 0, jst = 0;
@@ -1450,8 +1483,14 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
       jm = jy = y;
     } else {
       // both settled: one needs to be decided, to give the test
+      // (two constants: this function's own test, if they differ under it)
       int32_t r = is_decided(x) ? decided_site(x) : is_decided(y) ? decided_site(y) : 0;
+      bool two_k = !r;
+      if (two_k)
+        r = (int32_t)F->self_site;
       if (!r || !(jxo = settled_out(F, x, r)) || !(jyo = settled_out(F, y, r)))
+        continue;
+      if (two_k && jxo == jyo)
         continue;
       if (jxo == jyo) {
         jst = decided(r, jxo);
@@ -1468,7 +1507,7 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
                (repend && J[k].repend);
     if (clash)
       continue;
-    J[nj].var = into->status.v[i].var;
+    J[nj].var = var;
     J[nj].m = jm;
     J[nj].x = jx;
     J[nj].y = jy;
@@ -1506,6 +1545,13 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
   for (uint32_t k = 0; k < nj && krep < 0; k++)
     if (J[k].repend)
       krep = (int32_t)k;
+  bool selfrep = krep >= 0 && J[krep].m == (int32_t)F->self_site;
+  // (the pseudo site pending on one side: an untagged entry that differs
+  // is joined as each side's outcomes have it, as for a repend)
+  int32_t kself = -1;
+  for (uint32_t k = 0; k < nj; k++)
+    if (F->self_site && J[k].m == (int32_t)F->self_site)
+      kself = (int32_t)k;
   struct LT(ownvec, r) out = F->jscratch;
   out.n = 0;
   own_reserve(F->A, &out, into->owned.n + from->owned.n);
@@ -1546,6 +1592,14 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
     }
     bool ta = kx >= 0, tb = ky >= 0;
     int32_t kk = ta ? kx : tb ? ky : krep >= 0 && e.bits != f.bits ? krep : -1;
+    if (kk < 0 && kself >= 0 && e.bits != f.bits)
+      kk = kself;
+    // the pseudo site pending anew: its old tags are about values the
+    // local no longer holds, so they count as their joined bits
+    if (selfrep && (e.ver == (int32_t)F->self_site || f.ver == (int32_t)F->self_site)) {
+      ta = tb = false;
+      kk = krep;
+    }
     if (ta && tb && kx != ky)
       kk = -1; // tagged by two different joins: neither
     if (kk >= 0) {
@@ -1635,6 +1689,25 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
       changed = true;
     }
   }
+  // a status variable joined on the pseudo site with no status of its own
+  // on the from side; and on the pseudo site pending anew, what other
+  // variables held of it is about the old values (a copy of the local)
+  for (uint32_t k = 0; k < nj; k++)
+    if (J[k].var >= 0 && !vm_get(&from->status, J[k].var)) {
+      vm_set(F->A, &into->status, J[k].var, iset_one(F->A, J[k].st ? J[k].st : J[k].m));
+      changed = true;
+    }
+  if (selfrep)
+    for (uint32_t i = into->status.n; i-- > 0;) {
+      const struct iset *t = into->status.v[i].s;
+      if (into->status.v[i].var == J[krep].var || iset_size(t) != 1)
+        continue;
+      int32_t x = t->v[0];
+      if (x == (int32_t)F->self_site || (is_decided(x) && decided_site(x) == (int32_t)F->self_site)) {
+        vm_erase(&into->status, into->status.v[i].var);
+        changed = true;
+      }
+    }
   for (uint32_t i = into->okv.n; i-- > 0;)
     if (!iset_eq(into->okv.v[i].s, vm_get(&from->okv, into->okv.v[i].var))) {
       vm_erase(&into->okv, into->okv.v[i].var);
@@ -1733,7 +1806,7 @@ static uint8_t status_outcome(struct rset e, uint8_t prel, int64_t pk) {
 
 // What `x REL k` says about this function's own result, as a status.
 lifetimes(r) static uint8_t site_outcome(const struct LT(fa, r) *F, int32_t site, int64_t k) {
-  const struct LT(sig, r) *cs = &F->sigs[F->nodes[F->site_node[site]].sig];
+  const struct LT(sig, r) *cs = site_sig(F, site);
   return outcome(rel_set(LENDLE_REL_EQ, k), rel_set(cs->ok_rel, cs->ok_k));
 }
 
@@ -1756,6 +1829,14 @@ lifetimes(r) static struct LT(absval, r) val(const struct LT(fa, r) *F, int32_t 
   struct LT(absval, r) v = av_unknown();
   if (n->flags & LENDLE_F_NPC)
     v.k = V_NULL;
+  // a constant the CFG gave no element of its own (`ok = true`, a cast
+  // of 1): as stmt() would have it
+  if (n->flags & LENDLE_F_ICONST) {
+    v.k = V_SCALAR;
+    v.okc = self_outcome(F, LENDLE_REL_EQ, n->ival);
+    if (n->ival >= 0 && n->ival < KONST_MAX)
+      v.status = iset_one(F->A, konst(n->ival));
+  }
   return v;
 }
 
@@ -4937,7 +5018,7 @@ lifetimes(r) static int32_t ret_outcome(struct LT(fa, r) *F, const struct LT(sta
   if (!flag && iset_size(v.status) == 1 && v.status->v[0] != 0) {
     int32_t x = v.status->v[0];
     int32_t site = x > 0 ? x : decided_site(x);
-    const struct LT(sig, r) *cs = &F->sigs[F->nodes[F->site_node[site]].sig];
+    const struct LT(sig, r) *cs = site_sig(F, site);
     if (cs->ok_rel == F->self->ok_rel && cs->ok_k == F->self->ok_k)
       return x > 0 ? -site : decided_out(x);
   }
@@ -5314,7 +5395,7 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
       const struct iset *ts = val(F, n->field).status;
       if (iset_size(ts) == 1 && ts->v[0] > 0) {
         int32_t site = ts->v[0];
-        const struct LT(sig, r) *cs = &F->sigs[F->nodes[F->site_node[site]].sig];
+        const struct LT(sig, r) *cs = site_sig(F, site);
         struct rset P = rel_set(cs->ok_rel, cs->ok_k);
         uint8_t ot = outcome(rel_set(LENDLE_REL_NE, 0), P), of = outcome(rel_set(LENDLE_REL_EQ, 0), P);
         if (ot && of && site_outcome(F, site, ka) == ot && site_outcome(F, site, kb) == of)
@@ -5968,7 +6049,7 @@ lifetimes(r) static void refine_status(struct LT(fa, r) *F, struct LT(state, r) 
   }
   if (iset_size(st) == 1 && is_decided(st->v[0])) {
     int32_t ds = decided_site(st->v[0]);
-    const struct LT(sig, r) *dsig = &F->sigs[F->nodes[F->site_node[ds]].sig];
+    const struct LT(sig, r) *dsig = site_sig(F, ds);
     uint8_t eo = var_edge_outcome(F, bb, succ, var, dsig->ok_rel, dsig->ok_k);
     if (eo && eo != decided_out(st->v[0]))
       S->reached = false;
@@ -5977,7 +6058,7 @@ lifetimes(r) static void refine_status(struct LT(fa, r) *F, struct LT(state, r) 
   if (iset_size(st) != 1 || st->v[0] <= 0)
     return;
   int32_t site = st->v[0];
-  const struct LT(sig, r) *cs = &F->sigs[F->nodes[F->site_node[site]].sig];
+  const struct LT(sig, r) *cs = site_sig(F, site);
   uint8_t o = var_edge_outcome(F, bb, succ, var, cs->ok_rel, cs->ok_k);
   if (!o)
     return;
@@ -6700,6 +6781,10 @@ lifetimes(r) void analyze_fn(const struct arena *A, const struct LT(tuctx, r) *T
   F.flag_k = arena_zalloc(A, (fn->nvars + 1) * sizeof(int64_t));
   F.flag_node = arena_zalloc(A, fn->nnodes + 1);
   F.site_node = arena_zalloc(A, 256 * sizeof(int32_t));
+  if (F.self->status) {
+    F.self_site = ++F.nsites;
+    F.site_node[F.self_site] = -1;
+  }
   F.ret_out = arena_zalloc(A, (fn->nblocks + 1) * sizeof(int32_t));
 
   find_status_vars(&F);

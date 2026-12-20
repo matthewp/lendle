@@ -1,4 +1,8 @@
-// f18 FALSE POSITIVE: the single-exit style with a status local. A
+// f18 FIXED (was a false positive): a status local whose constant differs
+// on the two sides of a join is pending on the function's own test (a
+// pseudo call site), so `return rc` is checked per outcome.
+//
+// f18 FALSE POSITIVE (as found): the single-exit style with a status local. A
 // function with a status-correlated parameter (`T *own *uninit on_ok out`,
 // `T *uninit on_ok`) has each `return` classified as success or failure.
 // `return 0;` and `return -1;` are classified; `return rc;` is too when
@@ -46,7 +50,7 @@ ok_if(0) int dup_rc(char *own *uninit on_ok out, const char *s) {
     *out = tmp;
     rc = 0;
   }
-  return rc; // known-fp: '*out' is not initialized before returning // known-fp: '*out' holds an owned pointer on a return that fails
+  return rc;
 }
 
 // (b) goto out
@@ -61,7 +65,7 @@ ok_if(0) int dup_goto(char *own *uninit on_ok out, const char *s) {
   *out = tmp;
   rc = 0;
 out:
-  return rc; // known-fp: '*out' is not initialized before returning // known-fp: '*out' holds an owned pointer on a return that fails
+  return rc;
 }
 
 // (c) an enum status that starts as success (curl's shape), one cleanup label
@@ -87,7 +91,7 @@ ok_if(E_OK) err_t pair_parse(struct pair *uninit on_ok p, const char *s) {
 out:
   free(k);
   free(v);
-  return result; // known-fp: 'p->key' is not initialized before returning // known-fp: 'p->key' holds an owned pointer on a return that fails
+  return result;
 }
 
 // (d) a bool flag
@@ -98,7 +102,72 @@ ok_if(true) bool dup_flag(char *own *uninit on_ok out, const char *s) {
     *out = tmp;
     ok = true;
   }
-  return ok; // known-fp: '*out' is not initialized before returning // known-fp: '*out' holds an owned pointer on a return that fails
+  return ok;
+}
+
+// The same correlation must not outlive the values it was about: these
+// are still caught.
+// the status set the wrong way round
+ok_if(0) int bad_swap(char *own *uninit on_ok out, const char *s) {
+  int rc = 0;
+  char *own tmp = strdup(s);
+  if (tmp) {
+    *out = tmp;
+    rc = -1;
+  }
+  return rc; // expect-error: '*out' is not initialized before returning // expect-error: '*out' holds an owned pointer on a return that fails
+}
+// rc set again after the join, apart from the store
+ok_if(0) int bad_again(char *own *uninit on_ok out, const char *s, int d) {
+  int rc = -1;
+  char *own tmp = strdup(s);
+  if (tmp) {
+    *out = tmp;
+    rc = 0;
+  }
+  rc = -1;
+  if (d)
+    rc = 0;
+  return rc; // expect-error: '*out' is not initialized before returning // expect-error: '*out' holds an owned pointer on a return that fails
+}
+// a copy of the old status, returned after rc changes
+ok_if(0) int bad_copy(char *own *uninit on_ok out, const char *s, int d) {
+  int rc = -1;
+  char *own tmp = strdup(s);
+  if (tmp) {
+    *out = tmp;
+    rc = 0;
+  }
+  int r2 = rc;
+  rc = -1;
+  if (d)
+    rc = 0;
+  (void)rc;
+  return r2; // expect-error: '*out' is not initialized before returning // expect-error: '*out' holds an owned pointer on a return that fails
+}
+// success with nothing stored on one path
+ok_if(0) int bad_miss(char *own *uninit on_ok out, const char *s) {
+  int rc = -1;
+  char *own tmp = strdup(s);
+  if (tmp) {
+    *out = tmp;
+    rc = 0;
+  } else if (*s) {
+    rc = 0;
+  }
+  return rc; // expect-error: '*out' is not initialized before returning
+}
+// tested status, then returned
+ok_if(0) int good_tested(char *own *uninit on_ok out, const char *s) {
+  int rc = -1;
+  char *own tmp = strdup(s);
+  if (tmp) {
+    *out = tmp;
+    rc = 0;
+  }
+  if (rc)
+    return rc;
+  return 0;
 }
 
 int main(void) {

@@ -1186,7 +1186,7 @@ private:
       // its owned fields move out of it).
       if (!CL->isFileScope())
         var = addTempVar(CL);
-    } else if (isa<IntegerLiteral>(E) || isa<CharacterLiteral>(E) ||
+    } else if (isa<IntegerLiteral>(E) || isa<CharacterLiteral>(E) || isa<CXXBoolLiteralExpr>(E) ||
                isa<FloatingLiteral>(E) || isa<UnaryExprOrTypeTraitExpr>(E)) {
       kind = LENDLE_N_SCALAR;
     } else if (isa<ImplicitValueInitExpr>(E)) {
@@ -1198,10 +1198,11 @@ private:
     // integer constants as written (CURLE_OK, -1, 0): what a status is
     int64_t ival = 0;
     {
-      const Expr *L = E;
+      // (through implicit conversions: `ok = true` converts 1 to bool)
+      const Expr *L = E->IgnoreParenImpCasts();
       if (auto *UO = dyn_cast<UnaryOperator>(L); UO && UO->getOpcode() == UO_Minus)
         L = UO->getSubExpr()->IgnoreParenImpCasts();
-      bool leaf = isa<IntegerLiteral>(L) || isa<CharacterLiteral>(L);
+      bool leaf = isa<IntegerLiteral>(L) || isa<CharacterLiteral>(L) || isa<CXXBoolLiteralExpr>(L);
       if (auto *DRE = dyn_cast<DeclRefExpr>(L))
         leaf = isa<EnumConstantDecl>(DRE->getDecl());
       Expr::EvalResult ER;
