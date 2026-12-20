@@ -74,6 +74,10 @@ checker core (see "How it works") instead of checking.
 | `struct sb *uninit b` | a mutable borrow of memory not set up yet: the function must fill in every owned field before returning (an init function; Rust's `&mut MaybeUninit<T>`) |
 | `struct sb *drop b` | a mutable borrow of a struct the caller owns, whose owned fields the function releases: it must free, move out or null every one before returning, and afterwards the caller's fields are moved out (a destructor; Rust's `drop_in_place`) |
 | `char *own *uninit out` | an out-only owned out-parameter: the function sets `*out` on every path (unless `out` is null) without reading it; the caller's pointer needn't hold anything first |
+| `struct sb *clear b` | a reset function's parameter: it frees (or moves out) every owned field and leaves it NULL, so the struct stays valid and empty and the caller can keep using it (`curlx_dyn_free`, a `take` that hands the buffer over; Rust's `Vec::clear` / `mem::take`) |
+| `ok_if(K) int f(...)` / `ok_unless(K)` | before a function: it succeeds when its result is (isn't) `K`. A pointer result means success when it is non-NULL without saying so; a `bool` result is normalised (`true` = ok) |
+| `T *own on_ok p`, `T *own *uninit on_ok out`, `T *clear on_err p` | after a parameter's other annotations: its effect (`own`: taken; an out-parameter: written; `drop`/`clear`: released; `uninit`: filled) happens only when the call succeeds (`on_ok`) or fails (`on_err`); otherwise the argument is as it was. Rust's `Result<T, E>`: failure gives you nothing, or gives the value back |
+| `alloc_like` / `zalloc_like` / `realloc_like` / `dealloc_like` | before a function: it behaves like `malloc` / `calloc` / `realloc` / `free` (named after Rust's `GlobalAlloc`), whatever else it takes (`__FILE__`, `__LINE__`, a context) |
 | `ref(region)` / `mut(region)` | belongs to the innermost open region (see below); a `ref(region)` field, or a parameter the function keeps, takes only region memory (or `'static`), never a local |
 | `lifetimes(a, b) T f(...)` | declares the lifetime names a function uses |
 | `struct lifetimes(a) iter { const int *ref(a) cur; };` | a struct with a lifetime parameter |
@@ -94,8 +98,12 @@ Type annotations go **right after the `*` they qualify**: `char *own p`,
 `void *mut(r) f(...)`. Clang rejects `own char *p`. A lifetime list goes
 before a function declaration or between `struct` and the tag. The macros
 take their names: code that includes `lendle.h` can't have identifiers
-called `own`, `ref`, `mut`, `uninit`, `drop`, `unsafe`, `lifetimes` or `LT`
-(a library header can wrap them, as cgull's `CG_REGION` does).
+called `own`, `ref`, `mut`, `uninit`, `drop`, `clear`, `on_ok`, `on_err`,
+`ok_if`, `ok_unless`, `alloc_like`, `zalloc_like`, `realloc_like`,
+`dealloc_like`, `unsafe`, `lifetimes` or `LT` (a library header can wrap
+them, as cgull's `CG_REGION` and curl's `CURL_OWN` do). Function
+attributes (`ok_if`, `alloc_like`, ...) go **in front** of the declaration:
+clang rejects an attribute after a function's parameter list.
 
 ### Defaults
 
@@ -263,6 +271,42 @@ works.
   would leak), and inside, `*out` starts uninitialized and must be set (or
   null) on every path where `out` isn't null. Passing `out` itself on to
   another out-parameter fills `*out`.
+* **Clear.** A `T *clear p` callee must leave every owned field of `*p`
+  NULL at each return (freed, moved out, or never set); "freed but not
+  set to NULL" is an error, as is moving a field out of `T *own *clear
+  pp` without nulling it. At the call the fields must hold values (or
+  NULL); afterwards they are NULL, so the caller may use, refill or clear
+  the struct again, and a struct reached through a borrowed pointer can
+  be cleared and returned (which `drop` forbids: it leaves fields moved).
+* **Status-correlated effects.** A call to an `ok_if`/`ok_unless`
+  function (or one returning a pointer) with `on_ok`/`on_err` parameters
+  has both outcomes until a branch tells them apart: the result tested
+  directly (`if (f(&b))`, `if (f(&b) != OK)`, `!`, `__builtin_expect`), in
+  a local (`rc = f(&b); if (rc) ...`), in a `switch` (an enum `default`
+  that leaves one enumerator is that case, like a Rust `match`), or on the
+  right of `&&`/`||` (`if (n && f(&b))`). Until then the argument is
+  "taken on one outcome only", so freeing or using it is an error, as is
+  leaking it. A status local keeps its meaning across joins: `result =
+  add(a); if (!result) result = add(b); ... if (result) return;` (each
+  site is decided on the path that ran it), a loop starting from `result
+  = OK`, `c ? f(&b) : g(&b)`, and `return result ? 1 : 0`. Writing
+  anything else to the local, or taking its address, ends this. Inside
+  the callee, each `return` is classified (a constant, NULL, a returned
+  owner known NULL, or a callee status forwarded with the same test) and
+  only that outcome's effects are checked, so the out-parameter must be
+  written on success and left alone (or NULL) on failure; a return whose
+  outcome can't be told is checked against both, with a note. A
+  non-pointer result with `on_ok`/`on_err` parameters needs `ok_if` or
+  `ok_unless`.
+  On failure an out-parameter is *as it was or NULL*, never "filled", so
+  a caller that ignores the status must start from `= NULL` (Rust:
+  `let mut x = None`).
+* **Allocator wrappers.** `alloc_like` and friends give a wrapper libc's
+  built-in rules (fresh owned memory; zeroed fields; realloc's failure
+  path; free consumes even a struct whose fields were dropped), so no
+  borrow is created from its other pointer arguments: `curl_dbg_malloc(n,
+  __LINE__, __FILE__)` is `malloc`, not a borrow of `__FILE__` (Rust
+  doesn't infer lifetimes for allocator results either).
 * **Null.** `if (!p)`, `if (p == NULL)`, `if ((p = malloc(n)) == NULL)`,
   `while (p)`, `if (unlikely(!p))` (`__builtin_expect`) and so on are
   understood: on the null branch `p` holds nothing, so returning without
@@ -360,9 +404,13 @@ works.
   unannotated functions declared in system headers. `malloc`, `calloc`,
   `aligned_alloc`, `strdup`, `strndup`, `fopen`, `fdopen`, `tmpfile` and
   `open_memstream` return owned pointers (`calloc`'s with null owned
-  fields; `memset(p, 0, n)` nulls them too). `free` and `fclose` consume their
-  argument. `realloc` and `reallocarray` consume their argument and return
-  a new owner. `getline`, `getdelim`, `asprintf`, `vasprintf` and
+  fields; `memset(p, 0, n)` nulls them too, and re-initialises a struct
+  whose fields were dropped, like `*p = (T){0}`). `free` and `fclose`
+  consume their argument. `realloc` and `reallocarray` return a new owner
+  and take their argument only when they succeed: on NULL the old block
+  is still yours, so `p = realloc(p, n)` is an error (it leaks `p` on
+  failure; use a temporary). `memmove`'s arguments may overlap;
+  `memcpy`'s may not. `getline`, `getdelim`, `asprintf`, `vasprintf` and
   `posix_memalign` fill an owned out-parameter (`char *own *`), so the
   buffer must be freed. `scanf` and its relatives write through the
   pointers in their variadic part (mutable borrows). `strchr`, `strrchr`,
@@ -516,7 +564,8 @@ demos/tokenize/tokenize.c:132:16: note: this region is open on one path but not 
   "Self-check" below).
 
 * **Gap cases** (`tests/gaps/*.c`): the 71 cases of two reviews against
-  Rust's rules and the 12 of the cgull trial (`tests/gaps/README.md`), the
+  Rust's rules, the 12 of the cgull trial and 11 of the curl trial
+  (`tests/gaps/README.md`), the
   perf cases among them. Besides `expect-error:`, these use two
   markers that flip: `// known-gap: <text>` (Rust rejects this, lendle
   doesn't yet; the test fails once lendle reports it, so the marker gets
@@ -528,9 +577,9 @@ Every lendle run in the tests is capped at 1500 MB of address space
 (`TEST_MEM_MB`) and 120 seconds, so a runaway analysis fails its test
 instead of taking the machine down.
 
-Current result: **201 passed, 0 failed** (6 demos with 30 bug variants, 40
+Current result: **215 passed, 0 failed** (6 demos with 30 bug variants, 43
 unit-test files, 2 of them also built without lendle, 7 self-check files
-plus the unsafe-block budget, and 83 gap cases with 28 known gaps and 4
+plus the unsafe-block budget, and 94 gap cases with 28 known gaps and 3
 known false positives left).
 The runner also fails a test whose lendle run runs out of memory, crashes
 or times out.
@@ -1054,7 +1103,8 @@ Design calls:
 * **`T *own *uninit` is out only**, the natural reading of `uninit` on an
   out-parameter, and a null `out` has nothing to set (Rust's
   `Option<&mut MaybeUninit<T>>`).
-* **Status-correlated out-parameters stay a known gap**: doing them
+* **Status-correlated out-parameters stay a known gap** (since done:
+  see "Status, clear and allocators" below): doing them
   soundly needs an annotation for the success value plus path facts that
   follow the status through variables (cgull's `call` returns the `state`
   its helper gave it), which is more machinery than the seven call sites
@@ -1067,6 +1117,116 @@ No diagnostic on an earlier unit test, demo or bug variant changed except:
 the dedupe), `b07`'s message now says "the result of 'strchr'", and
 `tests/unit/fnptr.c` renames a struct field called `drop` (the new macro;
 its output is unchanged).
+
+### Status, clear and allocators (the curl trial)
+
+The second real-world trial, on curl's `lib/` (a 6.6k-line slice: dynbuf,
+strparse, escape, urlapi, cookie, llist, curl_fopen; report
+`lendle-on-curl.md`), found no curl bugs; its top asks were these three
+features, now in (cases `tests/gaps/r00`-`r19`, `c09`; unit tests
+`status.c`, `clear.c`, `alloc_like.c`):
+
+* **Status-correlated effects**: `ok_if(K)` / `ok_unless(K)` on the
+  function, `on_ok` / `on_err` on the parameter (see the table and
+  "Status-correlated effects" under Rules). This fixes `c09` and the
+  curl repros where a callee frees, takes or fills something only on one
+  outcome (`curlx_dyn_add*`, `Curl_slist_add_nodup`, `curl_url_get`).
+* **`T *clear p`**, distinct from `drop`: the struct stays valid, with
+  NULL fields. Planted bug M5 (`curlx_dyn_take` forgetting `s->bufr =
+  NULL`) is now caught.
+* **Allocator attributes** (`alloc_like`, `zalloc_like`, `realloc_like`,
+  `dealloc_like`): curl's debug allocator no longer has to be mapped back
+  to libc for the checker. With them, `realloc`'s failure path is modelled
+  for libc and wrappers alike; `memmove` may overlap; `memset(p, 0, n)`
+  re-initialises a dropped struct.
+
+Design calls (the most Rust-like reasonable option each time):
+
+* **Outcome on the function, effect on the parameter.** Rust puts the
+  success value in `Result<T, E>`; C returns it through a pointer, so the
+  parameter says which outcome carries its effect and the function says
+  how to read the outcome. A pointer result needs no `ok_if` (non-NULL is
+  success, Rust's `Option`); a `bool` is normalised.
+* **On failure an out-parameter is as it was or NULL**, not "filled":
+  failure gives you nothing, as `Err` carries no `T`. Callers that ignore
+  the status initialise with `= NULL`. Freeing a never-filled `on_ok`
+  out-parameter on the failure path is an error (use of uninitialized),
+  like using a moved-from `Option`.
+* **A status is followed through locals, not inferred.** Branches on the
+  result, a local holding it, `?:` and `&&`/`||` are understood; anything
+  else makes the outcome unknown and both outcomes' effects apply, which
+  errs towards errors, never silence.
+* **`clear` is `mem::take`, `drop` is `drop_in_place`.** Separate
+  annotations, because a cleared struct can be used again through the
+  same borrow and a dropped one can't.
+* **Allocator attributes name behaviour, not the function.** A wrapper
+  says it *is* `malloc`; lendle does not guess from names, and the extra
+  arguments (`__FILE__`, `__LINE__`) are just values.
+* **`p = realloc(p, n)` is an error.** It leaks `p` when realloc fails;
+  the fix is a temporary, which is what Rust's `Vec` does internally.
+* **An enum `switch` `default` that leaves one enumerator is that case**
+  (Rust's exhaustive `match`).
+
+Re-running both trials (local commits on the `lendle-trial` branches,
+not pushed):
+
+| curl | before | after |
+|---|---|---|
+| unannotated `lib/` (194 files), errors / unique | 40,968 / 3,191 | 40,961 / 3,184; with the 5 allocator attributes only: 39,959 / 2,913 (the 536 `__FILE__` borrow errors gone) |
+| annotated tree, whole `lib/`, errors / unique / in-file | 37,653 / 2,908 / 2,536 (libc mapping) | 37,188 / 2,829 / 2,459 (no mapping) |
+| annotated slice | 0 | 0 |
+| annotations | 210, 32 per KLOC | 292, 42 per KLOC (slist added: 6.9k lines) |
+| non-annotation lines changed | 285 | 226 |
+| `unsafe` sites (lines inside) | 22 (129), plus `llist` | 15 (81), plus `llist` |
+| planted bugs caught | 12 / 14 | 13 / 14 (M7 is behind an `unsafe` function) |
+| tests (cookie, unit, URL, torture) | all pass | all pass |
+
+About 20 workaround frees went (`if(curlx_dyn_add(&b, x)) { curlx_free(...);`
+after a callee that already freed, "NULL when result is set"), as did
+`unsafe` around dynbuf's realloc, clear and memmove, `curl_url_get`'s
+`BAD_HANDLE` path and the whole of `cookie_list`. Annotations went up
+because the contracts are now written down (25 `ok_if`, 21 `clear`, 15
+`on_err`, 10 `on_ok`; prototype and definition each count).
+
+| cgull | before | after |
+|---|---|---|
+| unannotated, errors (unique) | 384 (210) | 384 (210) |
+| annotated | 0 | 0 |
+| annotations | 224, 54 per KLOC | 229, 55 per KLOC |
+| `unsafe` sites (lines inside) | 11 (32) | 11 (32) |
+| planted bugs caught | 9 / 10 | 9 / 10, and 2 / 2 new status ones |
+| `npm test` | 90 / 90 | 90 / 90 |
+
+In cgull, `call` and `call_keep` got `ok_if(CALL_DONE)` and an `on_ok`
+out-parameter, four no-op `xfree(data)` workarounds went, and five callers
+that ignore the status gained `= NULL`. The new realloc rule flagged
+`grow()`'s `p = realloc(p, n)` (harmless there: it aborts on failure).
+
+`make bench` before and after (homelab2, same session):
+
+| case | before | after | clang -fsyntax-only |
+|---|---|---|---|
+| many:500 | 0.53s | 0.53s | 0.35s |
+| straight:1600 | 0.28s | 0.29s | 0.15s |
+| straight:6400 | 1.11s | 1.14s | 0.57s |
+| loop:1600 | 0.28s | 0.28s | 0.15s |
+| loop:6400 | 1.11s | 1.14s | 0.55s |
+| switch:1600 | 0.29s | 0.30s | 0.16s |
+| switch:6400 | 1.20s | 1.22s | 0.59s |
+| wide:400 | 0.16s | 0.16s | 0.04s |
+| wide:1600 | 2.01s | 2.04s | 0.09s |
+
+No diagnostic on an earlier unit test, demo or bug variant changed except
+the edited tests: `tests/unit/array_params.c` renames a function called
+`clear` (the new macro), and `tests/gaps/c08` now uses a temporary for
+`realloc` (`p = realloc(p, n)` is an error of its own now).
+
+Next steps: known-NULL facts from the code rather than tests (after
+`dyn_init(&d)`, `d.bufr` is NULL: curl's last "nothing added yet" frees,
+curl repro `r02`); the context-object pattern `f(data, data->x)` behind ~800 curl
+baseline errors; `c ? f(&b) : 0`; out-parameters that are always nulled
+on failure (cgull's `call`, which could drop the `= NULL`s);
+`T *own *mut` in/out parameters with `on_ok` (urlapi's `encode_sep`).
 
 ## What is not checked (honest limitations)
 
@@ -1092,9 +1252,16 @@ its output is unchanged).
   `*out`) can't point at locals. Paths through a second pointer
   (`param->a->b`) aren't checked, nor is the lifetime of what `*out`
   gets beyond that.
-* **realloc** is modelled as consume-and-return. The real "on failure the
-  old block is still yours" can't be expressed, so the demos exit on
-  allocation failure.
+* **Status-correlated effects** follow one status per call site through
+  locals, `?:` and `&&`/`||`, and at most 255 call sites per function:
+  past that (and for a call through a function pointer) the effect only
+  *may* have happened, which no test resolves, so the place can be
+  neither used nor left (errors, never silence). A status stored in a struct field, passed through another
+  function that doesn't forward it, or read through a pointer isn't
+  followed. `c ? f(&b) : 0` (a call and a constant) isn't merged.
+  Facts that only follow from the code, not a test, aren't known: after
+  `dyn_init(&d)`, `d.bufr` isn't known to be NULL, so freeing it "just
+  in case" on a path where nothing was added still has to be written.
 * **Local struct values with owned fields** are leak-checked, including
   after the struct is passed by `mut` (its owned fields, nested ones
   included, are then assumed to be set). A destructor says so with `T
@@ -1146,17 +1313,13 @@ its output is unchanged).
   * `b08` (c): a compound literal with an owned field
     (`show(&(struct str){strdup(s), n})`) leaks unseen: like `h18`, the
     literal's lifetime isn't ended at its block.
-  * From the cgull trial (`c09`-`c12`): a status code that says whether
-    an out-parameter was filled (`if (call(&a, &data) != CALL_DONE)
-    return -1;` "leaks" `data`; free it on that path, a no-op, or test
-    `data` itself), a pointer that owns its memory only sometimes (a
-    small-buffer optimisation, Rust's `Cow`), a region left open on
-    purpose, and a `region` borrow read out of a parameter's struct
-    field, which carries no region (so it can be kept in a `'static`
-    place). The first would need the status tied to the out-parameter in
-    caller and callee (an annotation for the "filled" result, and path
-    facts that follow it through variables); the others are rare enough
-    for `unsafe`.
+  * From the cgull trial (`c10`-`c12`): a pointer that owns its memory
+    only sometimes (a small-buffer optimisation, Rust's `Cow`), a region
+    left open on purpose, and a `region` borrow read out of a parameter's
+    struct field, which carries no region (so it can be kept in a
+    `'static` place). These are rare enough for `unsafe`. (`c09`, a
+    status that says whether an out-parameter was filled, is fixed with
+    `ok_if` and `on_ok`.)
   * A nested call in the *condition* of a `?:` argument (`f(view(b),
     bump(b) ? 1 : 0)`) isn't seen as a later argument of `f`.
   * Writes through a pointer read out of an unannotated slot use every

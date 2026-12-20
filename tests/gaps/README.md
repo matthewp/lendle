@@ -70,11 +70,42 @@ cgull's runtime, Book, template and test fixture) added 12 more, named
 * `c07` a user allocator's `void *own` result wasn't fresh memory;
 * `c08` two messages (an unannotated global moved into an owner, a
   shared call result lent mutably);
-* `c09` status-correlated out-parameters (`known-fp`, open);
+* `c09` status-correlated out-parameters (was `known-fp`; fixed with
+  `ok_if` and `on_ok`);
 * `c10` a pointer that owns its memory only sometimes (`known-fp`, open);
 * `c11` a region left open on purpose (`known-fp`, open);
 * `c12` a `region` borrow read from a parameter's field carries no region
   (`known-gap`, open; found while fixing `c02`/`c03`).
 
-Status: `c01`-`c08` are fixed; `c09`-`c12` are open, and the top-level
+Status: `c01`-`c09` are fixed; `c10`-`c12` are open, and the top-level
 README's "Known gaps" says why.
+
+## The curl trial
+
+The second real-world trial (2026-12-20, report `lendle-on-curl.md`,
+a 6.6k-line slice of curl's `lib/`) found no curl bugs. Its repros that
+the three features it asked for fix are here as `rNN_*` (the trial's
+numbering): each file keeps the trial's original form (now an expected
+error, by design, or still passing as before) next to the form with the
+new annotations, which is clean.
+
+* `r00` the debug allocator's `__FILE__` argument made every allocation
+  a borrow of a string literal: `alloc_like` / `dealloc_like`;
+* `r01` a callee that frees on failure (`curlx_dyn_add*`): `ok_if` and
+  `clear on_err`;
+* `r03` reset functions that leave the struct usable: `T *clear p`;
+* `r04` planted bug M5, a take that forgets to NULL the field: caught by
+  `clear`;
+* `r11` realloc failure leaves the old block allocated (libc and
+  `realloc_like`);
+* `r12` `memmove` within one buffer;
+* `r13` a `void *own` free wrapper vs. dropped fields: `dealloc_like`;
+* `r14` a calloc wrapper's memory is zeroed: `zalloc_like`;
+* `r15` `memset(p, 0, n)` re-initialises a dropped struct;
+* `r18` an out-parameter left untouched on an error path: `on_ok`;
+* `r19` a list built through a tail cursor whose add takes the string
+  only on success: `char *own on_ok str`.
+
+Not here: `r02` (a field known NULL after an init function, which needs
+facts from the code rather than tests) and the context-object pattern
+`f(data, data->x)`; both are next steps in the top-level README.
