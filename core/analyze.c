@@ -4242,6 +4242,12 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
       check_region(F, ri, (lendle_loc)n->list.v[2 * i + 1], true);
   }
 
+  // a callee that stores into a ref(region) global (its own 'region, which
+  // is the current region here): a region opened in this function would
+  // outlive what the global points to (h56)
+  if (direct && sig->region_global && S->regions.n && F->reporting)
+    check_region(F, iset_one(A, current_region_loan(F, S, e)), n->loc, true);
+
   // loans flowing into mut parameters whose pointee carries a lifetime
   for (uint32_t i = 0; i < na && direct && i < sig->np; i++) {
     struct ann pa = sig->params[i];

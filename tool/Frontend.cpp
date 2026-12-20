@@ -19,6 +19,7 @@
 #include "clang/Lex/Pragma.h"
 #include "clang/Lex/Preprocessor.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -1526,6 +1527,85 @@ extern "C" void emitDiag(void *ctx, int kind, lendle_loc loc, int nargs,
     DB << std::string(a1);
 }
 
+// Functions whose body, or a function it calls in this translation unit,
+// stores into a ref(region) global (a global's 'region field counts too).
+// A callee's 'region is its caller's current region, so a call to one made
+// while a region opened in the caller is open may leave that region's
+// memory in the global after the release (h56). Callees without a body
+// here aren't known to. The flag passes to callers, except through one that
+// opens regions itself: its calls are taken to be inside its own region,
+// where the store is reported at the call (a call it makes outside them is
+// missed).
+static bool regionLhs(const Expr *E) {
+  bool region = false;
+  for (int depth = 0; E && depth < 64; depth++) {
+    E = E->IgnoreParenImpCasts();
+    if (auto *DR = dyn_cast<DeclRefExpr>(E)) {
+      auto *VD = dyn_cast<VarDecl>(DR->getDecl());
+      if (!VD || !VD->hasGlobalStorage())
+        return false;
+      return region || readAnn(VD->getType()).lt == "region";
+    }
+    if (auto *ME = dyn_cast<MemberExpr>(E)) {
+      if (!region)
+        if (auto *FD = dyn_cast<FieldDecl>(ME->getMemberDecl()))
+          region = readAnn(FD->getType()).lt == "region";
+      E = ME->getBase();
+    } else if (auto *AS = dyn_cast<ArraySubscriptExpr>(E)) {
+      E = AS->getBase();
+    } else if (auto *UO = dyn_cast<UnaryOperator>(E); UO && UO->getOpcode() == UO_Deref) {
+      E = UO->getSubExpr();
+    } else {
+      return false;
+    }
+  }
+  return false;
+}
+
+static llvm::DenseSet<const FunctionDecl *> regionGlobalStorers(ASTContext &C) {
+  struct RG : RecursiveASTVisitor<RG> {
+    const FunctionDecl *cur = nullptr;
+    llvm::DenseMap<const FunctionDecl *, std::vector<const FunctionDecl *>> callers;
+    llvm::DenseSet<const FunctionDecl *> found, marks;
+    bool TraverseFunctionDecl(FunctionDecl *F) {
+      const FunctionDecl *saved = cur;
+      if (F->doesThisDeclarationHaveABody())
+        cur = F->getCanonicalDecl();
+      bool r = RecursiveASTVisitor<RG>::TraverseFunctionDecl(F);
+      cur = saved;
+      return r;
+    }
+    bool VisitBinaryOperator(BinaryOperator *BO) {
+      if (cur && BO->isAssignmentOp() && regionLhs(BO->getLHS()))
+        found.insert(cur);
+      return true;
+    }
+    bool VisitCallExpr(CallExpr *CE) {
+      if (cur)
+        if (const FunctionDecl *FD = CE->getDirectCallee()) {
+          callers[FD->getCanonicalDecl()].push_back(cur);
+          for (const FunctionDecl *R : FD->redecls())
+            if (hasDeclAnnotation(R, "lendle.region_mark"))
+              marks.insert(cur);
+        }
+      return true;
+    }
+  } v;
+  v.TraverseDecl(C.getTranslationUnitDecl());
+  std::vector<const FunctionDecl *> work(v.found.begin(), v.found.end());
+  while (!work.empty()) {
+    const FunctionDecl *f = work.back();
+    work.pop_back();
+    auto it = v.callers.find(f);
+    if (it == v.callers.end())
+      continue;
+    for (const FunctionDecl *g : it->second)
+      if (!v.marks.count(g) && v.found.insert(g).second)
+        work.push_back(g);
+  }
+  return v.found;
+}
+
 class Consumer : public ASTConsumer {
   std::shared_ptr<PragmaInfo> PI;
   Options opts;
@@ -1724,6 +1804,12 @@ public:
     for (const FunctionDecl *F : fns) {
       FnLowerer L(T, F);
       L.run(cfgTime);
+    }
+    {
+      auto storers = regionGlobalStorers(C);
+      for (auto &[FD, id] : T.sigIds)
+        if (storers.count(FD->getCanonicalDecl()))
+          T.sigs[id].region_global = true;
     }
     T.finish();
 

@@ -135,7 +135,7 @@ struct lifetimes(r) sig {
   lendle_id rlt;
   lendle_id rilt; // a pointer result that points to a borrow: that borrow's lifetime
   struct LT(idlist, r) rargs;
-  bool variadic, mark, release, elision_failed;
+  bool variadic, mark, release, region_global, elision_failed;
   uint8_t builtin;
   bool ret_inferred; // the result is an unannotated pointer, read as a borrow
   uint8_t ret_fail;  // ...whose lifetime couldn't be inferred: RET_NO_INPUT, RET_SEVERAL

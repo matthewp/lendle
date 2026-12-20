@@ -25,7 +25,7 @@ int parse(const char *text) {
   size_t m = cg_mark(); // scratch space for this parse
   int bad = text[0] == '!';
   if (bad)
-    fail("unexpected '!'"); // known-gap: storing memory from a region opened in this function where the caller can see it
+    fail("unexpected '!'"); // expect-error: storing memory from a region opened in this function where the caller can see it
   cg_release(m);
   return bad ? -1 : 0;
 }

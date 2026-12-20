@@ -538,7 +538,10 @@ def region_cells():
     D = R + """void fill(struct pr *p);
 void getr(const char *ref(region) *out);
 static const char *ref(region) last;
-void set_last(void);
+void set_last(void) { last = rstr("l"); }
+static struct pr gp;
+void set_gp(void) { gp.name = rstr("g"); }
+void via(void) { set_last(); }
 """
     rows = [
         ("local", ["size_t m = rmark();", 'char *s = rstr("x");', "rrelease(m); //!", "use(s);"],
@@ -558,6 +561,12 @@ void set_last(void);
          "storing memory from a region opened in this function where the caller can see it", None),
         ("global_via_callee", ["size_t m = rmark();", "set_last(); //!", "rrelease(m);"],
          ["set_last();", "size_t m = rmark();", "use(rstr(\"y\"));", "rrelease(m);"],
+         "storing memory from a region opened in this function where the caller can see it", None),
+        ("global_field_via_callee", ["size_t m = rmark();", "set_gp(); //!", "rrelease(m);"],
+         ["set_gp();", "size_t m = rmark();", "use(rstr(\"y\"));", "rrelease(m);"],
+         "storing memory from a region opened in this function where the caller can see it", None),
+        ("global_via_two_callees", ["size_t m = rmark();", "via(); //!", "rrelease(m);"],
+         ["via();", "size_t m = rmark();", "use(rstr(\"y\"));", "rrelease(m);"],
          "storing memory from a region opened in this function where the caller can see it", None),
         ("struct_via_callee", ["size_t m = rmark();", "fill(p); //!", "rrelease(m);"],
          ["fill(p);", "size_t m = rmark();", "use(rstr(\"y\"));", "rrelease(m);"],
@@ -613,7 +622,6 @@ ELEMENTS = "elements of local arrays of structs aren't tracked (README: k05, k07
 KNOWN_GAPS = {
     "caller_needs_init__element": ELEMENTS,
     "caller_on_ok__element": ELEMENTS,
-    "region_escape__global_via_callee": "a callee may store its 'region in a ref(region) global (h56)",
 }
 # (cell, substring of the line, message, "ok" or "bad")
 UNINIT_X = "use of uninitialized owned pointer 'x'"

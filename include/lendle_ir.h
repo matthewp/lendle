@@ -91,6 +91,9 @@ struct lendle_sig {
   bool variadic;
   bool mark;    // region_mark
   bool release; // region_release
+  // its body (or a function it calls, in this translation unit) stores into
+  // a ref(region) global: memory of the caller's current region (h56)
+  bool region_global;
   // Where the declaration comes from, which decides how unannotated
   // pointers in it are read (see README, "Defaults"):
   bool system;      // a system header: trusted, libc builtins apply

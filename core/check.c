@@ -237,6 +237,7 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
   s->variadic = b->variadic;
   s->mark = b->mark;
   s->release = b->release;
+  s->region_global = b->region_global;
   s->builtin = B_NONE;
   s->elision_failed = false;
   s->ret_inferred = false;
