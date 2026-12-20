@@ -711,6 +711,114 @@ def reach_cells():
          "[untracked-effect]")
 
 
+# a pointer kept in a field or an element, then used through either name:
+# the holder's path (w.h->s) and the original (v.s) are one place
+# (docs/core.md, "Pointers kept in fields and elements")
+HOLD = H + """struct lifetimes(a) hold { struct h *mut(a) h; };
+struct lifetimes(a) outer { struct LT(hold, a) in; int k; };
+struct lifetimes(a) tab { struct h *mut(a) slot[1]; int n; };
+void h_drop(struct h *drop p);
+ok_if(0) int take_on_ok(char *own on_ok s);
+"""
+HOLDERS = {
+    # ctx: (setup after v, the holder's pointer to v, lines once the holder is done)
+    "field_init": (["struct hold w = {&v};"], "w.h", []),
+    "field_assign": (["struct hold w;", "w.h = &v;"], "w.h", []),
+    "nested": (["struct outer o;", "o.in.h = &v;"], "o.in.h", []),
+    "slot": (["struct h *t[1] = {&v};"], "t[0]", []),
+    "slot_assign": (["struct h *t[1];", "t[0] = &v;"], "t[0]", []),
+    "slot_in_field": (["struct tab t = {{&v}, 1};"], "t.slot[0]", []),
+    "copy": (["struct hold w0 = {&v};", "struct hold w = w0;"], "w.h", []),
+    "via_alias": (["struct hold w = {&v};", "struct hold *pw = &w;"], "pw->h", []),
+    "heap": (["struct hold *own o = malloc(sizeof *o);", "if (!o) {", "  free(v.s);", "  return;", "}",
+              "o->h = &v;"], "o->h", ["free(o);"]),
+}
+
+
+def held_prims(P):
+    """(prim, holder part, original part) for bad and ok, and the message:
+    the holder's lines run first, then (once the holder is done) the
+    original's, as the holder's borrow of v requires."""
+    L, O = P + "->s", "v.s"
+    return [
+        ("held_use_after_free", [f"free({L});"], [f"use({O}); //!"], [f"use({L});", f"free({L});"], [],
+         "after it was freed"),
+        ("held_double_free", [f"free({L});"], [f"free({O}); //!"], [f"free({L});", f"{L} = NULL;"],
+         [f"free({O});"], "double free"),
+        ("held_use_after_move", ["char *own y = %s;" % L, "free(y);"], [f"use({O}); //!"],
+         ["char *own y = %s;" % L, f'{L} = strdup("b");', "free(y);"], [f"use({O});", f"free({O});"],
+         "moved"),
+        ("held_overwrite_leaks", [f'{L} = strdup("b"); //!'], [f"free({O});"],
+         [f"free({L});", f'{L} = strdup("b");'], [f"free({O});"], "leaks the owned pointer it held"),
+        ("held_leak", [f"use({L});"], ["} //!"], [f"free({L});"], [], "'v.s' leaks"),
+        ("held_drop", [f"h_drop({P});"], [f"use({O}); //!"], [f"h_drop({P});"],
+         [f'{O} = strdup("b");', f"free({O});"], "moved"),
+    ]
+
+
+def held_cells():
+    for ctx, (via, P, fin) in HOLDERS.items():
+        setup = ["struct h v;", 'v.s = strdup("a");'] + via
+        for prim, bh, bo, oh, oo, msg in held_prims(P):
+            bad = setup + bh + fin + bo
+            if bo == ["} //!"]:
+                bad = setup + bh + fin + ["} //!"]
+            cell(prim, ctx, HOLD, bad, setup + oh + fin + oo, msg)
+    # a borrow through the holder, then the original freed; status: an
+    # on_ok take through the holder (the holder still in use: not heap)
+    RS = "struct H { s: String }\nstruct Hold<'a> { h: &'a mut H }"
+    for ctx, (via, P, fin) in HOLDERS.items():
+        if fin:
+            continue
+        L = P + "->s"
+        setup = ["struct h v;", 'v.s = strdup("a");'] + via
+        rust = None
+        if ctx == "field_init":
+            rust = (RS, 'let mut v = H { s: String::from("a") }; let w = Hold { h: &mut v }; let r = &w.h.s; '
+                        "drop(std::mem::take(&mut v.s)); let _ = r.len();",
+                    'let mut v = H { s: String::from("a") }; let w = Hold { h: &mut v }; let r = &w.h.s; '
+                    "let _ = r.len(); drop(std::mem::take(&mut v.s));")
+        elif ctx == "slot":
+            rust = ("struct H { s: String }",
+                    'let mut v = H { s: String::from("a") }; let t = [&mut v]; let r = &t[0].s; '
+                    "drop(std::mem::take(&mut v.s)); let _ = r.len();",
+                    'let mut v = H { s: String::from("a") }; let t = [&mut v]; let r = &t[0].s; '
+                    "let _ = r.len(); drop(std::mem::take(&mut v.s));")
+        cell("held_borrow", ctx, HOLD,
+             # (an unannotated element given &v by assignment holds a
+             # shared borrow, so there is no second error then)
+             setup + [f"const char *r = {L};",
+                      "free(v.s); //!" + ("" if ctx == "slot_assign" else " // expect-error: mutably borrowed"),
+                      "use(r);"],
+             setup + [f"const char *r = {L};", "use(r);", "free(v.s);"], "because it is borrowed", rust=rust)
+        cell("held_status", ctx, HOLD,
+             setup + [f"if (take_on_ok({L}) == 0)", "  use(v.s); //!", "else", "  free(v.s);"],
+             setup + [f"if (take_on_ok({L}) != 0)", "  free(v.s);"], "moved")
+    # a local's address, or memory of a region opened here, stored through
+    # a holder of the caller's struct
+    VH = V + "struct lifetimes(a, b) vhold { struct LT(v, a) *mut(b) h; };\n"
+    RE = ("struct V<'a> { p: &'a [u8] }\nstruct VH<'a, 'b> { h: &'b mut V<'a> }",
+          "fn f<'a>(t: &mut V<'a>) { let buf = [0u8; 4]; let w = VH { h: t }; w.h.p = &buf; }",
+          "fn f<'a>(t: &mut V<'a>, s: &'a [u8]) { let w = VH { h: t }; w.h.p = s; }")
+    ESC = {
+        "field_init": (["struct vhold w = {t};"], "w.h"),
+        "field_assign": (["struct vhold w;", "w.h = t;"], "w.h"),
+        "copy": (["struct vhold w0 = {t};", "struct vhold w = w0;"], "w.h"),
+        "via_alias": (["struct vhold w = {t};", "struct vhold *pw = &w;"], "pw->h"),
+    }
+    for ctx, (via, P) in ESC.items():
+        cell("held_escape", ctx, VH, ['char buf[4] = "abc";'] + via + [f"{P}->p = buf; //!"],
+             via + [f"{P}->p = s;"], "storing a reference to local variable 'buf' where the caller can see it",
+             ret="lifetimes(a) void", bad_params="struct LT(v, a) *t",
+             ok_params="struct LT(v, a) *t, const char *ref(a) s", rust=RE if ctx == "field_init" else None)
+    PH = R + "struct lifetimes(a) prhold { struct pr *mut(a) h; };\n"
+    for ctx, via in {"field_init": ["struct prhold w = {x};"],
+                     "field_assign": ["struct prhold w;", "w.h = x;"]}.items():
+        cell("held_region", ctx, PH, via + ["size_t m = rmark();", 'w.h->name = rstr("x"); //!', "rrelease(m);"],
+             via + ['w.h->name = rstr("x");'], "storing memory from a region opened in this function",
+             bad_params="struct pr *x")
+
+
 # type spelling: the owner's declared type written another way
 TYPE_SPELL = {
     "typedef": ("typedef char *own ostr;\n", "ostr X = strdup(\"a\");"),
@@ -961,6 +1069,7 @@ def build():
     status_cells()
     spelling_cells()
     reach_cells()
+    held_cells()
     type_spelling_cells()
     value_source_cells()
     fnptr_cells()
