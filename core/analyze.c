@@ -2915,7 +2915,8 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
     if (pa.is_ptr) {
       bool mutDest = pa.kind == LENDLE_PK_MUT || (pa.kind == LENDLE_PK_NONE && !pa.pointee_const);
       // storage given to an init function may have had its owned fields
-      // moved out or dropped: it is being filled in again
+      // moved out or dropped (or, for an out-parameter, hold nothing yet):
+      // it is being filled in again
       F->lend_uninit = known && pa.is_uninit;
       argLoans[i] = flow_borrow(F, S, &v, mutDest, arg, aloc, &created[i]);
       F->lend_uninit = false;
@@ -2954,7 +2955,14 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
         int32_t q = v.addr;
         struct ann qa = place_ann(F, q);
         if (ann_own(&qa) && !qa.is_array) {
-          own_use(F, S, q, aloc, true, false);
+          // T *own *uninit: out only. The callee sets *p without reading
+          // or freeing it, so p may hold nothing, but must not still own
+          // something (it would leak).
+          if (known && pa.is_uninit) {
+            if (F->reporting && (lookup_own(F, S, q).bits & INIT))
+              err(F, aloc, LENDLE_D_InitLeaks, 2, place_name(F, q), place_name(F, q));
+          } else
+            own_use(F, S, q, aloc, true, false);
           erase_sub(F, S, q);
           set_own(F, S, q, INIT, aloc);
           set_own_aliases(F, S, q, INIT, aloc);
@@ -3684,6 +3692,13 @@ lifetimes(r) static void exit_checks(struct LT(fa, r) *F, struct LT(state, r) *S
       if (f >= 0 && err(F, loc, LENDLE_D_UninitAtReturn, 2, place_name(F, f), var_name(F, p)))
         note(F, vars[p].loc, LENDLE_N_DeclaredHere, 1, var_name(F, p));
     }
+    // T *own *uninit out: *out is set (or null) before returning
+    if (a.is_uninit && a.is_ptr && a.inner_kind == LENDLE_PK_OWN &&
+        (lookup_own(F, S, p_deref(F, p)).bits & UNINIT)) {
+      int32_t d = p_deref(F, p);
+      if (err(F, loc, LENDLE_D_UninitAtReturn, 2, place_name(F, d), var_name(F, p)))
+        note(F, vars[p].loc, LENDLE_N_DeclaredHere, 1, var_name(F, p));
+    }
     // T *drop p: every owned field it reaches is freed, moved out or null
     // before returning
     if (a.is_drop && a.is_ptr && a.rec >= 0 && rec_has_own(F, a.rec, 0)) {
@@ -3773,6 +3788,9 @@ lifetimes(r) static void entry_state(struct LT(fa, r) *F, struct LT(state, r) *S
     // T *uninit p: the owned fields it reaches hold nothing yet
     if (a.is_uninit && a.is_ptr && a.rec >= 0)
       ivec_insert_sorted(F->A, &S->fresh, p);
+    // T *own *uninit out: *out holds nothing yet
+    if (a.is_uninit && a.is_ptr && a.inner_kind == LENDLE_PK_OWN)
+      set_own(F, S, p_deref(F, p), UNINIT, 0);
     if (struct_owns(F, &a))
       set_fields(F, S, p, a.rec, INIT, 0, 0, false);
     if (ann_borrow(&a) && i < self->np)
