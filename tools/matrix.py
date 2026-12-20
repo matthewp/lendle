@@ -613,8 +613,6 @@ ELEMENTS = "elements of local arrays of structs aren't tracked (README: k05, k07
 KNOWN_GAPS = {
     "caller_needs_init__element": ELEMENTS,
     "caller_on_ok__element": ELEMENTS,
-    "region_escape__callee_filled": "a callee's 'region isn't the caller's current region for struct arguments (h42)",
-    "region_escape__struct_via_callee": "a callee's 'region isn't the caller's current region for struct arguments (h42)",
     "region_escape__global_via_callee": "a callee may store its 'region in a ref(region) global (h56)",
 }
 # (cell, substring of the line, message, "ok" or "bad")

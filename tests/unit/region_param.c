@@ -245,7 +245,9 @@ void struct_result(void) {
 void outer_stored(pr *p, const pr *q) {
   size_t m = cg_mark();
   p->name = q->name; // outer region memory: fine
-  set_name(p, q->name);
+  // (set_name may also allocate from its own 'region, which is the
+  // current one here, and store that in p: h42)
+  set_name(p, q->name); // expect-error: storing memory from a region opened in this function where the caller can see it
   use(cg_sprintf("t"));
   cg_release(m);
 }

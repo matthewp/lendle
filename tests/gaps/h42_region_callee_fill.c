@@ -28,14 +28,14 @@ void local_outlives(void) {
   person x = {NULL};
   size_t m = cg_mark();
   person_set(&x, "ada");
-  cg_release(m); // known-gap: region released while 'x' still points into it
+  cg_release(m); // expect-error: region released while 'x' still points into it
   puts(x.name);  // use after free
 }
 
 // (b) the caller's struct gets memory of a region opened and released here
 void fill_scratch(person *p) {
   size_t m = cg_mark();
-  person_set(p, "bob"); // known-gap: storing memory from a region opened in this function where the caller can see it
+  person_set(p, "bob"); // expect-error: storing memory from a region opened in this function where the caller can see it
   cg_release(m);
 }
 

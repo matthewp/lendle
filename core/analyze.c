@@ -4224,18 +4224,22 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
   // region memory flowing into mut parameters whose pointee reaches a
   // 'region field (set_name(&x, cg_sprintf(...))): memory of a region
   // opened here can't go where the caller can see it
-  for (uint32_t i = 0; i < na && direct && i < sig->np && iset_size(rgn); i++) {
+  // The callee's own 'region is the caller's current region (as for a
+  // result or an out-parameter), so it may also fill them with memory it
+  // allocates itself (person_set(&x, "ada") storing cg_strdup(..)) (h42).
+  for (uint32_t i = 0; i < na && direct && i < sig->np; i++) {
     struct ann pa = sig->params[i];
     if (!pa.is_ptr || pa.pointee_const || pa.kind == LENDLE_PK_REF || !reaches_region(F, &pa))
       continue;
     int32_t owner = av[i].has_addr ? p_root(F, av[i].addr) : av[i].inner_owner;
     if (owner < 0)
       continue;
-    lunion(F, &S->inner, owner, rgn);
+    const struct iset *ri = iset_add(A, rgn, current_region_loan(F, S, e));
+    lunion(F, &S->inner, owner, ri);
     bool visible = av[i].has_addr ? visible_place(F, S, av[i].addr)
                                   : is_param(F, owner) && av[i].has_place && av[i].place == owner;
     if (visible && F->reporting)
-      check_region(F, rgn, (lendle_loc)n->list.v[2 * i + 1], true);
+      check_region(F, ri, (lendle_loc)n->list.v[2 * i + 1], true);
   }
 
   // loans flowing into mut parameters whose pointee carries a lifetime
