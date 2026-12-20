@@ -53,6 +53,11 @@ struct pr { const char *ref(region) name; };
 
 cells = []
 
+# An element of an array of more than one owner (or of structs holding
+# owners) has no ownership state of its own (README, "Arrays of owners"):
+# correct uses are accepted (f19), mistakes go unseen.
+ELEMENTS = "elements of arrays of more than one owner aren't tracked (README: k05, k07)"
+
 
 class Cell:
     def __init__(self, prim, ctx, decls, bad, ok, msg, gap=None, fp=None, rust=None,
@@ -209,14 +214,11 @@ def own_cells():
              setup + [f"free({lv});"], msg,
              bad_params="char *own X" if ctx == "own_param" else "void")
     # arrays of owners (README: k05, k07): an element's state isn't
-    # tracked (and declaring the array is taken for a use of it)
-    U = "use of uninitialized owned pointer 'a'"
+    # tracked (correct uses are accepted, f19; mistakes go unseen)
     cell("use_after_free", "element", "",
          ["char *own a[2] = {NULL, NULL};", 'a[0] = strdup("a");', "free(a[0]);", "use(a[0]); //!"],
          ["char *own a[2] = {NULL, NULL};", 'a[0] = strdup("a");', "use(a[0]);", "free(a[0]);"],
-         "after it was freed", gap="arrays of owners aren't tracked (README: k05, k07)",
-         fp=[('a[0] = strdup("a");', U), ("use(a[0]);", U), ("free(a[0]);", U)],
-         bad_fp=[('a[0] = strdup("a");', U), ("free(a[0]);", U), ("use(a[0]);!", U)])
+         "after it was freed", gap=ELEMENTS)
     cell("leak_at_end", "heap_free", H,
          ["struct h *own q = malloc(sizeof *q);", "if (!q)", "  return;", 'q->s = strdup("a");',
           "free(q); //!"],
@@ -640,10 +642,11 @@ def build():
 # Cells Lendle doesn't get right yet, with the reason (README, "Known
 # gaps"). A gap: the bad function isn't reported. A false positive: the ok
 # function is (the line tag says where: //? in the ok lines).
-ELEMENTS = "elements of local arrays of structs aren't tracked (README: k05, k07)"
 KNOWN_GAPS = {
     "caller_needs_init__element": ELEMENTS,
     "caller_on_ok__element": ELEMENTS,
+    "caller_drop__element": ELEMENTS,
+    "caller_init_leaks__element": ELEMENTS,
 }
 # (cell, substring of the line, message, "ok" or "bad")
 UNINIT_X = "use of uninitialized owned pointer 'x'"

@@ -56,6 +56,12 @@ struct place {
   uint8_t pk;
   bool has_deref;
   bool has_child; // some place extends it (else nothing is below it)
+  // an element of an array of more than one owner (or of structs that
+  // hold owners), or below one: one place stands for every element, so
+  // its ownership state isn't tracked (README, "Arrays of owners"): it
+  // may hold an owner or not. (An element of a one-element array, the
+  // `typedef struct sb sb_t[1];` idiom, is tracked: it is the only one.)
+  bool loose;
 };
 
 struct loan {
@@ -359,6 +365,8 @@ lifetimes(r) static int32_t place_new(struct LT(fa, r) *F) {
 }
 
 // The place `p` projected by pk (and field).
+lifetimes(r) static bool struct_owns(struct LT(fa, r) *F, const struct ann *a);
+
 lifetimes(r) static int32_t place_child(struct LT(fa, r) *F, int32_t p, uint8_t pk,
                                         int32_t field) {
   if ((F->nplaces + 1) * 2 > F->phcap)
@@ -386,6 +394,14 @@ lifetimes(r) static int32_t place_child(struct LT(fa, r) *F, int32_t p, uint8_t 
   else {
     lendle_id t = F->places[p].type;
     c.type = t >= 0 ? F->tu->types[t].pointee : -1;
+  }
+  c.loose = F->places[p].loose;
+  if (pk == PK_INDEX && !c.loose) {
+    lendle_id t = F->places[p].type;
+    if (!(t >= 0 && F->tu->types[t].is_array && F->tu->types[t].count == 1)) {
+      struct ann ea = type_ann(F, c.type);
+      c.loose = ann_own(&ea) || struct_owns(F, &ea);
+    }
   }
   F->places[id] = c;
   F->phash[k] = id;
@@ -1053,10 +1069,14 @@ lifetimes(r) static int32_t canon(struct LT(fa, r) *F, const struct LT(state, r)
 lifetimes(r) static struct owninfo lookup_own(struct LT(fa, r) *F,
                                               const struct LT(state, r) *S, int32_t p) {
   p = canon(F, S, p);
+  struct owninfo o = {0, 0, 0};
+  if (F->places[p].loose) {
+    o.bits = UNKNOWN;
+    return o;
+  }
   int32_t ord = place_ord(F, p);
   bool found;
   uint32_t i = own_find(&S->owned, ord, &found);
-  struct owninfo o = {0, 0, 0};
   if (found) {
     o.bits = S->owned.v[i].bits;
     o.where = S->owned.v[i].where;
@@ -1084,6 +1104,8 @@ lifetimes(r) static struct owninfo lookup_own(struct LT(fa, r) *F,
 
 lifetimes(r) static void set_own1(struct LT(fa, r) *F, struct LT(state, r) *S,
                                   int32_t p, uint8_t bits, lendle_loc where) {
+  if (F->places[p].loose)
+    return;
   int32_t ord = place_ord(F, p);
   bool found;
   uint32_t i = own_find(&S->owned, ord, &found);
@@ -2434,7 +2456,9 @@ lifetimes(r) static void own_use(struct LT(fa, r) *F, const struct LT(state, r) 
       break;
     int32_t pk = p_prefix(F, p, k);
     struct ann a = place_ann(F, pk);
-    if (!ann_own(&a))
+    // (an array of owners is not itself a pointer; its elements are
+    // untracked)
+    if (!ann_own(&a) || a.is_array || F->places[pk].loose)
       continue;
     struct owninfo o = lookup_own(F, S, pk);
     if (o.bits & FREED) {
@@ -2581,6 +2605,8 @@ lifetimes(r) static bool check_rec_fields(struct LT(fa, r) *F, const struct LT(s
         return true;
       continue;
     }
+    if (fa.is_array)
+      continue; // an array of owners: its elements aren't tracked (k05)
     struct owninfo o = lookup_own(F, S, fp);
     if (freeing) {
       if (o.bits & (INIT | UNKNOWN)) {
@@ -6753,7 +6779,7 @@ lifetimes(r) void analyze_fn(const struct arena *A, const struct LT(tuctx, r) *T
   F.cplaces = fn->nvars + 64;
   F.places = arena_alloc(A, F.cplaces * sizeof(struct place));
   for (uint32_t v = 0; v < fn->nvars; v++) {
-    struct place p = {-1, (int32_t)v, -1, fn->vars[v].type, -1, 0, PK_ROOT, false, false};
+    struct place p = {-1, (int32_t)v, -1, fn->vars[v].type, -1, 0, PK_ROOT, false, false, false};
     F.places[v] = p;
   }
   F.nplaces = fn->nvars;

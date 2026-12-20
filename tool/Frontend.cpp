@@ -460,6 +460,8 @@ struct TUBuilder {
     t.args = strList(a.args);
     t.rec = -1;
     t.pointee = -1;
+    if (auto *CAT = dyn_cast<ConstantArrayType>(T.getCanonicalType().getTypePtr()))
+      t.count = (uint32_t)std::min<uint64_t>(CAT->getSize().getZExtValue(), UINT32_MAX);
     lendle_id id = (lendle_id)types.size();
     types.push_back(t);
     typeIds[T.getAsOpaquePtr()] = id;

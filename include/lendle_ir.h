@@ -66,6 +66,7 @@ struct lendle_type {
   struct lendle_list args; // struct lifetime arguments (strings)
   lendle_id rec;          // the struct (value or pointee), -1 if none
   lendle_id pointee;      // the type one pointer/array level down, -1 if none
+  uint32_t count;         // an array of a constant size: its size (else 0)
 };
 
 struct lendle_record {

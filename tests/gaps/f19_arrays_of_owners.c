@@ -1,4 +1,11 @@
-// f19 FALSE POSITIVE (in a listed limitation): arrays of owners. The
+// f19 FIXED (was a false positive): an element of an array of more than
+// one owner (or of structs holding owners) has no ownership state of its
+// own: it may hold an owner or not, so correct code is accepted, and
+// mistakes with elements stay unseen (k05, the documented gap). The array
+// itself is not a pointer, so declaring it is no use of an owner. (A
+// one-element array, `typedef struct sb sb_t[1]`, is still tracked: h65.)
+//
+// f19 FALSE POSITIVE (as found, in a listed limitation): arrays of owners. The
 // README says they "aren't tracked per element" (k05: leaks go unseen).
 // What it doesn't say is that correct code using one is rejected at almost
 // every line: the array as a whole has an ownership state that no element
@@ -34,27 +41,27 @@ struct vec {
 
 static void local_array(void) {
   char *own t[2];
-  t[0] = strdup("a"); // known-fp: use of uninitialized owned pointer 't'
-  t[1] = strdup("b"); // known-fp: use of uninitialized owned pointer 't' // known-fp: assigning to 't[]' leaks the owned pointer it held
-  free(t[0]); // known-fp: use of uninitialized owned pointer 't'
-  free(t[1]); // known-fp: use of uninitialized owned pointer 't'
+  t[0] = strdup("a");
+  t[1] = strdup("b");
+  free(t[0]);
+  free(t[1]);
 }
 
 static void initializer(void) {
   char *own t[2] = {strdup("a"), strdup("b")};
-  free(t[0]); // known-fp: use of uninitialized owned pointer 't'
-  free(t[1]); // known-fp: use of uninitialized owned pointer 't'
+  free(t[0]);
+  free(t[1]);
 }
 
 static void array_field(void) {
   struct argv2 *own v = calloc(1, sizeof *v);
   if (!v)
     return;
-  v->items[0] = strdup("a"); // known-fp: assigning to 'v->items[]' leaks the owned pointer it held
-  v->items[1] = strdup("b"); // known-fp: assigning to 'v->items[]' leaks the owned pointer it held
+  v->items[0] = strdup("a");
+  v->items[1] = strdup("b");
   free(v->items[0]);
-  free(v->items[1]); // known-fp: double free of 'v->items[]'
-  free(v); // known-fp: freeing 'v' leaks 'v->items', which it owns
+  free(v->items[1]);
+  free(v);
 }
 
 static void flexible(size_t n) {
@@ -63,10 +70,10 @@ static void flexible(size_t n) {
     return;
   v->n = n;
   for (size_t i = 0; i < n; i++)
-    v->items[i] = strdup("x"); // known-fp: assigning to 'v->items[]' leaks the owned pointer it held
+    v->items[i] = strdup("x");
   for (size_t i = 0; i < n; i++)
-    free(v->items[i]); // known-fp: double free of 'v->items[]'
-  free(v); // known-fp: freeing 'v' leaks 'v->items', which it owns
+    free(v->items[i]);
+  free(v);
 }
 
 int main(void) {
