@@ -28,13 +28,13 @@ lifetimes(a) void view_set(struct LT(view, a) *v, const char *ref(a) s) {
 // a region opened here: the caller's view outlives it
 lifetimes(a) void scratch_view(struct LT(view, a) *v) {
   size_t m = cg_mark();
-  view_set(v, cg_strdup("scratch")); // known-gap: storing memory from a region opened in this function where the caller can see it
+  view_set(v, cg_strdup("scratch")); // expect-error: storing memory from a region opened in this function where the caller can see it
   cg_release(m);
 }
 
 // no region opened: 'region and 'a are unrelated lifetimes
 lifetimes(a) void region_view(struct LT(view, a) *v) {
-  view_set(v, cg_strdup("outer")); // known-gap: stored borrow has lifetime 'region' but the field needs 'a'
+  view_set(v, cg_strdup("outer")); // expect-error: stored borrow has lifetime 'region' but the field needs 'a'
 }
 
 // the direct stores are caught

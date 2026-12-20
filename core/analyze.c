@@ -4276,29 +4276,30 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
     int32_t owner = av[i].has_addr ? p_root(F, av[i].addr) : av[i].inner_owner;
     if (owner < 0)
       continue;
-    const struct iset *got = NULL;
+    const struct iset *got = NULL, *gotr = NULL;
     for (uint32_t j = 0; j < sig->pargs[i].n; j++) {
       lendle_id x = sig->pargs[i].v[j];
       for (uint32_t k = 0; k < byLt.n; k++)
         if (byLt.lt[k] == x) {
           lunion(F, &S->inner, owner, byLt.set[k]);
-          got = iset_union(A, got, byLt.set[k]);
+          if (x == F->T->s_region)
+            gotr = iset_union(A, gotr, byLt.set[k]);
+          else
+            got = iset_union(A, got, byLt.set[k]);
         }
     }
     // into a struct the caller can see (view_set(v, s) with v a
-    // parameter): checked like a store of those borrows into it (region
-    // memory is checked above, and the struct's own 'region placeholder
-    // comes along with it)
+    // parameter): checked like a store of those borrows into it. What
+    // came in under 'region is checked by the region rules above, except
+    // for the struct's own 'region placeholder; under another lifetime,
+    // region memory is checked here like any borrow (h45).
     int32_t q = av[i].has_addr ? av[i].addr
                 : av[i].has_place && av[i].ann.is_ptr && !av[i].derived ? p_deref(F, av[i].place)
                                                                         : -1;
-    if (q >= 0 && F->reporting && iset_size(got)) {
-      const struct iset *keep = NULL;
-      for (uint32_t k = 0; k < iset_size(got); k++)
-        if (!region_loan(F, got->v[k]))
-          keep = iset_add(A, keep, got->v[k]);
-      got = keep;
-    }
+    if (q >= 0 && F->reporting)
+      for (uint32_t k = 0; k < iset_size(gotr); k++)
+        if (!region_loan(F, gotr->v[k]))
+          got = iset_add(A, got, gotr->v[k]);
     if (q >= 0 && F->reporting && iset_size(got)) {
       struct LT(absval, r) x = av_unknown();
       x.inner = got;
