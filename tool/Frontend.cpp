@@ -2033,8 +2033,16 @@ public:
           return walk(CE->getSubExpr(), depth + 1);
         // a function pointer value: its own type says what it is
         QualType ST = X->getType();
-        if (!ST->isFunctionPointerType() && !ST->isFunctionType())
-          return; // NULL, an integer: nothing to compare
+        if (!ST->isFunctionPointerType() && !ST->isFunctionType()) {
+          // NULL: nothing to compare. Another pointer or an integer made
+          // into a function pointer type with annotations (dlsym's void *):
+          // which function it is can't be told (fail closed)
+          const lendle_sig &ds = T.sigs[dst];
+          if ((ST->isPointerType() || ST->isIntegerType()) && ds.annotated && !ds.system &&
+              !X->isNullPointerConstant(*vis.Ctx, Expr::NPC_ValueDependentIsNotNull))
+            add(X->getBeginLoc(), -1);
+          return;
+        }
         lendle_id src = T.fnTypeSigId(ST);
         add(X->getBeginLoc(), src); // -1: lendle can't read it (fail closed)
       };
