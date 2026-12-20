@@ -201,6 +201,7 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
   s->ret_inferred = false;
   s->ret_fail = RET_OK;
   s->take = -1;
+  s->out_i = s->out_src = -1;
   s->status = false;
   s->ok_rel = b->ok_rel;
   s->ok_k = b->ok_k;
@@ -208,6 +209,7 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
   s->np = b->params.n;
   s->params = arena_alloc(A, (b->params.n + 1) * sizeof(struct ann));
   s->plt = arena_alloc(A, (b->params.n + 1) * sizeof(lendle_id));
+  s->ilt = arena_alloc(A, (b->params.n + 1) * sizeof(lendle_id));
   s->pargs = arena_alloc(A, (b->params.n + 1) * sizeof(struct LT(idlist, r)));
   for (uint32_t i = 0; i < b->params.n; i++)
     s->params[i] = ann_of(T, b->params.v[i]);
@@ -255,6 +257,8 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
              name_is(tu, n, "strtold") || name_is(tu, n, "strtoimax") ||
              name_is(tu, n, "strtoumax"))
       s->builtin = B_STRTOL;
+    else if (name_is(tu, n, "strtok_r") || name_is(tu, n, "strsep"))
+      s->builtin = B_STRTOK;
     if (user_libc) {
       // free/fclose still free (rather than move) with an own parameter,
       // malloc's memory is still fresh and calloc's still zeroed with an
@@ -286,6 +290,19 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
     // replace or allocate: as if declared char *own *lineptr
     if (s->builtin == B_OUTOWN && s->np > 0)
       s->params[0].inner_kind = LENDLE_PK_OWN;
+    // the T ** they write, and the string it then points into: strtol's
+    // *endptr (always set) into nptr, strtok_r's *saveptr into str,
+    // strsep's *stringp into its own old value
+    if (s->builtin == B_STRTOL && s->np >= 2) {
+      s->out_i = 1;
+      s->out_src = 0;
+    } else if (s->builtin == B_STRTOK && name_is(tu, n, "strtok_r") && s->np >= 3) {
+      s->out_i = 2;
+      s->out_src = 0;
+    } else if (s->builtin == B_STRTOK && s->np >= 1) {
+      s->out_i = 0;
+    } else if (s->builtin == B_STRTOL || s->builtin == B_STRTOK)
+      s->builtin = B_NONE;
   }
 
   // Allocator wrappers (alloc_like, ...): the libc behaviour of their
@@ -339,6 +356,12 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
 
   // Each '_' input lifetime is distinct; an '_' output takes the single
   // input lifetime, if there is exactly one.
+  // A parameter pointing to a borrowed pointer (T *ref(a) *out, or an
+  // unannotated T ** in checked code) has that pointer's lifetime as an
+  // input of its own, as Rust's &mut &'a T does: elided, it is a fresh one,
+  // so only what *out held already (or 'static data) may be stored there,
+  // and a result can't be elided from it and another input.
+  bool checked = !b->system && !b->unsafe_file && !b->is_main;
   struct LT(ivec, r) inputs = {NULL, 0, 0};
   for (uint32_t i = 0; i < s->np; i++) {
     struct ann a = s->params[i];
@@ -349,6 +372,24 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
     s->plt[i] = borrow ? l : LT_NONE;
     if (borrow && l != T->s_static && l != T->s_region && !lt_input(&inputs, l))
       ivec_push(A, &inputs, l);
+    s->ilt[i] = LT_NONE;
+    lendle_id pt = a.is_ptr && !a.fn_ptr ? tu->types[b->params.v[i]].pointee : -1;
+    if (pt >= 0 && tu->types[pt].is_ptr && !tu->types[pt].fn_ptr) {
+      struct ann ia = ann_of(T, pt);
+      lendle_id il = ann_borrow(&ia) ? ia.lt
+                     : ia.kind == LENDLE_PK_NONE && checked ? T->s_under
+                                                            : LT_NONE;
+      if (il == T->s_under)
+        il = elided(i, 4094);
+      s->ilt[i] = il;
+      if (il != LT_NONE && il != T->s_static && il != T->s_region && !lt_input(&inputs, il))
+        ivec_push(A, &inputs, il);
+    }
+    // T **out to a struct with lifetimes (struct LT(view, a) *own *uninit
+    // out, struct LT(view, a) *ref(b) *out): the struct's lifetime
+    // arguments are the parameter's, as for struct LT(view, a) *v
+    if (!a.args.n && pt >= 0 && tu->types[pt].is_ptr && !tu->types[pt].fn_ptr)
+      a.args = tu->types[pt].args;
     lendle_id *args = arena_alloc(A, (a.args.n + 1) * sizeof(lendle_id));
     for (uint32_t j = 0; j < a.args.n; j++) {
       lendle_id x = a.args.v[j];
@@ -445,6 +486,13 @@ lifetimes(r) static bool ann_differs(const struct LT(tuctx, r) *T, lendle_id x, 
   if (a.kind != b.kind || a.inner_kind != b.inner_kind || a.is_uninit != b.is_uninit ||
       a.is_drop != b.is_drop || a.is_clear != b.is_clear || a.when != b.when)
     return true;
+  // T *ref(a) *out: the lifetime of the pointer it points to
+  lendle_id px = x >= 0 ? T->tu->types[x].pointee : -1, py = y >= 0 ? T->tu->types[y].pointee : -1;
+  if (a.is_ptr && px >= 0 && py >= 0) {
+    struct ann ia = ann_of(T, px), ib = ann_of(T, py);
+    if (ann_borrow(&ia) && ann_borrow(&ib) && ia.lt != ib.lt)
+      return true;
+  }
   return ann_borrow(&a) && a.lt != b.lt;
 }
 
@@ -469,6 +517,12 @@ lifetimes(r) static void check_decl(const struct LT(tuctx, r) *T, struct diags *
       const struct lendle_param *p = &d->params[i];
       struct ann a = ann_of(T, p->type);
       check_lts(T, D, d->lts, &a, p->loc);
+      // T *ref(a) *out: the pointer it points to
+      lendle_id pt = p->type >= 0 ? tu->types[p->type].pointee : -1;
+      if (a.is_ptr && pt >= 0 && tu->types[pt].is_ptr) {
+        struct ann ia = ann_of(T, pt);
+        check_lts(T, D, d->lts, &ia, p->loc);
+      }
     }
     struct ann r = ann_of(T, d->type);
     check_lts(T, D, d->lts, &r, d->loc);
@@ -500,8 +554,19 @@ lifetimes(r) static void check_decl(const struct LT(tuctx, r) *T, struct diags *
       diag_error(D, d->loc, LENDLE_D_ElideFail, 1, tu->strs[d->name], NULL);
     if (s->ret_fail == RET_NO_INPUT)
       diag_error(D, d->loc, LENDLE_D_ElideNoInput, 1, tu->strs[d->name], NULL);
-    else if (s->ret_fail == RET_SEVERAL)
-      diag_error(D, d->loc, LENDLE_D_ElideSeveral, 1, tu->strs[d->name], NULL);
+    else if (s->ret_fail == RET_SEVERAL &&
+             diag_error(D, d->loc, LENDLE_D_ElideSeveral, 1, tu->strs[d->name], NULL)) {
+      // T **pp: the pointer *pp has a lifetime of its own (Rust: &mut &T
+      // has two)
+      for (uint32_t i = 0; i < s->np; i++)
+        if (s->ilt[i] != LT_NONE && s->ilt[i] < LT_ELIDED && i < d->nparams) {
+          diag_note(D, d->params[i].loc, LENDLE_N_Info, 1,
+                    "the pointer this parameter points to has a lifetime of its own, "
+                    "as in Rust's &mut &T: name the one the result borrows with lifetimes(a)",
+                    NULL);
+          break;
+        }
+    }
   } else if (d->kind == LENDLE_DECL_RECORD) {
     const struct lendle_record *rec = &tu->records[d->rec];
     for (uint32_t i = 0; i < rec->fields.n; i++) {

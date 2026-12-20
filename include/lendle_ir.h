@@ -275,7 +275,7 @@ enum lendle_diag_kind {
   LENDLE_D_BorrowPartial, LENDLE_D_OwnArith,
   LENDLE_D_MoveOutOfRef, LENDLE_D_MovedOutOfBorrow, LENDLE_D_MovedOutOfBorrowLocal,
   LENDLE_D_UninitAtReturn, LENDLE_D_DropAtReturn, LENDLE_D_ClearAtReturn, LENDLE_D_ClearNotNull,
-  LENDLE_D_StatusKept, LENDLE_D_StatusNotTaken, LENDLE_D_InitLeaks, LENDLE_D_FnPtrMismatch,
+  LENDLE_D_StatusKept, LENDLE_D_StatusNotTaken, LENDLE_D_StatusOutSet, LENDLE_D_InitLeaks, LENDLE_D_FnPtrMismatch,
   LENDLE_D_OwnFromBorrow, LENDLE_D_OwnFromRaw, LENDLE_D_OwnFromUnannotated, LENDLE_D_OwnerAsPlainPP,
   LENDLE_D_OwnTempDiscarded, LENDLE_D_OwnTempBorrowed, LENDLE_D_VoidOwnFields,
   // borrows
@@ -284,6 +284,7 @@ enum lendle_diag_kind {
   LENDLE_D_ArgMutTwice, LENDLE_D_ArgMutShared, LENDLE_D_MutFromRef, LENDLE_D_MutFromRefResult, LENDLE_D_AssignThroughRef,
   LENDLE_D_ReturnLocal, LENDLE_D_ReturnOwnedLocal, LENDLE_D_ReturnLtMismatch, LENDLE_D_ReturnRegion,
   LENDLE_D_StoreLocal, LENDLE_D_StoreOwnedLocal, LENDLE_D_StoreLtMismatch, LENDLE_D_StoreRegion,
+  LENDLE_D_StoreOutLt,
   LENDLE_D_StaticLocal, LENDLE_D_StaticOwned, LENDLE_D_StaticLt, LENDLE_D_StaticRegion,
   LENDLE_D_RegionNeedLocal, LENDLE_D_RegionNeedOwned, LENDLE_D_RegionNeedLt,
   // regions

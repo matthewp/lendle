@@ -104,6 +104,10 @@ struct lifetimes(r) state {
   // else on some path), and what this function's own result would be if it
   // returned it ({OUT_OK} or {OUT_ERR}; none: unknown)
   struct LT(vmap, r) status, okv;
+  // borrow variable -> loans to drop from its set when status-correlated
+  // call site s is decided (an on_ok T *ref(a) *uninit out): -s, then
+  // 2*loan for those gone on success, 2*loan+1 for those gone on failure
+  struct LT(vmap, r) stl;
   struct LT(ivec, r) regions;
 };
 
@@ -270,6 +274,18 @@ lifetimes(r) static bool is_borrow_var(const struct LT(fa, r) *F, int32_t v) {
 lifetimes(r) static bool is_param(const struct LT(fa, r) *F, int32_t v) {
   const struct lendle_var *vars = F->vars;
   return vars[v].param >= 0;
+}
+
+// Parameter v is an out-only borrow out-parameter (T *ref(a) *uninit out):
+// the function sets *out on every path (unless out is null), without
+// reading it first, as with T *own *uninit.
+lifetimes(r) static bool borrow_out_only(const struct LT(fa, r) *F, int32_t v) {
+  const struct lendle_var *vars = F->vars;
+  if (v < 0 || vars[v].param < 0 || (uint32_t)vars[v].param >= F->self->np)
+    return false;
+  struct ann a = F->vann[v];
+  return a.is_ptr && a.is_uninit && a.inner_kind != LENDLE_PK_OWN &&
+         F->self->ilt[vars[v].param] != LT_NONE;
 }
 
 static bool bit_test(const uint64_t *b, uint32_t i) {
@@ -813,6 +829,7 @@ lifetimes(r) static void state_copy(const struct arena *ref(r) A, struct LT(stat
   vm_copy(A, &d->same, &s->same);
   vm_copy(A, &d->status, &s->status);
   vm_copy(A, &d->okv, &s->okv);
+  vm_copy(A, &d->stl, &s->stl);
   ivec_copy(A, &d->regions, &s->regions);
 }
 
@@ -820,7 +837,7 @@ lifetimes(r) static void state_clear(struct LT(state, r) *s) {
   s->reached = false;
   s->owned.n = s->fresh.n = s->regions.n = 0;
   s->outer.n = s->inner.n = s->marks.n = s->alias.n = s->same.n = 0;
-  s->status.n = s->okv.n = 0;
+  s->status.n = s->okv.n = s->stl.n = 0;
 }
 
 // (one lifetime for both: each gets what the other borrowed)
@@ -837,7 +854,7 @@ lifetimes(r) static bool state_eq(const struct LT(state, r) *a,
       !vm_eq(&a->outer, &b->outer) || !vm_eq(&a->inner, &b->inner) ||
       !vm_eq(&a->marks, &b->marks) || !vm_eq(&a->alias, &b->alias) ||
       !vm_eq(&a->same, &b->same) || !vm_eq(&a->status, &b->status) ||
-      !vm_eq(&a->okv, &b->okv) ||
+      !vm_eq(&a->okv, &b->okv) || !vm_eq(&a->stl, &b->stl) ||
       !ivec_eq(&a->regions, &b->regions) ||
       a->owned.n != b->owned.n)
     return false;
@@ -1069,7 +1086,7 @@ lifetimes(r) static void own_fields_init(struct LT(fa, r) *F, struct LT(state, r
     set_fields(F, S, p, a.rec, INIT, loc, 0, keep_dead);
 }
 
-lifetimes(r) static const struct iset *ref(r) alias_cap(struct LT(fa, r) *F,
+lifetimes(r) static const struct iset *ref(r) alias_cap(const struct LT(fa, r) *F,
                                                         const struct iset *ref(r) ts, int32_t self);
 lifetimes(r) static bool moved_through(struct LT(fa, r) *F, const struct LT(state, r) *S,
                                        int32_t op);
@@ -1380,6 +1397,11 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
       vm_erase(&into->okv, into->okv.v[i].var);
       changed = true;
     }
+  for (uint32_t i = into->stl.n; i-- > 0;)
+    if (!iset_eq(into->stl.v[i].s, vm_get(&from->stl, into->stl.v[i].var))) {
+      vm_erase(&into->stl, into->stl.v[i].var);
+      changed = true;
+    }
   // what a borrow equals holds after the join only if it held on both sides
   for (uint32_t i = into->same.n; i-- > 0;) {
     const struct iset *a = into->same.v[i].s, *b = vm_get(&from->same, into->same.v[i].var);
@@ -1573,6 +1595,36 @@ lifetimes(r) static void compute_use_def(struct LT(fa, r) *F) {
     total += fn->blocks[b].nelems;
   }
   F->estart[fn->nblocks] = total;
+  // &end given to strtol's endptr isn't a use of end: strtol only writes
+  // it (so a loop that frees the string isn't held up by last turn's end),
+  // and the call defines it
+  uint8_t *out_only = arena_zalloc(F->A, fn->nnodes + 1);
+  int32_t *out_def = arena_alloc(F->A, (fn->nnodes + 1) * sizeof(int32_t));
+  for (uint32_t k = 0; k < fn->nnodes; k++)
+    out_def[k] = -1;
+  for (uint32_t k = 0; k < fn->nnodes; k++) {
+    const struct lendle_node *c = &nodes[k];
+    if (c->kind != LENDLE_N_CALL || c->sig < 0)
+      continue;
+    const struct LT(sig, r) *cs = &F->sigs[c->sig];
+    for (uint32_t i = 0; i < c->list.n / 2 && i < cs->np; i++) {
+      // strtol's endptr, T *ref(a) *uninit out
+      bool wo = (cs->builtin == B_STRTOL && (int32_t)i == cs->out_i) ||
+                (cs->ilt[i] != LT_NONE && cs->params[i].is_uninit &&
+                 cs->params[i].when == LENDLE_WHEN_ALWAYS && !cs->params[i].pointee_const);
+      if (!wo)
+        continue;
+      int32_t x = c->list.v[2 * i];
+      while (x >= 0 && (nodes[x].kind == LENDLE_N_ICAST || nodes[x].kind == LENDLE_N_ECAST))
+        x = nodes[x].a;
+      if (x >= 0 && nodes[x].kind == LENDLE_N_UNARY && nodes[x].op == LENDLE_U_ADDR &&
+          nodes[x].a >= 0 && nodes[nodes[x].a].kind == LENDLE_N_VAR &&
+          vars[nodes[nodes[x].a].var].local && out_def[k] < 0) {
+        out_only[nodes[x].a] = 1;
+        out_def[k] = nodes[nodes[x].a].var;
+      }
+    }
+  }
   F->gen_var = arena_alloc(F->A, (total + 1) * sizeof(int32_t));
   F->gen_node = arena_alloc(F->A, (total + 1) * sizeof(int32_t));
   F->def_var = arena_alloc(F->A, (total + 1) * sizeof(int32_t));
@@ -1587,8 +1639,10 @@ lifetimes(r) static void compute_use_def(struct LT(fa, r) *F) {
         continue;
       }
       const struct lendle_node *n = &nodes[el->node];
+      if (out_def[el->node] >= 0)
+        F->def_var[e] = out_def[el->node];
       if (n->kind == LENDLE_N_VAR) {
-        if (vars[n->var].local && !(n->flags & LENDLE_F_ASSIGN_LHS)) {
+        if (vars[n->var].local && !(n->flags & LENDLE_F_ASSIGN_LHS) && !out_only[el->node]) {
           F->gen_var[e] = n->var;
           F->gen_node[e] = el->node;
         }
@@ -2234,7 +2288,7 @@ lifetimes(r) static const struct iset *ref(r) targets(struct LT(fa, r) *F,
 // self's old value are gone with it, and paths are kept short and sets
 // small, so a cursor walking a list (n = n->next) or a tree with many
 // children doesn't grow new places or sets per iteration.
-lifetimes(r) static const struct iset *ref(r) alias_cap(struct LT(fa, r) *F,
+lifetimes(r) static const struct iset *ref(r) alias_cap(const struct LT(fa, r) *F,
                                                         const struct iset *ref(r) ts, int32_t self) {
   uint32_t n = iset_size(ts), keep = 0;
   for (uint32_t i = 0; i < n; i++)
@@ -2548,9 +2602,21 @@ lifetimes(r) static bool region_outlives_any(const struct LT(fa, r) *F, const le
   return false;
 }
 
+// A borrow with lifetime `have` goes where `want` is needed. Through an
+// out-parameter, with either elided, say how to name them.
+lifetimes(r) static void lt_mismatch(struct LT(fa, r) *F, lendle_loc loc, int kind, lendle_id have,
+                                     lendle_id want) {
+  if (err(F, loc, kind, 2, lt_name(F->T, have), lt_name(F->T, want)) &&
+      kind == LENDLE_D_StoreOutLt && (have < LT_ELIDED || want < LT_ELIDED))
+    note(F, loc, LENDLE_N_Info, 1,
+         "an unannotated T **out points to a pointer with a lifetime of its own, as in Rust's "
+         "&mut &T; to store another parameter's borrow there, give both one lifetime: "
+         "lifetimes(a) void f(const T *ref(a) *out, const T *ref(a) x)");
+}
+
 // Loans escaping the function, through the return value (ret) or a store
 // into memory the caller can see, must have one of the allowed lifetimes.
-enum { ESC_STORE, ESC_RETURN, ESC_STATIC, ESC_REGION, ESC_REGION_OUT };
+enum { ESC_STORE, ESC_RETURN, ESC_STATIC, ESC_REGION, ESC_REGION_OUT, ESC_OUT };
 
 lifetimes(r) static void check_escape(struct LT(fa, r) *F, const struct iset *ls,
                                       const lendle_id *allowed, uint32_t nallowed,
@@ -2560,10 +2626,15 @@ lifetimes(r) static void check_escape(struct LT(fa, r) *F, const struct iset *ls
   bool out = how == ESC_REGION_OUT;
   if (out)
     how = ESC_REGION;
+  // ESC_OUT: *out = x, through an out-parameter T *ref(a) *out
+  bool outp = how == ESC_OUT;
+  if (outp)
+    how = ESC_STORE;
   bool ret = how == ESC_RETURN, st = how == ESC_STATIC, rg = how == ESC_REGION;
   int kLocal = ret ? LENDLE_D_ReturnLocal : st ? LENDLE_D_StaticLocal : rg ? LENDLE_D_RegionNeedLocal : LENDLE_D_StoreLocal;
   int kOwned = ret ? LENDLE_D_ReturnOwnedLocal : st ? LENDLE_D_StaticOwned : rg ? LENDLE_D_RegionNeedOwned : LENDLE_D_StoreOwnedLocal;
-  int kLt = ret ? LENDLE_D_ReturnLtMismatch : st ? LENDLE_D_StaticLt : rg ? LENDLE_D_RegionNeedLt : LENDLE_D_StoreLtMismatch;
+  int kLt = ret ? LENDLE_D_ReturnLtMismatch : st ? LENDLE_D_StaticLt : rg ? LENDLE_D_RegionNeedLt
+            : outp ? LENDLE_D_StoreOutLt : LENDLE_D_StoreLtMismatch;
   int kRegion = ret ? LENDLE_D_ReturnRegion : st ? LENDLE_D_StaticRegion : LENDLE_D_StoreRegion;
   lendle_id s_static = F->T->s_static;
   lendle_id first = nallowed ? allowed[0] : LT_FAILED;
@@ -2579,7 +2650,7 @@ lifetimes(r) static void check_escape(struct LT(fa, r) *F, const struct iset *ls
     if (L.param >= 0) {
       if (L.lt != s_static && !lt_in(allowed, nallowed, L.lt) &&
           !(L.lt == F->T->s_region && region_outlives_any(F, allowed, nallowed))) {
-        err(F, loc, kLt, 2, lt_name(F->T, L.lt), lt_name(F->T, first));
+        lt_mismatch(F, loc, kLt, L.lt, first);
         return;
       }
       continue;
@@ -2611,7 +2682,7 @@ lifetimes(r) static void check_escape(struct LT(fa, r) *F, const struct iset *ls
         uint32_t pi = (uint32_t)vars[root].param;
         if (pi < self->np && self->plt[pi] != s_static &&
             !lt_in(allowed, nallowed, self->plt[pi])) {
-          err(F, loc, kLt, 2, lt_name(F->T, self->plt[pi]), lt_name(F->T, first));
+          lt_mismatch(F, loc, kLt, self->plt[pi], first);
           return;
         }
         continue;
@@ -2760,7 +2831,8 @@ lifetimes(r) static void check_store_escape(struct LT(fa, r) *F, int32_t p,
                                             const struct iset *ref(r) outer,
                                             const struct LT(absval, r) *v, lendle_loc loc) {
   uint32_t n = p_depth(F, p);
-  if (n < 1 || p_proj(F, p, 0) != PK_DEREF)
+  // (out[k] = x for an out-parameter's array of pointers too)
+  if (n < 1 || (p_proj(F, p, 0) != PK_DEREF && (n > 1 || p_proj(F, p, 0) != PK_INDEX)))
     return;
   int32_t root = p_root(F, p);
   const struct lendle_var *vars = F->vars;
@@ -2771,7 +2843,27 @@ lifetimes(r) static void check_store_escape(struct LT(fa, r) *F, int32_t p,
   if (i >= self->np)
     return;
   const struct iset *ls = iset_union(F->A, outer, v->inner);
+  // *out = x, out a T *ref(a) *out (or an unannotated T ** with its own
+  // elided lifetime): x must live for a, as with Rust's &mut &'a T.
+  // ('static and 'region are checked by the caller, check_lt_dest.)
+  lendle_id il = self->ilt[i];
+  if (n == 1 && a->is_ptr && !a->fn_ptr && il != LT_NONE && il != F->T->s_static &&
+      il != F->T->s_region && (ann_borrow(a) || a->kind == LENDLE_PK_NONE)) {
+    check_escape(F, outer, &il, 1, loc, ESC_OUT);
+    // (what the struct it points to holds: struct LT(view, a) *ref(b) *out)
+    if (a->rec >= 0 && self->pargs[i].n)
+      check_return_loans(F, v->inner, self->pargs[i].v, self->pargs[i].n, loc, false);
+    return;
+  }
+  if (p_proj(F, p, 0) != PK_DEREF)
+    return;
   if (n == 1) {
+    // *out = owner, out a struct LT(view, a) *own *out: what the struct
+    // holds must have the caller's lifetimes
+    if (ann_own(a) && a->rec >= 0 && self->pargs[i].n) {
+      check_return_loans(F, v->inner, self->pargs[i].v, self->pargs[i].n, loc, false);
+      return;
+    }
     // *out = a struct value (struct LT(view, a) *out): what it borrows
     // must have the lifetimes the caller's struct has
     if (a->rec >= 0 && !a->is_ptr && !a->is_array && self->pargs[i].n) {
@@ -2792,13 +2884,16 @@ lifetimes(r) static void check_store_escape(struct LT(fa, r) *F, int32_t p,
   }
   if (!ann_borrow(a))
     return;
-  for (uint32_t k = 1; k < n; k++)
+  // (*out)->p, with out a struct LT(view, a) **: the fields start one
+  // dereference further in
+  uint32_t base = n >= 3 && p_proj(F, p, 1) == PK_DEREF ? 2 : 1;
+  for (uint32_t k = base; k < n; k++)
     if (p_proj(F, p, k) != PK_FIELD)
       return;
   // map the field's lifetime out through the structs that contain it:
   // w->v.p, with v a struct LT(view, a) in struct LT(wrap, a)
   lendle_id lt = a->lt;
-  for (uint32_t d = n; d > 1; d--) {
+  for (uint32_t d = n; d > base; d--) {
     int32_t fp = p_prefix(F, p, d);
     struct lendle_list declared = F->tu->records[F->tu->fields[F->places[fp].field].rec].lts;
     uint32_t k = 0;
@@ -2806,7 +2901,7 @@ lifetimes(r) static void check_store_escape(struct LT(fa, r) *F, int32_t p,
       k++;
     if (k == declared.n)
       return;
-    if (d == 2) {
+    if (d == base + 1) {
       if (k >= self->pargs[i].n)
         return;
       lendle_id allowed = self->pargs[i].v[k];
@@ -2821,7 +2916,7 @@ lifetimes(r) static void check_store_escape(struct LT(fa, r) *F, int32_t p,
 }
 
 // s without the loans of places reached through variable v's value.
-lifetimes(r) static const struct iset *ref(r) kill_through(struct LT(fa, r) *F,
+lifetimes(r) static const struct iset *ref(r) kill_through(const struct LT(fa, r) *F,
                                                            const struct iset *ref(r) s, int32_t v) {
   uint32_t n = iset_size(s), keep = 0;
   const int32_t *lroot = F->lroot;
@@ -2875,6 +2970,17 @@ lifetimes(r) static bool visible_place(struct LT(fa, r) *F, const struct LT(stat
   return false;
 }
 
+// *out was set, for an out-only borrow out-parameter (T *ref(a) *uninit
+// out), directly or through an exact local alias.
+lifetimes(r) static void out_set(struct LT(fa, r) *F, struct LT(state, r) *S, int32_t p) {
+  for (int k = 0; k < 2 && p >= 0; k++) {
+    if (p_depth(F, p) == 1 && p_proj(F, p, 0) == PK_DEREF && borrow_out_only(F, p_root(F, p)))
+      set_own(F, S, p, INIT, 0);
+    int32_t t = alias_one(aliases(F, S, p));
+    p = t != p ? t : -1;
+  }
+}
+
 // Store a value into place P (already checked).
 lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
                                int32_t p, const struct ann *a,
@@ -2922,6 +3028,7 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
     outer = v->outer;
   }
   check_store_escape(F, p, a, outer, v, loc);
+  out_set(F, S, p);
   {
     // ...and through a local alias of the parameter (w = out; w->p = x,
     // or pp = &out->p; *pp = x)
@@ -2947,6 +3054,7 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
     }
     lset(F, &S->outer, root, outer);
     lset(F, &S->inner, root, inner);
+    vm_erase(&S->stl, root);
     vm_set(F->A, &S->marks, root, v->marks);
     // a status, and what it would mean returned (not for a variable
     // whose address is taken: it may change behind the analysis's back)
@@ -2985,6 +3093,8 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
       bool top = p_depth(F, t) == 0;
       lunion(F, top ? &S->outer : &S->inner, p_root(F, t), outer);
       lunion(F, &S->inner, p_root(F, t), v->inner);
+      if (top)
+        vm_erase(&S->stl, p_root(F, t));
     }
     // ...and through a borrow from somewhere else (a call's result), in
     // the locals it mutably borrows: h = slot(&r, 0); h->p = tmp; puts
@@ -3441,9 +3551,9 @@ lifetimes(r) static void cond_effect(struct LT(fa, r) *F, struct LT(state, r) *S
   }
 }
 
-static const struct sig no_sig = {CALLEE_FNPTR, 0, NULL, NULL, NULL, {false, false, false, false, 0, 0, LT_NONE, -1, {NULL, 0}, false, false, false, 0},
+static const struct sig no_sig = {CALLEE_FNPTR, 0, NULL, NULL, NULL, NULL, {false, false, false, false, 0, 0, LT_NONE, -1, {NULL, 0}, false, false, false, 0},
                                   LT_NONE, {NULL, 0}, false, false, false, false, B_NONE, false, RET_OK,
-                                  false, -1, 0, 0};
+                                  false, -1, -1, -1, 0, 0};
 
 // The callee's implicit 'region outlives lifetime x: a borrowed parameter
 // with lifetime x reaches a 'region field (p: &'a T<'r> gives 'r: 'a), so
@@ -3465,6 +3575,98 @@ lifetimes(r) static int32_t current_region_loan(struct LT(fa, r) *F, const struc
   if (S->regions.n)
     return mk_region_loan(F, e, S->regions.v[S->regions.n - 1]);
   return mk_base_region_loan(F, e);
+}
+
+// A callee was given argument v for an out-parameter T *ref(a) *out (or a
+// libc T **): the pointer v points to now holds a borrow with loans ls,
+// or, unless `strong` (the callee always writes it: strtol), still its old
+// value. Like `*v = x` with x carrying ls, so a place the caller can see
+// is checked as such a store would be. A write that happens only when
+// status-correlated call site `site` succeeds (fails, !when_ok) leaves old
+// or new loans, tagged so that a test of the status picks one (apply_site).
+lifetimes(r) static void out_store(struct LT(fa, r) *F, struct LT(state, r) *S,
+                                   const struct LT(absval, r) *v, const struct iset *ref(r) ls,
+                                   bool strong, uint8_t site, bool when_ok, lendle_loc loc) {
+  int32_t q = -1;
+  if (v->has_addr)
+    q = v->addr;
+  else if (v->has_place && v->ann.is_ptr && !v->derived)
+    q = p_deref(F, v->place);
+  if (q < 0) {
+    // through a borrow from somewhere else (slot(&r)): in the locals it
+    // mutably borrows, as store() does
+    for (uint32_t i = 0; i < iset_size(v->outer) && iset_size(ls); i++) {
+      struct loan L = F->loans[v->outer->v[i]];
+      if (L.mut && L.place >= 0 && L.param < 0 && L.region < 0)
+        lunion(F, &S->inner, p_root(F, L.place), ls);
+    }
+    return;
+  }
+  struct ann qa = place_ann(F, q);
+  if (strong)
+    out_set(F, S, q);
+  if (F->reporting) {
+    struct LT(absval, r) x = av_unknown();
+    x.k = V_BORROW;
+    check_store_escape(F, q, &qa, ls, &x, loc);
+    int32_t t = alias_one(aliases(F, S, q));
+    if (t >= 0 && t != q) {
+      struct ann ta = place_ann(F, t);
+      check_store_escape(F, t, &ta, ls, &x, loc);
+    }
+    if (ann_borrow(&qa))
+      check_lt_dest(F, qa.lt, ls, loc, visible_place(F, S, q));
+  }
+  int32_t root = p_root(F, q);
+  if (p_depth(F, q) == 0) {
+    vm_erase(&S->stl, root);
+    if (site && !strong) {
+      const struct iset *old = vm_get(&S->outer, root);
+      const struct iset *t = iset_one(F->A, -(int32_t)site);
+      for (uint32_t k = 0; k < iset_size(old); k++)
+        if (!iset_has(ls, old->v[k]))
+          t = iset_add(F->A, t, old->v[k] * 2 + (when_ok ? 0 : 1));
+      for (uint32_t k = 0; k < iset_size(ls); k++)
+        if (!iset_has(old, ls->v[k]))
+          t = iset_add(F->A, t, ls->v[k] * 2 + (when_ok ? 1 : 0));
+      lunion(F, &S->outer, root, ls);
+      if (iset_size(t) > 1)
+        vm_set(F->A, &S->stl, root, t);
+    } else if (strong) {
+      if (F->deref_loans[root]) {
+        kill_loans_through(F, S, root);
+        ls = kill_through(F, ls, root);
+      }
+      lset(F, &S->outer, root, ls);
+    } else
+      lunion(F, &S->outer, root, ls);
+    if (is_borrow_var(F, root)) {
+      // it may point somewhere else now
+      if (strong) {
+        check_moved_through(F, S, root, loc);
+        erase_sub(F, S, root);
+      }
+      if (tracks_alias(F, root)) {
+        const struct iset *as = vm_get(&S->alias, root);
+        if (strong || iset_size(as))
+          vm_set(F->A, &S->alias, root,
+                 strong ? iset_one(F->A, ALIAS_UNKNOWN) : iset_add(F->A, as, ALIAS_UNKNOWN));
+      }
+      vm_erase(&S->same, root);
+    }
+    return;
+  }
+  lunion(F, &S->inner, root, ls);
+  // through a local alias (pp = &s; get(pp, b)): in what it points to
+  const struct iset *as = aliases(F, S, q);
+  for (uint32_t i = 0; i < iset_size(as); i++) {
+    int32_t t = as->v[i];
+    if (t == ALIAS_UNKNOWN)
+      continue;
+    lunion(F, p_depth(F, t) == 0 ? &S->outer : &S->inner, p_root(F, t), ls);
+    if (p_depth(F, t) == 0)
+      vm_erase(&S->stl, p_root(F, t));
+  }
 }
 
 lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
@@ -3600,6 +3802,10 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
         if (known)
           for (uint32_t j = 0; j < sig->pargs[i].n; j++)
             lt_union(A, &byLt, sig->pargs[i].v[j], v.inner);
+        // T *ref(a) *out: what *out points to comes in under a (not for
+        // an out-only T *ref(a) *uninit out, which the callee doesn't read)
+        if (known && sig->ilt[i] != LT_NONE && !pa.is_uninit)
+          lt_union(A, &byLt, sig->ilt[i], v.inner);
         // region memory the callee is given: kept 'region parameters, and
         // what a struct argument reaches
         if (known && ann_borrow(&pa) && sig->plt[i] == F->T->s_region)
@@ -3722,7 +3928,16 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
 
   // A trusted callee (libc) given &p for a T ** parameter may store in p a
   // pointer into its other arguments (strtol's end, strtok_r's saveptr).
-  if (n->sig >= 0 && (!sig->builtin || sig->builtin == B_STRTOL) && (F->tu->sigs[n->sig].system || F->tu->sigs[n->sig].unsafe_file) &&
+  // strtol's end points into its string (and is always set), strtok_r's
+  // saveptr too, strsep's *stringp into what it pointed to
+  if (direct && sig->out_i >= 0 && (uint32_t)sig->out_i < na) {
+    int32_t s = sig->out_src;
+    const struct iset *ls =
+        s >= 0 && (uint32_t)s < na ? iset_union(A, argLoans[s], av[s].outer) : NULL;
+    out_store(F, S, &av[sig->out_i], ls, sig->builtin == B_STRTOL, 0, false,
+              (lendle_loc)n->list.v[2 * sig->out_i + 1]);
+  }
+  if (n->sig >= 0 && !sig->builtin && (F->tu->sigs[n->sig].system || F->tu->sigs[n->sig].unsafe_file) &&
       !F->tu->sigs[n->sig].annotated)
     for (uint32_t i = 0; i < na; i++) {
       int32_t arg = n->list.v[2 * i];
@@ -3739,6 +3954,8 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
         if (j != i)
           ls = iset_union(A, ls, iset_union(A, argLoans[j], av[j].outer));
       lunion(F, p_depth(F, q) == 0 ? &S->outer : &S->inner, p_root(F, q), ls);
+      if (p_depth(F, q) == 0)
+        vm_erase(&S->stl, p_root(F, q));
     }
 
   // two arguments of one call that conflict
@@ -3851,12 +4068,63 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
     int32_t owner = av[i].has_addr ? p_root(F, av[i].addr) : av[i].inner_owner;
     if (owner < 0)
       continue;
+    const struct iset *got = NULL;
     for (uint32_t j = 0; j < sig->pargs[i].n; j++) {
       lendle_id x = sig->pargs[i].v[j];
       for (uint32_t k = 0; k < byLt.n; k++)
-        if (byLt.lt[k] == x)
+        if (byLt.lt[k] == x) {
           lunion(F, &S->inner, owner, byLt.set[k]);
+          got = iset_union(A, got, byLt.set[k]);
+        }
     }
+    // into a struct the caller can see (view_set(v, s) with v a
+    // parameter): checked like a store of those borrows into it (region
+    // memory is checked above, and the struct's own 'region placeholder
+    // comes along with it)
+    int32_t q = av[i].has_addr ? av[i].addr
+                : av[i].has_place && av[i].ann.is_ptr && !av[i].derived ? p_deref(F, av[i].place)
+                                                                        : -1;
+    if (q >= 0 && F->reporting && iset_size(got)) {
+      const struct iset *keep = NULL;
+      for (uint32_t k = 0; k < iset_size(got); k++)
+        if (!region_loan(F, got->v[k]))
+          keep = iset_add(A, keep, got->v[k]);
+      got = keep;
+    }
+    if (q >= 0 && F->reporting && iset_size(got)) {
+      struct LT(absval, r) x = av_unknown();
+      x.inner = got;
+      struct ann qa = place_ann(F, q);
+      check_store_escape(F, q, &qa, NULL, &x, (lendle_loc)n->list.v[2 * i + 1]);
+    }
+  }
+
+  // T *ref(a) *out (or an unannotated T ** of a checked callee): the
+  // pointer the argument points to may now hold what the callee was given
+  // under a, or its old value (Rust's &mut &'a T: its lifetime takes in
+  // both). Under 'region, the caller's current region, as for a result.
+  for (uint32_t i = 0; i < na && direct && i < sig->np; i++) {
+    lendle_id x = sig->ilt[i];
+    struct ann pa = sig->params[i];
+    if (x == LT_NONE || pa.pointee_const || pa.kind == LENDLE_PK_REF)
+      continue;
+    const struct iset *ls = NULL;
+    if (x != F->T->s_static) {
+      ls = lt_get(A, &byLt, x);
+      if (sig_region_outlives(F, sig, x))
+        ls = iset_add(A, ls, current_region_loan(F, S, e));
+      if (x == F->T->s_region && S->regions.n)
+        ls = iset_add(A, ls, mk_region_loan(F, e, S->regions.v[S->regions.n - 1]));
+      else if (x == F->T->s_region && !iset_size(ls))
+        ls = iset_one(A, mk_base_region_loan(F, e));
+    }
+    // T *ref(a) *uninit out: always set (unless its effect depends on the
+    // status), so the old value is gone
+    // (on_ok: only on success, which a test of the status tells apart)
+    bool strong = pa.is_uninit && pa.when == LENDLE_WHEN_ALWAYS;
+    uint8_t cs = pa.is_uninit && pa.when != LENDLE_WHEN_ALWAYS ? site : 0;
+    out_store(F, S, &av[i], ls, strong, cs, pa.when == LENDLE_WHEN_OK,
+              (lendle_loc)n->list.v[2 * i + 1]);
   }
 
   // result
@@ -3908,6 +4176,14 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
       res.outer = allPtrLoans;
       for (uint32_t i = 0; i < na; i++)
         res.outer = iset_union(A, res.outer, av[i].outer);
+      // strtok_r(s, delim, &save), strsep(&s, delim): into the string,
+      // not the delimiters
+      if (sig->builtin == B_STRTOK && sig->out_i >= 0 && (uint32_t)sig->out_i < na) {
+        int32_t s = sig->out_src;
+        res.outer = av[sig->out_i].inner;
+        if (s >= 0 && (uint32_t)s < na)
+          res.outer = iset_union(A, res.outer, iset_union(A, argLoans[s], av[s].outer));
+      }
     }
   } else if (sig->rargs.n || struct_owns(F, &r)) {
     res.k = V_SCALAR;
@@ -4470,7 +4746,8 @@ lifetimes(r) static bool param_done(struct LT(fa, r) *F, const struct LT(state, 
       note(F, vars[p].loc, LENDLE_N_DeclaredHere, 1, var_name(F, p));
   }
   // T *own *uninit out: *out is set (or null) before returning
-  if (a->is_uninit && a->inner_kind == LENDLE_PK_OWN && (lookup_own(F, S, d).bits & UNINIT))
+  if (a->is_uninit && (a->inner_kind == LENDLE_PK_OWN || borrow_out_only(F, p)) &&
+      (lookup_own(F, S, d).bits & UNINIT))
     if ((hit = err(F, loc, LENDLE_D_UninitAtReturn, 2, place_name(F, d), var_name(F, p))))
       note(F, vars[p].loc, LENDLE_N_DeclaredHere, 1, var_name(F, p));
   // T *drop p: every owned field it reaches is freed, moved out or null
@@ -4524,7 +4801,7 @@ lifetimes(r) static bool param_untouched(struct LT(fa, r) *F, const struct LT(st
     return hit;
   int32_t d = p_deref(F, p);
   int32_t f = -1;
-  if (a->is_uninit && a->inner_kind == LENDLE_PK_OWN) {
+  if (a->is_uninit && (a->inner_kind == LENDLE_PK_OWN || borrow_out_only(F, p))) {
     if (lookup_own(F, S, d).bits & (INIT | MOVED | FREED | UNKNOWN))
       f = d;
   } else if (a->is_uninit && a->rec >= 0 && rec_has_own(F, a->rec, 0)) {
@@ -4539,7 +4816,8 @@ lifetimes(r) static bool param_untouched(struct LT(fa, r) *F, const struct LT(st
     return hit;
   }
   if (f >= 0)
-    hit = err(F, loc, LENDLE_D_StatusNotTaken, 2, place_name(F, f), word);
+    hit = err(F, loc, borrow_out_only(F, p) ? LENDLE_D_StatusOutSet : LENDLE_D_StatusNotTaken, 2,
+              place_name(F, f), word);
   return hit;
 }
 
@@ -4677,7 +4955,8 @@ lifetimes(r) static void refine_null(struct LT(fa, r) *F, struct LT(state, r) *S
     if (isNull)
       lset(F, &S->outer, p_root(F, p), NULL);
     // a null T *own *uninit out has no *out to set (Rust: None)
-    if (isNull && a.is_uninit && a.inner_kind == LENDLE_PK_OWN && is_param(F, p)) {
+    if (isNull && a.is_uninit && is_param(F, p) &&
+        (a.inner_kind == LENDLE_PK_OWN || borrow_out_only(F, p))) {
       erase_sub(F, S, p_deref(F, p));
       set_own(F, S, p_deref(F, p), NUL, 0);
     }
@@ -4778,7 +5057,19 @@ lifetimes(r) static void find_status_vars(struct LT(fa, r) *F) {
 // The effects of call site SITE as they are when it succeeded (failed).
 lifetimes(r) static void apply_site(struct LT(fa, r) *F, struct LT(state, r) *S, int32_t site,
                                     uint8_t out) {
-  (void)F;
+  for (uint32_t i = S->stl.n; i-- > 0;) {
+    const struct iset *t = S->stl.v[i].s;
+    if (!iset_has(t, -site))
+      continue;
+    int32_t v = S->stl.v[i].var, odd = out == OUT_OK ? 0 : 1;
+    const struct iset *ls = vm_get(&S->outer, v);
+    const struct iset *keep = NULL;
+    for (uint32_t k = 0; k < iset_size(ls); k++)
+      if (!iset_has(t, ls->v[k] * 2 + odd))
+        keep = iset_add(F->A, keep, ls->v[k]);
+    vm_set(F->A, &S->outer, v, keep);
+    vm_erase(&S->stl, v);
+  }
   for (uint32_t i = 0; i < S->owned.n; i++) {
     struct ownent *o = &S->owned.v[i];
     if (o->ver != site)
@@ -4866,7 +5157,7 @@ lifetimes(r) static void entry_state(struct LT(fa, r) *F, struct LT(state, r) *S
     if (a.is_uninit && a.is_ptr && a.rec >= 0)
       ivec_insert_sorted(F->A, &S->fresh, p);
     // T *own *uninit out: *out holds nothing yet
-    if (a.is_uninit && a.is_ptr && a.inner_kind == LENDLE_PK_OWN)
+    if (a.is_uninit && a.is_ptr && (a.inner_kind == LENDLE_PK_OWN || borrow_out_only(F, p)))
       set_own(F, S, p_deref(F, p), UNINIT, 0);
     if (struct_owns(F, &a))
       set_fields(F, S, p, a.rec, INIT, 0, 0, false);
@@ -4875,6 +5166,9 @@ lifetimes(r) static void entry_state(struct LT(fa, r) *F, struct LT(state, r) *S
     if (i < self->np)
       for (uint32_t j = 0; j < self->pargs[i].n; j++)
         lunion(F, &S->inner, p, iset_one(F->A, mk_param_loan(F, p, self->pargs[i].v[j])));
+    // T *ref(a) *out: what *out points to has lifetime a
+    if (i < self->np && self->ilt[i] != LT_NONE)
+      lunion(F, &S->inner, p, iset_one(F->A, mk_param_loan(F, p, self->ilt[i])));
     // region memory reached through it belongs to this function's implicit
     // 'region, which outlives the call (a placeholder, like a declared
     // lifetime's)
@@ -4915,6 +5209,9 @@ lifetimes(r) static void prune(struct LT(fa, r) *F, struct LT(state, r) *S,
   for (uint32_t i = S->okv.n; i-- > 0;)
     if (!live_in_has(F, b, S->okv.v[i].var))
       vm_erase(&S->okv, S->okv.v[i].var);
+  for (uint32_t i = S->stl.n; i-- > 0;)
+    if (!live_in_has(F, b, S->stl.v[i].var))
+      vm_erase(&S->stl, S->stl.v[i].var);
   struct LT(vmap, r) *mut(_) maps[4] = {&S->outer, &S->inner, &S->marks, &S->alias};
   for (int m = 0; m < 4; m++) {
     struct LT(vmap, r) *vm = maps[m];

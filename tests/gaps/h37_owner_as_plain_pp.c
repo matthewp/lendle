@@ -33,7 +33,7 @@ struct sb { char *own data; size_t len, cap; };
   return (int)b->len;
 }
 
-static void use_default(char **slot, char *dflt) { *slot = dflt; }
+lifetimes(a) static void use_default(char *mut(a) *slot, char *mut(a) dflt) { *slot = dflt; }
 
 int main(void) {
   char *own name = strdup("configured");

@@ -9,9 +9,14 @@ void out_local(const char **out) {
   *out = tmp; // expect-error: storing a reference to local variable 'tmp' where the caller can see it
 }
 
-// a pointer into a parameter, or a static string: fine
-void out_param(const char *s, const char **out) { *out = s + 1; }
+// a pointer into a parameter with *out's lifetime, or a static string:
+// fine
+lifetimes(a) void out_param(const char *ref(a) s, const char *ref(a) *out) { *out = s + 1; }
 void out_static(const char **out) { *out = "x"; }
+// unannotated, *out's pointer has a lifetime of its own (Rust's &mut &T)
+void out_param_elided(const char *s, const char **out) {
+  *out = s + 1; // expect-error: borrow stored through an out-parameter has lifetime '_' but the pointer it points to has lifetime '_'
+}
 
 struct lifetimes(a) view {
   const char *ref(a) p;

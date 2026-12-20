@@ -79,8 +79,9 @@ static inline bool ann_own(const struct ann *a) {
 // B_ZALLOC: calloc, the memory is zeroed. B_MEMSET: memset.
 // B_STRTOL: strtol & co., *endptr points into the string.
 // B_MEMMOVE: memmove, its two pointers may overlap (Rust's copy_within).
+// B_STRTOK: strtok_r & strsep, *saveptr (*stringp) points into the string.
 enum builtin { B_NONE, B_ALLOC, B_OWNRET, B_FREE, B_REALLOC, B_OUTOWN, B_SCANF, B_SEARCH,
-               B_ZALLOC, B_MEMSET, B_STRTOL, B_MEMMOVE };
+               B_ZALLOC, B_MEMSET, B_STRTOL, B_MEMMOVE, B_STRTOK };
 
 // A list of lifetime names the core made up (resolved elisions).
 struct lifetimes(r) idlist {
@@ -93,6 +94,9 @@ struct lifetimes(r) sig {
   uint32_t np;
   struct ann *mut(r) params;
   lendle_id *mut(r) plt;               // resolved lifetime of each borrowed parameter
+  // resolved lifetime of the borrowed pointer each parameter points to
+  // (T *ref(a) *out: a), LT_NONE if it doesn't point to one
+  lendle_id *mut(r) ilt;
   struct LT(idlist, r) *mut(r) pargs; // resolved struct lifetime arguments
   struct ann ret;
   lendle_id rlt;
@@ -105,6 +109,9 @@ struct lifetimes(r) sig {
   // result: != NULL); `status` if some parameter's effect depends on it
   bool status;
   int32_t take; // B_FREE / B_REALLOC: the parameter freed or taken, else -1
+  // B_STRTOL / B_STRTOK: the T ** parameter written, and the parameter
+  // whose string it then points into (-1: only its own old value)
+  int8_t out_i, out_src;
   uint8_t ok_rel;
   int64_t ok_k;
 };

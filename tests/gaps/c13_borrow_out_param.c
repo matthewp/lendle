@@ -1,9 +1,11 @@
-// c13 (found while fixing c12, still open): a borrow handed back through an
-// out-parameter (`T *ref(a) *out`) carries nothing to the caller's
-// pointer: after `get(&s, b)`, s doesn't borrow b, so freeing b (or
-// releasing the region the callee's value lives in) while s is still used
-// isn't caught. Inside the callee `*out = s` is checked against 'a; the
-// caller side isn't. Rust: fn get<'a>(out: &mut &'a str, s: &'a str).
+// c13 (found while fixing c12, fixed): a borrow handed back through an
+// out-parameter (`T *ref(a) *out`) carried nothing to the caller's
+// pointer: after `get(&s, b)`, s didn't borrow b, so freeing b (or
+// releasing the region the callee's value lives in) while s was still
+// used wasn't caught, and inside the callee `*out = s` wasn't checked
+// against 'a either. Now the caller's s takes the loans of the arguments
+// under 'a (under 'region, the current region), and the callee's store is
+// checked. Rust: fn get<'a>(out: &mut &'a str, s: &'a str).
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,7 +22,7 @@ void heap(void) {
   char *own b = strdup("x");
   const char *s = NULL;
   get(&s, b);
-  free(b); // known-gap: cannot free 'b' because it is borrowed
+  free(b); // expect-error: cannot free 'b' because it is borrowed
   use(s);
 }
 
@@ -32,6 +34,6 @@ void region(void) {
   pr x = {cg_sprintf("a")};
   const char *s = NULL;
   get_name(&s, &x);
-  cg_release(m); // known-gap: region released while 's' still points into it
+  cg_release(m); // expect-error: region released while 's' still points into it
   use(s);
 }
