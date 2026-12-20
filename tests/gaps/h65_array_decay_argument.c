@@ -35,7 +35,7 @@ static void decay_drop(void) {
   sb_t b;
   sb_init(b, "a");
   sb_free(b);
-  free(b[0].data); // double free // known-gap: use of moved value 'b[].data'
+  free(b[0].data); // double free // expect-error: use of moved value 'b[].data'
 }
 
 // (b) dropped twice
@@ -57,13 +57,13 @@ static void element_drop(void) {
 // (d) an array field of a parameter: the caller's struct is left freed
 static void field_decay(struct conn *c) {
   sb_free(c->bufs);
-} // known-gap: 'c->bufs[].data' is moved out of a borrowed struct and not replaced
+} // expect-error: 'c->bufs[].data' is moved out of a borrowed struct and not replaced
 
 // (e) initialised twice (the first buffer leaks), dropped without being set
 static void init_twice(void) {
   sb_t b;
   sb_init(b, "e1");
-  sb_init(b, "e2"); // known-gap: passing 'b' as uninit leaks
+  sb_init(b, "e2"); // expect-error: passing 'b[]' as uninit leaks 'b[].data', which still holds an owned pointer
   sb_free(b);
 }
 static void never_init(void) {

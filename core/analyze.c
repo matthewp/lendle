@@ -141,6 +141,7 @@ struct lifetimes(r) absval {
   int32_t arm_a, arm_b; // c ? a : b: the arms' nodes (each is moved/borrowed), else -1
   const struct iset *ref(r) status; // the call sites it is the status of (see state)
   uint8_t okc; // OUT_OK / OUT_ERR: as this function's result, success or failure
+  uint8_t untracked; // UT_*: read from (or the address of) storage with no place
 };
 
 // Outcomes of a status (enum lendle_rel tests, see outcome()).
@@ -1021,9 +1022,30 @@ lifetimes(r) static bool fields_only(const struct LT(fa, r) *F, int32_t p, uint3
   return true;
 }
 
+enum { ALIAS_DEPTH = 6, ALIAS_MAX = 8, ALIAS_UNKNOWN = 0x7fffffff };
+lifetimes(r) static const struct iset *ref(r) aliases(struct LT(fa, r) *F,
+                                                      const struct LT(state, r) *S, int32_t p);
+
+// P, or what it names through exact aliases (prev = cur = &c: prev->host
+// is c.host; pp = &p: *pp is p; ppp = &pp: **ppp is p). The ownership
+// state of a place reached through exact local aliases is kept on this
+// one place, so a move or free through one spelling is seen through all
+// (h60). Loans and accesses keep the place as written: an access through
+// cur is made through cur's own loan of c.
+lifetimes(r) static int32_t canon(struct LT(fa, r) *F, const struct LT(state, r) *S, int32_t p) {
+  for (int k = 0; S && p >= 0 && k < 8; k++) {
+    const struct iset *as = aliases(F, S, p);
+    if (iset_size(as) != 1 || as->v[0] == ALIAS_UNKNOWN || as->v[0] == p)
+      break;
+    p = as->v[0];
+  }
+  return p;
+}
+
 // Ownership state of P (defaults if the state says nothing).
 lifetimes(r) static struct owninfo lookup_own(struct LT(fa, r) *F,
                                               const struct LT(state, r) *S, int32_t p) {
+  p = canon(F, S, p);
   int32_t ord = place_ord(F, p);
   bool found;
   uint32_t i = own_find(&S->owned, ord, &found);
@@ -1053,8 +1075,8 @@ lifetimes(r) static struct owninfo lookup_own(struct LT(fa, r) *F,
   return o;
 }
 
-lifetimes(r) static void set_own(struct LT(fa, r) *F, struct LT(state, r) *S,
-                                 int32_t p, uint8_t bits, lendle_loc where) {
+lifetimes(r) static void set_own1(struct LT(fa, r) *F, struct LT(state, r) *S,
+                                  int32_t p, uint8_t bits, lendle_loc where) {
   int32_t ord = place_ord(F, p);
   bool found;
   uint32_t i = own_find(&S->owned, ord, &found);
@@ -1070,9 +1092,20 @@ lifetimes(r) static void set_own(struct LT(fa, r) *F, struct LT(state, r) *S,
   S->owned.v[i].ver = S->owned.v[i].okb = S->owned.v[i].errb = 0;
 }
 
+// The state is set on the canonical place, and on P as written too: when
+// the alias stops being exact (a join of two targets), the spelling is
+// all that is left to go by.
+lifetimes(r) static void set_own(struct LT(fa, r) *F, struct LT(state, r) *S,
+                                 int32_t p, uint8_t bits, lendle_loc where) {
+  int32_t q = canon(F, S, p);
+  set_own1(F, S, q, bits, where);
+  if (q != p)
+    set_own1(F, S, p, bits, where);
+}
+
 // Forget the ownership states of places below P.
-lifetimes(r) static void erase_sub(struct LT(fa, r) *F, struct LT(state, r) *S,
-                                   int32_t p) {
+lifetimes(r) static void erase_sub1(struct LT(fa, r) *F, struct LT(state, r) *S,
+                                    int32_t p) {
   if (!F->places[p].has_child)
     return;
   uint32_t k = 0, dp = p_depth(F, p);
@@ -1083,6 +1116,14 @@ lifetimes(r) static void erase_sub(struct LT(fa, r) *F, struct LT(state, r) *S,
     S->owned.v[k++] = S->owned.v[i];
   }
   S->owned.n = k;
+}
+
+lifetimes(r) static void erase_sub(struct LT(fa, r) *F, struct LT(state, r) *S,
+                                   int32_t p) {
+  int32_t q = canon(F, S, p);
+  erase_sub1(F, S, q);
+  if (q != p)
+    erase_sub1(F, S, p);
 }
 
 // Whether a struct held by value has owned pointer fields, directly or
@@ -1167,6 +1208,7 @@ lifetimes(r) static bool reaches_region(struct LT(fa, r) *F, const struct ann *a
 // Set every owned field of struct storage P (nested members included).
 // Whether owned place P is moved out or freed on some path.
 lifetimes(r) static bool own_dead(struct LT(fa, r) *F, const struct LT(state, r) *S, int32_t p) {
+  p = canon(F, S, p);
   bool found;
   uint32_t i = own_find(&S->owned, place_ord(F, p), &found);
   return found && (S->owned.v[i].bits & (MOVED | FREED));
@@ -1175,7 +1217,7 @@ lifetimes(r) static bool own_dead(struct LT(fa, r) *F, const struct LT(state, r)
 // erase_sub, but owned places that are moved out or freed stay that way:
 // lending a struct with a dead field is an error (BorrowPartial), and the
 // callee isn't taken to have repaired it.
-lifetimes(r) static void erase_live(struct LT(fa, r) *F, struct LT(state, r) *S, int32_t p) {
+lifetimes(r) static void erase_live1(struct LT(fa, r) *F, struct LT(state, r) *S, int32_t p) {
   if (!F->places[p].has_child)
     return;
   uint32_t k = 0, dp = p_depth(F, p);
@@ -1186,6 +1228,13 @@ lifetimes(r) static void erase_live(struct LT(fa, r) *F, struct LT(state, r) *S,
     S->owned.v[k++] = S->owned.v[i];
   }
   S->owned.n = k;
+}
+
+lifetimes(r) static void erase_live(struct LT(fa, r) *F, struct LT(state, r) *S, int32_t p) {
+  int32_t q = canon(F, S, p);
+  erase_live1(F, S, q);
+  if (q != p)
+    erase_live1(F, S, p);
 }
 
 // Place P's value may change: borrows known to equal it (or a place
@@ -1717,10 +1766,16 @@ static bool storage_node(const struct lendle_node *n) {
          (n->kind == LENDLE_N_UNARY && n->op == LENDLE_U_DEREF);
 }
 
-lifetimes(r) static int32_t place_of_ptr(struct LT(fa, r) *F, int32_t e, bool *arr);
+lifetimes(r) static int32_t pointee_of(struct LT(fa, r) *F, const struct LT(state, r) *S,
+                                       int32_t e);
 
-// The place an lvalue expression denotes, -1 if none.
-lifetimes(r) static int32_t place_of(struct LT(fa, r) *F, int32_t e) {
+// The place an lvalue expression denotes, -1 if none. Every spelling of
+// one place gives the same place: x, (x), *&x, (&x)->f is x.f, (&x)[0] is
+// x, &*p is p (see pointee_of). What has no place (a global, storage a
+// call returned, one of two places) is -1, and the callers that need one
+// fail closed (untracked_why).
+lifetimes(r) static int32_t place_of(struct LT(fa, r) *F, const struct LT(state, r) *S,
+                                     int32_t e) {
   if (e < 0)
     return -1;
   const struct lendle_node *nodes = F->nodes;
@@ -1734,59 +1789,139 @@ lifetimes(r) static int32_t place_of(struct LT(fa, r) *F, int32_t e) {
   if (n->kind == LENDLE_N_MEMBER) {
     if (n->field < 0)
       return -1;
-    int32_t b;
-    if (n->op) {
-      bool arr = false;
-      b = place_of_ptr(F, n->a, &arr);
-      if (b < 0)
-        return -1;
-      b = arr ? p_index(F, b) : p_deref(F, b);
-    } else {
-      b = place_of(F, n->a);
-      if (b < 0)
-        return -1;
-    }
-    return p_field(F, b, n->field);
-  }
-  if ((n->kind == LENDLE_N_UNARY && n->op == LENDLE_U_DEREF) || n->kind == LENDLE_N_INDEX) {
-    bool arr = false;
-    int32_t b = place_of_ptr(F, n->a, &arr);
+    int32_t b = n->op ? pointee_of(F, S, n->a) : place_of(F, S, n->a);
     if (b < 0)
       return -1;
-    return arr ? p_index(F, b) : p_deref(F, b);
+    return p_field(F, b, n->field);
   }
+  if ((n->kind == LENDLE_N_UNARY && n->op == LENDLE_U_DEREF) || n->kind == LENDLE_N_INDEX)
+    return pointee_of(F, S, n->a);
   if (n->kind == LENDLE_N_ICAST && (n->op == LENDLE_C_NOOP || n->op == LENDLE_C_LBITCAST))
-    return place_of(F, n->a);
+    return place_of(F, S, n->a);
+  if (n->kind == LENDLE_N_FULL)
+    return place_of(F, S, n->a);
   return -1;
 }
 
-// The place whose value a pointer rvalue is (or the array it decays from).
-lifetimes(r) static int32_t place_of_ptr(struct LT(fa, r) *F, int32_t e, bool *arr) {
+// The place a pointer rvalue points to (*e, e->f's base, e[i]'s element):
+// *p for p's value, a[] for an array decayed to a pointer, x itself for
+// &x; -1 if none.
+lifetimes(r) static int32_t pointee_of(struct LT(fa, r) *F, const struct LT(state, r) *S,
+                                       int32_t e) {
   if (e < 0)
     return -1;
   const struct lendle_node *nodes = F->nodes;
   const struct lendle_node *n = &nodes[e];
   if (n->kind == LENDLE_N_ICAST || n->kind == LENDLE_N_ECAST) {
     if (n->op == LENDLE_C_LTOR) {
-      *arr = false;
-      return place_of(F, n->a);
+      int32_t b = place_of(F, S, n->a);
+      return b < 0 ? -1 : p_deref(F, b);
     }
     if (n->op == LENDLE_C_DECAY) {
-      *arr = true;
-      return place_of(F, n->a);
+      int32_t b = place_of(F, S, n->a);
+      return b < 0 ? -1 : p_index(F, b);
     }
     if (n->op == LENDLE_C_NOOP || n->op == LENDLE_C_BITCAST)
-      return place_of_ptr(F, n->a, arr);
+      return pointee_of(F, S, n->a);
     return -1;
   }
+  // &x: x (so *&x, (&x)->f and (&x)[0] are x, x.f and x)
+  if (n->kind == LENDLE_N_UNARY && n->op == LENDLE_U_ADDR)
+    return place_of(F, S, n->a);
+  if (n->kind == LENDLE_N_FULL)
+    return pointee_of(F, S, n->a);
+  // (f(), p)->x: the last operand
+  if (n->kind == LENDLE_N_BINARY && n->op == LENDLE_B_COMMA)
+    return pointee_of(F, S, n->b);
   if (n->kind == LENDLE_N_BINARY && n->op == LENDLE_B_ADDITIVE)
-    return place_of_ptr(F, (nodes[n->a].flags & LENDLE_F_PTR) ? n->a : n->b, arr);
+    return pointee_of(F, S, (nodes[n->a].flags & LENDLE_F_PTR) ? n->a : n->b);
   // *q++ = c: q's value, stepped, points where q does
   if (n->kind == LENDLE_N_UNARY && n->op == LENDLE_U_INCDEC && (n->flags & LENDLE_F_PTR)) {
-    *arr = false;
-    return place_of(F, n->a);
+    int32_t b = place_of(F, S, n->a);
+    return b < 0 ? -1 : p_deref(F, b);
+  }
+  // (p = q)->x: what p points to now
+  if (n->kind == LENDLE_N_BINARY && n->op == LENDLE_B_ASSIGN) {
+    int32_t b = place_of(F, S, n->a);
+    return b < 0 ? -1 : p_deref(F, b);
   }
   return -1;
+}
+
+// Why lvalue e (or the pointer whose pointee it is, with `ptr`) names no
+// place. Globals aren't flow-tracked (README, "What is not checked"):
+// that limit is the one place lendle may stay silent. Everything else it
+// can't name is an error where it matters (fail closed).
+enum { UT_NONE, UT_GLOBAL, UT_CALL, UT_COND, UT_OTHER };
+lifetimes(r) static uint8_t untracked_why(const struct LT(fa, r) *F, int32_t e, bool ptr) {
+  const struct lendle_node *nodes = F->nodes;
+  for (int d = 0; e >= 0 && d < 64; d++) {
+    const struct lendle_node *n = &nodes[e];
+    if (!ptr) {
+      if (n->kind == LENDLE_N_VAR)
+        return F->vars[n->var].local ? UT_NONE : UT_GLOBAL;
+      if (n->kind == LENDLE_N_COMPLIT)
+        return n->var >= 0 ? UT_NONE : UT_GLOBAL;
+      if (n->kind == LENDLE_N_MEMBER && n->field < 0)
+        return UT_OTHER;
+      if (n->kind == LENDLE_N_MEMBER) {
+        ptr = n->op != 0;
+        e = n->a;
+        continue;
+      }
+      if ((n->kind == LENDLE_N_UNARY && n->op == LENDLE_U_DEREF) || n->kind == LENDLE_N_INDEX) {
+        ptr = true;
+        e = n->a;
+        continue;
+      }
+      if (n->kind == LENDLE_N_FULL || (n->kind == LENDLE_N_ICAST && (n->op == LENDLE_C_NOOP ||
+                                                                    n->op == LENDLE_C_LBITCAST))) {
+        e = n->a;
+        continue;
+      }
+      if (n->kind == LENDLE_N_CALL)
+        return UT_CALL;
+      return UT_OTHER;
+    }
+    // a pointer value
+    if (n->kind == LENDLE_N_ICAST || n->kind == LENDLE_N_ECAST) {
+      if (n->op == LENDLE_C_LTOR || n->op == LENDLE_C_DECAY)
+        ptr = false;
+      else if (n->op != LENDLE_C_NOOP && n->op != LENDLE_C_BITCAST)
+        return UT_OTHER;
+      e = n->a;
+      continue;
+    }
+    // &x, and q++ (q's value): the lvalue
+    if (n->kind == LENDLE_N_UNARY && (n->op == LENDLE_U_ADDR || n->op == LENDLE_U_INCDEC)) {
+      ptr = false;
+      e = n->a;
+      continue;
+    }
+    if (n->kind == LENDLE_N_FULL) {
+      e = n->a;
+      continue;
+    }
+    if (n->kind == LENDLE_N_BINARY && n->op == LENDLE_B_COMMA) {
+      e = n->b;
+      continue;
+    }
+    if (n->kind == LENDLE_N_BINARY && n->op == LENDLE_B_ADDITIVE) {
+      e = (nodes[n->a].flags & LENDLE_F_PTR) ? n->a : n->b;
+      continue;
+    }
+    if (n->kind == LENDLE_N_BINARY && n->op == LENDLE_B_ASSIGN) {
+      ptr = false;
+      e = n->a;
+      continue;
+    }
+    if (n->kind == LENDLE_N_CALL)
+      return UT_CALL;
+    if (n->kind == LENDLE_N_COND)
+      return UT_COND;
+    return UT_OTHER;
+  }
+  return UT_OTHER;
 }
 
 // ---------------------------------------------------------------------------
@@ -2335,8 +2470,9 @@ lifetimes(r) static const char *ref(r) callee_name(const struct LT(fa, r) *F, le
 // The owned fields of struct storage SP (record REC), and those of structs
 // nested in it by value. Whether it reported.
 // The state says something about a place below P.
-lifetimes(r) static bool has_entries_below(const struct LT(fa, r) *F, const struct LT(state, r) *S,
+lifetimes(r) static bool has_entries_below(struct LT(fa, r) *F, const struct LT(state, r) *S,
                                            int32_t p) {
+  p = canon(F, S, p);
   if (!F->places[p].has_child)
     return false;
   uint32_t dp = p_depth(F, p);
@@ -2410,7 +2546,6 @@ lifetimes(r) static void check_fields(struct LT(fa, r) *F,
 // put back through it before it is reassigned or goes out of scope
 // (moved_through), as for a parameter at return; its loan keeps the
 // original from being used meanwhile.
-enum { ALIAS_DEPTH = 6, ALIAS_MAX = 8, ALIAS_UNKNOWN = 0x7fffffff };
 
 lifetimes(r) static bool tracks_alias(struct LT(fa, r) *F, int32_t v) {
   if (!is_borrow_var(F, v))
@@ -2656,6 +2791,30 @@ lifetimes(r) static void move_struct(struct LT(fa, r) *F, struct LT(state, r) *S
   move_fields(F, S, v->has_place ? v->place : -1, dst, rec, v->own_struct ? INIT : UNKNOWN, loc, 0);
 }
 
+// How an untracked value was reached, for the message.
+static const char *ref(static) untracked_text(uint8_t why) {
+  return why == UT_CALL ? "a call's result"
+         : why == UT_COND ? "one of two places (a ?: expression)"
+                          : "an expression lendle doesn't follow";
+}
+
+// An owned value that no place holds and that isn't a fresh temporary
+// (read through a call's result, one of two places, or a form lendle
+// doesn't know) can't be moved or freed: nothing would record it (fail
+// closed; globals excepted, as they aren't flow-tracked).
+lifetimes(r) static bool untracked_own(struct LT(fa, r) *F, const struct LT(absval, r) *v,
+                                       const char *what, lendle_loc loc) {
+  if (v->own_temp || v->has_place || v->k == V_NULL || v->untracked == UT_GLOBAL)
+    return false;
+  if (v->k == V_OWN || (v->k == V_UNKNOWN && v->untracked != UT_NONE) ||
+      (v->k == V_UNKNOWN && !v->has_addr)) {
+    if (F->reporting)
+      err(F, loc, LENDLE_D_Untracked, 2, untracked_text(v->untracked), what);
+    return true;
+  }
+  return false;
+}
+
 // A value flows into an owned destination. Returns the new ownership bits.
 lifetimes(r) static uint8_t flow_own(struct LT(fa, r) *F, struct LT(state, r) *S,
                                      const struct LT(absval, r) *v, struct dest d,
@@ -2676,6 +2835,8 @@ lifetimes(r) static uint8_t flow_own(struct LT(fa, r) *F, struct LT(state, r) *S
   }
   if (v->own_temp)
     return INIT;
+  if (untracked_own(F, v, "move", loc))
+    return UNKNOWN;
   if (v->k == V_BORROW || v->has_addr || v->derived || (v->has_place && ann_borrow(&v->ann))) {
     if (F->reporting)
       err(F, loc, LENDLE_D_OwnFromBorrow, 1, dest_name(F, d), NULL);
@@ -2703,6 +2864,8 @@ lifetimes(r) static void free_value(struct LT(fa, r) *F, struct LT(state, r) *S,
   }
   if (v->has_place && ann_own(&v->ann))
     do_move(F, S, v->place, loc, true);
+  else if (untracked_own(F, v, "free", aloc))
+    return;
   else if (v->k != V_NULL && !v->own_temp)
     flow_own(F, S, v, d, aloc);
 }
@@ -3391,16 +3554,20 @@ lifetimes(r) static struct LT(absval, r) read_place(struct LT(fa, r) *F,
   const struct lendle_node *n = &nodes[e];
   struct LT(absval, r) v = av_unknown();
   int32_t sub = n->a;
-  int32_t p = place_of(F, sub);
+  int32_t p = place_of(F, S, sub);
   struct ann a = lval_ann(F, sub, p);
   v.ann = a;
   if (p < 0) {
     struct LT(absval, r) b = val(F, sub);
     v.k = ann_own(&a) ? V_OWN : ann_borrow(&a) ? V_BORROW : a.is_ptr ? V_RAW : V_SCALAR;
+    v.untracked = untracked_why(F, sub, false);
+    if (!v.untracked)
+      v.untracked = UT_OTHER;
     v.outer = b.inner;
     if (b.own_temp && nodes[sub].kind == LENDLE_N_MEMBER) {
       v.own_temp = true; // f().owned_field
       v.callee = b.callee;
+      v.untracked = UT_NONE;
     }
     // an owned or unannotated pointer read out of temporary storage
     // points into what the storage's base borrows (cself(b)->data)
@@ -3471,7 +3638,7 @@ lifetimes(r) static struct LT(absval, r) assign(struct LT(fa, r) *F,
   const struct lendle_node *nodes = F->nodes;
   const struct lendle_node *n = &nodes[e];
   struct LT(absval, r) v = val(F, n->b);
-  int32_t p = place_of(F, n->a);
+  int32_t p = place_of(F, S, n->a);
   if (p < 0) {
     // *(char *)memchr(s, c, n) = x, strchr(s, c)[0] = x with s shared
     const struct lendle_node *t = &nodes[n->a];
@@ -3515,6 +3682,14 @@ lifetimes(r) static struct LT(absval, r) assign(struct LT(fa, r) *F,
     // a global (or memory a call returned) with a 'static or 'region
     // annotation: the caller can see it
     struct ann ga = node_ann(F, n->a);
+    // an owner (or a struct holding owners) in storage with no place: what
+    // it held can't be known, so neither can whether this leaks it (fail
+    // closed; globals aren't flow-tracked)
+    uint8_t why = untracked_why(F, n->a, false);
+    if (F->reporting && why != UT_GLOBAL && !ga.is_array && (ann_own(&ga) || struct_owns(F, &ga)))
+      err(F, n->loc, LENDLE_D_UntrackedStore, 1, untracked_text(why ? why : UT_OTHER), NULL);
+    if (!ga.is_ptr && !ga.is_array && struct_owns(F, &ga))
+      move_struct(F, S, &v, -1, ga.rec, n->loc);
     // an owned global (static T *own g): the owner moves into it (f14)
     if (ann_own(&ga) && !ga.is_array) {
       struct dest d = {DEST_GLOBAL, -1};
@@ -3548,9 +3723,23 @@ lifetimes(r) static struct LT(absval, r) assign(struct LT(fa, r) *F,
     err(F, n->loc, v.callee >= 0 ? LENDLE_D_MutFromRefResult : LENDLE_D_MutFromRef, 1,
         callee_name(F, v.callee, "value"), NULL);
   store(F, S, p, &a, &v, e, n->loc);
-  // (p = malloc(n)) == NULL: the value is held by p now
+  // (p = malloc(n)) == NULL: the value is held by p now, and the value of
+  // the assignment is p's: `a = b = strdup(s)` moves b into a, and
+  // `take(a = strdup(s))` moves a (h71)
   v.own_temp = false;
   v.own_struct = false;
+  v.fresh = v.zeroed = false;
+  v.has_place = true;
+  v.place = p;
+  v.ann = a;
+  v.arm_a = v.arm_b = -1;
+  v.untracked = UT_NONE;
+  if (ann_own(&a)) {
+    v.k = V_OWN;
+    v.has_addr = false;
+    v.derived = false;
+    v.bits = lookup_own(F, S, p).bits;
+  }
   return v;
 }
 
@@ -3828,12 +4017,16 @@ lifetimes(r) static int32_t contents_of(struct LT(fa, r) *F, const struct LT(abs
                                         const struct effect *ef, bool *out) {
   *out = false;
   int32_t q = -1;
-  if (v->has_addr)
+  if (v->has_addr) {
     q = v->addr;
-  else if (v->has_place && ef->out && !v->derived && ann_borrow(&v->ann) &&
-           v->ann.inner_kind == LENDLE_PK_OWN)
+    // an array passed by decay (sb_t b; sb_free(b), h65): its elements
+    if (place_ann(F, q).is_array)
+      q = p_index(F, q);
+  } else if (v->has_place && ef->out && !v->derived && ann_borrow(&v->ann) &&
+             v->ann.inner_kind == LENDLE_PK_OWN)
     q = p_deref(F, v->place); // an out-parameter passed on (*data)
   else if (v->has_place && (ann_own(&v->ann) || v->ann.kind == LENDLE_PK_MUT ||
+                            v->ann.kind == LENDLE_PK_NONE ||
                             (v->ann.kind == LENDLE_PK_REF && ef->post[0] == POST_NONE)))
     q = p_deref(F, v->place);
   if (q >= 0 && ef->out) {
@@ -3970,8 +4163,25 @@ lifetimes(r) static void arg_effect(struct LT(fa, r) *F, struct LT(state, r) *S,
   }
   bool out = false;
   int32_t q = contents_of(F, v, ef, &out);
-  if (q < 0)
+  if (q < 0) {
+    // what it reaches has no place: an effect that changes or needs
+    // something of it can't be recorded (fail closed). A plain mutable or
+    // shared borrow leaves it valid, so that is fine.
+    bool matters = ef->pre == PRE_EMPTY;
+    for (int k = 0; k < 2; k++)
+      if (ef->post[k] == POST_FILLED || ef->post[k] == POST_RELEASED || ef->post[k] == POST_NULLED)
+        matters = true;
+    if (matters && pre && F->reporting && v->k != V_NULL && v->untracked != UT_GLOBAL &&
+        !(v->has_place && ann_borrow(&v->ann) && v->ann.kind == LENDLE_PK_REF)) {
+      const char *eff = ef->pre == PRE_EMPTY ? "uninit"
+                        : ef->post[0] == POST_RELEASED || ef->post[1] == POST_RELEASED ? "drop"
+                        : ef->post[0] == POST_NULLED || ef->post[1] == POST_NULLED ? "clear"
+                                                                                   : "uninit";
+      err(F, aloc, LENDLE_D_UntrackedEffect, 2, untracked_text(v->untracked ? v->untracked : UT_OTHER),
+          eff);
+    }
     return;
+  }
   if (pre)
     contents_pre(F, S, q, out, ef, aloc);
   contents_post(F, S, q, out, ef, post, aloc);
@@ -4892,7 +5102,7 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
       v = read_place(F, S, e);
       break;
     case LENDLE_C_DECAY: {
-      int32_t p = place_of(F, n->a);
+      int32_t p = place_of(F, S, n->a);
       if (p >= 0) {
         v.k = V_BORROW;
         v.has_addr = true;
@@ -4903,6 +5113,11 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
         v = val(F, n->a);
         if (nodes[n->a].kind == LENDLE_N_STRING)
           v.k = V_BORROW;
+        else {
+          v.untracked = untracked_why(F, n->a, false);
+          if (!v.untracked)
+            v.untracked = UT_OTHER;
+        }
       }
       break;
     }
@@ -4927,7 +5142,7 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
     break;
   case LENDLE_N_UNARY:
     if (n->op == LENDLE_U_ADDR) {
-      int32_t p = place_of(F, n->a);
+      int32_t p = place_of(F, S, n->a);
       if (p >= 0) {
         int32_t root = p_root(F, p);
         v.k = V_BORROW;
@@ -4937,14 +5152,19 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
         if (p_depth(F, p) == 0)
           v.inner = iset_union(A, v.inner, vm_get(&S->outer, root));
         v.inner_owner = root;
-      } else if (storage_node(&nodes[n->a])) {
-        struct LT(absval, r) t = val(F, n->a);
-        v.k = V_BORROW;
-        v.outer = t.outer;
-        v.inner = t.inner;
+      } else {
+        if (storage_node(&nodes[n->a])) {
+          struct LT(absval, r) t = val(F, n->a);
+          v.k = V_BORROW;
+          v.outer = t.outer;
+          v.inner = t.inner;
+        }
+        v.untracked = untracked_why(F, n->a, false);
+        if (!v.untracked)
+          v.untracked = UT_OTHER;
       }
     } else if (n->op == LENDLE_U_INCDEC) {
-      int32_t p = place_of(F, n->a);
+      int32_t p = place_of(F, S, n->a);
       if (p >= 0) {
         own_arith(F, p, n->loc);
         own_use(F, S, p, n->loc, false, false);
@@ -4960,14 +5180,14 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
       v.k = V_SCALAR;
     } else if (n->op != LENDLE_U_DEREF) {
       v.k = V_SCALAR;
-    } else if (place_of(F, e) < 0) {
+    } else if (place_of(F, S, e) < 0) {
       temp_used_up(F, n->a, n->loc);
       v = temp_storage(F, e);
     }
     break;
   case LENDLE_N_MEMBER:
   case LENDLE_N_INDEX:
-    if (place_of(F, e) < 0) {
+    if (place_of(F, S, e) < 0) {
       temp_used_up(F, n->a, n->loc);
       v = temp_storage(F, e);
       if (n->kind == LENDLE_N_MEMBER && n->op == 0)
@@ -4978,7 +5198,7 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
     if (n->op == LENDLE_B_ASSIGN) {
       v = assign(F, S, e);
     } else if (n->op == LENDLE_B_COMPOUND) {
-      int32_t p = place_of(F, n->a);
+      int32_t p = place_of(F, S, n->a);
       if (p >= 0) {
         own_arith(F, p, n->loc);
         own_use(F, S, p, n->loc, false, false);
@@ -5055,6 +5275,10 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
   }
   case LENDLE_N_CALL:
     v = call_held(F, S, e);
+    // a pointer a call returned, not a fresh owner: what it points to has
+    // no place
+    if (!v.own_temp && (v.k == V_BORROW || v.k == V_RAW))
+      v.untracked = UT_CALL;
     break;
   case LENDLE_N_STRING:
     v.k = V_BORROW;
@@ -5422,7 +5646,7 @@ lifetimes(r) static void refine_null(struct LT(fa, r) *F, struct LT(state, r) *S
   const struct lendle_block *bb = &F->blocks[b];
   if (bb->succs.n != 2 || bb->null_node < 0)
     return;
-  int32_t p = place_of(F, bb->null_node);
+  int32_t p = place_of(F, S, bb->null_node);
   if (p < 0)
     return;
   bool isNull = (succ == 0) == bb->null_when_true;

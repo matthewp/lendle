@@ -39,27 +39,27 @@ char *own *host_slot(struct conn *c) { return &c->host; }
 static void drop_twice(void) {
   struct conn c;
   conn_init(&c, "a.example");
-  sb_free(buf_of(&c)); // frees c.in.data
+  sb_free(buf_of(&c)); // frees c.in.data // expect-error: lendle can't tell what this argument (a call's result) points to, so it can't apply 'drop' to it
   conn_close(&c);      // frees it again // known-gap: use of moved value 'c.in.data'
 }
 
 // (b) a free through a returned slot, twice
 static void free_twice(struct conn *c) {
-  free(*host_slot(c)); // known-gap: cannot move out of a borrow
-  free(*host_slot(c)); // double free
-  *host_slot(c) = NULL;
+  free(*host_slot(c)); // expect-error: lendle can't track the owned pointer read through a call's result, so it can't free it
+  free(*host_slot(c)); // double free // expect-error: lendle can't track the owned pointer read through a call's result, so it can't free it
+  *host_slot(c) = NULL; // expect-error: lendle can't track the owner this assigns to (reached through a call's result), so it can't tell what it overwrites
 }
 
 // (c) the caller's struct is left with a freed field, and nothing is said
 static void drop_and_leave(struct conn *c) {
-  sb_free(buf_of(c));
+  sb_free(buf_of(c)); // expect-error: lendle can't tell what this argument (a call's result) points to, so it can't apply 'drop' to it
 } // known-gap: 'c->in.data' is moved out of a borrowed struct and not replaced
 
 // (d) use after the free
 static void use_after(void) {
   struct conn c;
   conn_init(&c, "d.example");
-  free(*host_slot(&c));
+  free(*host_slot(&c)); // expect-error: lendle can't track the owned pointer read through a call's result, so it can't free it
   puts(c.host); // use after free // known-gap: after it was freed
   c.host = NULL; // known-fp: assigning to 'c.host' leaks the owned pointer it held
   conn_close(&c);

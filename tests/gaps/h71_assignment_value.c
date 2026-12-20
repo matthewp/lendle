@@ -30,7 +30,7 @@ static void chained(const char *s) {
   char *own a, *own b;
   a = b = strdup(s); // known-gap: use of moved value 'b'
   free(a);
-  free(b); // double free
+  free(b); // double free // expect-error: use of moved value 'b'
 }
 
 // (b) two owned fields: freed field by field later
@@ -38,20 +38,20 @@ static void pair_same(struct pair *p, const char *s) {
   free(p->key);
   free(p->val);
   p->key = p->val = strdup(s); // known-gap: is moved out of a borrowed struct
-}
+} // expect-error: 'p->val' is moved out of a borrowed struct and not replaced before returning
 
 // (c) moved into a callee and kept
 static void passed(const char *s) {
   char *own a;
   take(a = strdup(s)); // take() frees it
-  free(a); // double free // known-gap: use of moved value 'a'
+  free(a); // double free // expect-error: use of moved value 'a'
 }
 
 // (d) a borrow of the assigned owner holds no loan
 static void borrowed(const char *s) {
   char *own a;
   const char *r = (a = strdup(s));
-  free(a); // known-gap: cannot free 'a' because it is borrowed
+  free(a); // expect-error: cannot free 'a' because it is borrowed
   if (r)
     puts(r); // use after free
 }

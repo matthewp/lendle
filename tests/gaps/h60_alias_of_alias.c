@@ -30,8 +30,8 @@ static void two_cursors(void) {
   struct conn *cur = &c;
   struct conn *prev = cur; // a second alias of c
   free(prev->host);        // frees c.host
-  puts(cur->host);         // use after free // known-gap: after it was freed
-  free(cur->host);         // double free // known-gap: double free
+  puts(cur->host);         // use after free // expect-error: after it was freed
+  free(cur->host);         // double free // expect-error: double free
 }
 
 // (b) the same on the heap
@@ -43,7 +43,7 @@ static void two_cursors_heap(void) {
   struct conn *cur = c;
   struct conn *prev = cur;
   free(prev->host);
-  free(cur->host); // double free // known-gap: double free
+  free(cur->host); // double free // expect-error: double free
   free(c);
 }
 
@@ -52,7 +52,7 @@ static void two_cursors_param(struct conn *c) {
   struct conn *cur = c;
   struct conn *prev = cur;
   free(prev->host);
-  free(cur->host); // double free // known-gap: double free
+  free(cur->host); // double free // expect-error: double free
   cur->host = NULL;
 }
 
@@ -62,7 +62,7 @@ static void two_slots(void) {
   char *own *pp = &p;
   char *own *qq = pp;
   free(*qq);
-  free(*pp); // double free // known-gap: double free
+  free(*pp); // double free // expect-error: double free
   p = NULL;
 }
 
@@ -72,7 +72,7 @@ static void three_levels(void) {
   char *own *pp = &p;
   char *own **ppp = &pp;
   free(**ppp);
-  free(p); // double free // known-gap: double free of 'p'
+  free(p); // double free // expect-error: double free of 'p'
 }
 
 // (f) a pointer to the alias
@@ -82,7 +82,7 @@ static void alias_slot(void) {
   struct conn *cur = &c;
   struct conn **pcur = &cur;
   free((*pcur)->host);
-  free(c.host); // double free // known-gap: double free
+  free(c.host); // double free // expect-error: double free
 }
 
 // (g) a destructor called through the pointer to the alias
@@ -92,7 +92,7 @@ static void drop_through_slot(void) {
   struct conn *cur = &c;
   struct conn **pcur = &cur;
   conn_close(*pcur);
-  free(c.host); // double free // known-gap: use of moved value 'c.host'
+  free(c.host); // double free // expect-error: use of moved value 'c.host'
 }
 
 // (h) a table of pointers to local structs
@@ -104,7 +104,7 @@ static void drop_through_table(int n) {
   conn_close(t[n & 1]);
   free(a.host); // one of these is a double free // known-gap: use of moved value 'a.host'
   free(b.host);
-}
+} // expect-error: 't[]->host' is moved out of a borrowed struct and not replaced before 't' changes or goes out of scope
 
 int main(int argc, char **argv) {
   (void)argv;

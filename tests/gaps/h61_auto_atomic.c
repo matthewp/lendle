@@ -29,8 +29,8 @@ static void auto_owner(void) {
   if (!p)
     return;
   free(p);
-  puts(p); // use after free // known-gap: after it was freed
-  free(p); // double free // known-gap: double free
+  puts(p); // use after free // expect-error: after it was freed
+  free(p); // double free // expect-error: double free
 }
 
 // (b) an `auto` borrow of an owner outlives it
@@ -39,23 +39,23 @@ static void auto_borrow(void) {
   if (!p)
     return;
   auto view = p;
-  free(p); // known-gap: cannot free 'p' because it is borrowed
+  free(p); // expect-error: use of moved value 'p'
   puts(view); // use after free
-}
+} // expect-error: 'view' leaks: owned pointer is not freed or moved before the end of its scope
 
 // (c) nothing is owed for it either
 static void auto_leak(void) {
   auto p = strdup("leaked");
   (void)p;
-} // known-gap: leaks
+} // expect-error: leaks
 
 // (d) what a type-generic macro does
 static void generic_macro(struct str *s) {
   __auto_type old = s->p;
-  free(s->p);
+  free(s->p); // expect-error: use of moved value 's->p'
   s->p = strdup("new");
   puts(old); // use after free // known-gap: after it was freed
-}
+} // expect-error: 'old' leaks: owned pointer is not freed or moved before the end of its scope
 
 // (e) a struct with an owned field, copied into an `auto` variable: caught
 static void auto_struct(void) {
@@ -69,21 +69,21 @@ static void auto_struct(void) {
 static void atomic_owner(void) {
   _Atomic(char *) p = strdup("atomic");
   free(p);
-  free(p); // double free // known-gap: double free
+  free(p); // double free // expect-error: double free
 }
 
 // (h) typeof with a type operand
 static void typeof_type(void) {
   typeof(char *) p = strdup("typeof");
   free(p);
-  free(p); // double free // known-gap: double free
+  free(p); // double free // expect-error: double free
 }
 
 // (g) a pointer to a local escapes through `auto`
 static const char *ref(static) auto_escape(void) {
   char buf[16] = "on the stack";
   auto q = buf;
-  return q; // known-gap: returning a reference to local variable 'buf'
+  return q; // expect-error: returning a reference to local variable 'buf'
 }
 
 int main(int argc, char **argv) {

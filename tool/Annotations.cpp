@@ -64,6 +64,40 @@ static QualType peel(QualType T, std::vector<const AnnotateTypeAttr *> *out) {
       T = TO->getUnderlyingExpr()->getType();
       continue;
     }
+    // typeof(T), typeof_unqual(T)
+    if (auto *TO = dyn_cast<TypeOfType>(ty)) {
+      T = TO->getUnmodifiedType();
+      continue;
+    }
+    // C23 auto, __auto_type: the type deduced from the initializer, with
+    // its sugar (so `auto p = (char *own)q` keeps the annotation)
+    if (auto *DT = dyn_cast<DeducedType>(ty)) {
+      if (DT->getDeducedType().isNull())
+        break;
+      T = DT->getDeducedType();
+      continue;
+    }
+    // _Atomic(T *), T *_Atomic: tracked as the pointer it holds
+    if (auto *AtT = dyn_cast<AtomicType>(ty)) {
+      T = AtT->getValueType();
+      continue;
+    }
+    if (auto *DcT = dyn_cast<DecltypeType>(ty)) {
+      T = DcT->getUnderlyingType();
+      continue;
+    }
+    if (auto *UT = dyn_cast<UsingType>(ty)) {
+      T = UT->getUnderlyingType();
+      continue;
+    }
+    if (auto *CA = dyn_cast<CountAttributedType>(ty)) {
+      T = CA->desugar();
+      continue;
+    }
+    if (auto *BT = dyn_cast<BTFTagAttributedType>(ty)) {
+      T = BT->getWrappedType();
+      continue;
+    }
     break;
   }
   return T;

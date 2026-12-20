@@ -25,7 +25,7 @@ void free_all(char *own first, ...) {
   va_start(ap, first);
   free(first);
   for (;;) {
-    char *own p = va_arg(ap, char *); // known-gap: cannot take ownership of an unannotated pointer
+    char *own p = va_arg(ap, char *); // expect-error: lendle can't track the owned pointer read through an expression lendle doesn't follow, so it can't move it
     if (!p)
       break;
     free(p);

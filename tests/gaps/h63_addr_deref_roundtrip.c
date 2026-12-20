@@ -34,15 +34,15 @@ void sb_free(struct sb *drop b);
 static void macro_free(void) {
   char *own p = strdup("a");
   FREE_AT(&p);
-  free(p); // double free // known-gap: double free of 'p'
+  free(p); // double free // expect-error: double free of 'p'
 }
 
 // (b) ...or used afterwards
 static void macro_free_use(void) {
   char *own p = strdup("b");
   FREE_AT(&p);
-  puts(p); // use after free // known-gap: after it was freed
-  p = NULL; // known-fp: assigning to 'p' leaks the owned pointer it held
+  puts(p); // use after free // expect-error: after it was freed
+  p = NULL;
 }
 
 // (c) a field through (&x)->f
@@ -50,27 +50,27 @@ static void macro_field(void) {
   struct sb b;
   sb_init(&b, "c");
   free(FIELD(b, data));
-  free(b.data); // double free // known-gap: double free of 'b.data'
+  free(b.data); // double free // expect-error: double free of 'b.data'
 }
 
 // (d) a parameter's field through &*p: the caller keeps a freed field
 static void macro_param(struct sb *b) {
   free(CHECKED(b)->data);
-} // known-gap: 'b->data' is moved out of a borrowed struct and not replaced
+} // expect-error: 'b->data' is moved out of a borrowed struct and not replaced
 
 // (e) a move out through *&
 static void move_out(void) {
   char *own p = strdup("e");
   char *own q = *&p;
   free(q);
-  free(p); // double free // known-gap: use of moved value 'p'
+  free(p); // double free // expect-error: use of moved value 'p'
 }
 
 // (f) a borrow taken through *& is no borrow
 static void lost_borrow(void) {
   char *own p = strdup("f");
   const char *view = *&p;
-  free(p); // known-gap: cannot free 'p' because it is borrowed
+  free(p); // expect-error: cannot free 'p' because it is borrowed
   puts(view); // use after free
 }
 
@@ -79,14 +79,14 @@ static void double_drop(void) {
   struct sb b;
   sb_init(&b, "g");
   sb_free(&*&b);
-  sb_free(&b); // double free // known-gap: use of moved value 'b.data'
+  sb_free(&b); // double free // expect-error: cannot borrow 'b' while 'b.data' is moved out or freed
 }
 
 // (h) the false positive: this is correct
 static void correct(void) {
   char *own p = strdup("h");
   SAFE_FREE(&p);
-} // known-fp: 'p' leaks
+}
 
 int main(int argc, char **argv) {
   (void)argv;

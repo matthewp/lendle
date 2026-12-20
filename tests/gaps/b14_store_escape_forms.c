@@ -35,13 +35,13 @@ void plain(struct view *x) {
 
 void round_trip(struct view *x) {
   char buf[16] = "round trip";
-  (*&x)->p = buf; // known-gap: storing a reference to local variable 'buf' where the caller can see it
+  (*&x)->p = buf; // expect-error: storing a reference to local variable 'buf' where the caller can see it
 }
 
 void deduced_alias(struct view *x) {
   char buf[16] = "auto";
   auto a = x;
-  a->p = buf; // known-gap: storing a reference to local variable 'buf' where the caller can see it
+  a->p = buf; // expect-error: storing a reference to local variable 'buf' where the caller can see it
 }
 
 void three_levels(struct view *x) {

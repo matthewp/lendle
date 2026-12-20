@@ -31,7 +31,7 @@ void sb_init(struct sb *uninit b, const char *s) {
   b->data = strdup(s);
   b->len = strlen(s);
   free(tmp.data);
-} // known-gap: 'b->data' is not initialized before returning
+} // expect-error: 'b->data' is not initialized before returning
 
 // (b) an out-parameter re-pointed at a dummy
 void get_name(char *own *uninit out, int quiet) {
@@ -40,7 +40,7 @@ void get_name(char *own *uninit out, int quiet) {
     out = &dummy; // "the caller doesn't want it"
   *out = strdup("name");
   free(dummy);
-} // known-gap: '*out' is not initialized before returning
+} // expect-error: '*out' is not initialized before returning
 
 // (c) a reset function that clears another struct
 void sb_reset_into(struct sb *clear b, struct sb *spare) {
