@@ -449,6 +449,7 @@ struct TUBuilder {
     t.fn_ptr = a.fnPtr;
     t.pointee_const = a.pointeeConst;
     t.is_void = T->isVoidType();
+    t.unknown = a.unknown;
     t.is_uninit = a.isUninit;
     t.is_drop = a.isDrop;
     t.is_clear = a.isClear;

@@ -6625,6 +6625,13 @@ lifetimes(r) void analyze_fn(const struct arena *A, const struct LT(tuctx, r) *T
   F.def_cur = -1;
   F.vann = arena_alloc(A, (fn->nvars + 1) * sizeof(struct ann));
   infer_vars(&F);
+  // a pointer variable whose type lendle can't read (fail closed)
+  for (uint32_t v = 0; v < fn->nvars; v++) {
+    lendle_id t = fn->vars[v].type;
+    if (t >= 0 && T->tu->types[t].unknown)
+      diag_error(F.D, fn->vars[v].loc, LENDLE_D_UntrackedType, 2, T->tu->strs[fn->vars[v].name],
+                 "a spelling it doesn't know");
+  }
 
   // root places: one per variable, with the variable's id
   F.cplaces = fn->nvars + 64;

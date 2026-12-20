@@ -170,6 +170,13 @@ Ann readAnn(QualType T) {
     e.isArray = true;
     return e;
   }
+  // a pointer in sugar lendle doesn't know: read as the plain pointer it
+  // is, and flagged, so a declaration of one is an error (fail closed)
+  if (!isa<PointerType>(T.getTypePtr()) && T->isPointerType()) {
+    Ann c = readAnn(T.getCanonicalType());
+    c.unknown = true;
+    return c;
+  }
   if (auto *PT = dyn_cast<PointerType>(T.getTypePtr())) {
     r.isPtr = true;
     applyPtrAttrs(attrs, r.kind, r.lt, &r.isUninit, &r.isDrop, &r.isClear, &r.when);

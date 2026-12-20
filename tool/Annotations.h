@@ -27,6 +27,7 @@ struct Ann {
   bool isDrop = false;      // T *drop p: a mutable borrow whose owned fields the callee releases
   bool isClear = false;     // T *clear p: ...and leaves null (the struct stays usable)
   int when = 0;             // on_ok (1) / on_err (2): the effect happens only then
+  bool unknown = false;     // a pointer whose spelling lendle can't read (fail closed)
   // Lifetime arguments of a struct, either the struct value itself or the
   // struct pointed to: struct LT(iter, a) it;  struct LT(iter, a) *mut(b) p;
   std::vector<std::string> args;

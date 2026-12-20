@@ -668,6 +668,9 @@ lifetimes(r) static void check_decl(const struct LT(tuctx, r) *T, struct diags *
     for (uint32_t i = 0; i < rec->fields.n; i++) {
       const struct lendle_field *f = &tu->fields[rec->fields.v[i]];
       struct ann a = ann_of(T, f->type);
+      if (f->type >= 0 && tu->types[f->type].unknown)
+        diag_error(D, f->loc, LENDLE_D_UntrackedType, 2, tu->strs[f->name],
+                   "a spelling it doesn't know");
       if (needs_ann(&a))
         diag_error(D, f->loc, LENDLE_D_NeedAnn, 1, tu->strs[f->name], NULL);
       if (ann_borrow(&a) && a.lt == T->s_under)

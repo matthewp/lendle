@@ -55,6 +55,7 @@ struct lendle_type {
   bool fn_ptr;        // pointer to function
   bool pointee_const; // const pointee
   bool is_void;       // void itself (what a void * points to)
+  bool unknown;       // a pointer spelled in a way lendle can't read (an error where declared)
   bool is_uninit;     // uninit pointer: the owned fields it reaches aren't set yet
   bool is_drop;       // drop pointer: the callee releases the owned fields it reaches
   bool is_clear;      // clear pointer: ...and leaves them null (the struct stays usable)
