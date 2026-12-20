@@ -205,8 +205,14 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
   for (uint32_t i = 0; i < b->params.n; i++)
     s->params[i] = ann_of(T, b->params.v[i]);
 
-  // libc: functions from system headers that nobody annotated.
-  if (!b->annotated && b->system) {
+  // libc: functions from system headers. Unannotated, the table below
+  // says what they do. A redeclaration with annotations (outside the
+  // system headers) is the user's signature and is used as written, with
+  // the checked defaults for what it leaves unannotated; only the behaviour
+  // annotations can't express is kept, when the user's annotations agree
+  // with it (see user_libc below).
+  bool user_libc = b->annotated && !b->system && b->system_first;
+  if ((!b->annotated && b->system) || user_libc) {
     lendle_id n = b->name;
     if (name_is(tu, n, "malloc") || name_is(tu, n, "aligned_alloc"))
       s->builtin = B_ALLOC;
@@ -240,6 +246,26 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
              name_is(tu, n, "strtold") || name_is(tu, n, "strtoimax") ||
              name_is(tu, n, "strtoumax"))
       s->builtin = B_STRTOL;
+    if (user_libc) {
+      // free/fclose still free (rather than move) with an own parameter,
+      // malloc's memory is still fresh and calloc's still zeroed with an
+      // own result, realloc still keeps what was stored in the block, and
+      // getline still fills a T *own * out-parameter. Anything else the
+      // table does (strchr's shared result, strtol's endptr, scanf's
+      // outputs, memset's zeroing) gives way to the user's signature.
+      bool own_ret = ann_own(&s->ret);
+      bool own_p0 = s->np > 0 && ann_own(&s->params[0]);
+      bool keep = false;
+      switch (s->builtin) {
+      case B_ALLOC: case B_ZALLOC: case B_OWNRET: keep = own_ret; break;
+      case B_FREE: keep = own_p0; break;
+      case B_REALLOC: keep = own_ret && own_p0; break;
+      case B_OUTOWN: keep = s->np > 0 && s->params[0].inner_kind == LENDLE_PK_OWN; break;
+      default: break;
+      }
+      if (!keep)
+        s->builtin = B_NONE;
+    }
     if (s->builtin == B_ALLOC || s->builtin == B_ZALLOC || s->builtin == B_OWNRET ||
         s->builtin == B_REALLOC)
       s->ret.kind = LENDLE_PK_OWN;

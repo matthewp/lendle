@@ -432,37 +432,67 @@ struct TUBuilder {
     return id;
   }
 
+  // The result type as this declaration writes it. In C, clang gives a
+  // redeclaration the type merged with the earlier declarations'
+  // (Sema::MergeFunctionDecl), which drops the sugar that carries
+  // annotations on the result; the TypeSourceInfo keeps what was written.
+  // (Parameters keep their own declarations' types.)
+  static QualType writtenResult(const FunctionDecl *FD) {
+    if (const TypeSourceInfo *TSI = FD->getTypeSourceInfo())
+      if (const auto *FT = TSI->getType()->getAs<FunctionType>())
+        return FT->getReturnType();
+    return FD->getReturnType();
+  }
+
+  static bool annotatedAt(QualType T) {
+    Ann a = readAnn(T);
+    return a.kind != PK::None || !a.args.empty() || a.isUninit || a.isDrop;
+  }
+
   static bool sigHasAnn(const FunctionDecl *FD) {
-    Ann r = readAnn(FD->getReturnType());
-    if (r.kind != PK::None || !r.args.empty())
+    if (annotatedAt(writtenResult(FD)))
       return true;
-    for (auto *P : FD->parameters()) {
-      Ann a = readAnn(P->getType());
-      if (a.kind != PK::None || !a.args.empty())
+    for (auto *P : FD->parameters())
+      if (annotatedAt(P->getType()))
         return true;
-    }
     return false;
   }
 
   // The signature as the declaration FD sees it: the definition's
-  // annotations if it has any, else the first annotated redeclaration.
+  // annotations if it has any, else the first annotated redeclaration in
+  // the source (one outside system headers before one inside), else the
+  // first declaration. So `char *ref(static) getenv(const char *);` after
+  // <stdlib.h> is what calls to getenv are checked against.
   lendle_id sigId(const FunctionDecl *FD) {
     auto it = sigIds.find(FD);
     if (it != sigIds.end())
       return it->second;
     const FunctionDecl *best = FD;
-    if (const FunctionDecl *Def = FD->getDefinition())
-      if (sigHasAnn(Def))
-        best = Def;
-    if (!sigHasAnn(best))
-      for (const FunctionDecl *R : FD->redecls())
-        if (sigHasAnn(R)) {
-          best = R;
-          break;
+    const FunctionDecl *Def = FD->getDefinition();
+    if (Def && sigHasAnn(Def)) {
+      best = Def;
+    } else {
+      const FunctionDecl *pick = nullptr;
+      for (const FunctionDecl *R : FD->redecls()) {
+        if (!sigHasAnn(R))
+          continue;
+        bool rs = inSystem(R->getLocation());
+        if (!pick) {
+          pick = R;
+          continue;
         }
+        bool ps = inSystem(pick->getLocation());
+        if ((ps && !rs) || (ps == rs && SM.isBeforeInTranslationUnit(R->getLocation(),
+                                                                    pick->getLocation())))
+          pick = R;
+      }
+      if (pick)
+        best = pick;
+    }
     lendle_sig s{};
     s.name = str(FD->getNameAsString());
     s.annotated = sigHasAnn(best);
+    s.system_first = inSystem(FD->getFirstDecl()->getLocation());
     s.variadic = FD->isVariadic();
     s.mark = hasDeclAnnotation(FD, "lendle.region_mark");
     s.release = hasDeclAnnotation(FD, "lendle.region_release");
@@ -470,7 +500,7 @@ struct TUBuilder {
     s.unsafe_file = inUnsafeFile(best->getLocation());
     s.unsafe_fn = markedUnsafe(FD);
     s.is_main = FD->isMain();
-    s.ret = typeId(best->getReturnType());
+    s.ret = typeId(writtenResult(best));
     std::vector<lendle_id> ps;
     for (auto *P : best->parameters())
       ps.push_back(typeId(P->getType()));
@@ -1226,7 +1256,7 @@ public:
         d.kind = LENDLE_DECL_FUNC;
         d.name = T.str(F->getNameAsString());
         d.loc = T.loc(F->getLocation());
-        d.type = T.typeId(F->getReturnType());
+        d.type = T.typeId(TUBuilder::writtenResult(F));
         d.sig = T.sigId(F);
         d.rec = -1;
         d.is_main = F->isMain();

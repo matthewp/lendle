@@ -81,6 +81,8 @@ struct lendle_sig {
   // Where the declaration comes from, which decides how unannotated
   // pointers in it are read (see README, "Defaults"):
   bool system;      // a system header: trusted, libc builtins apply
+  bool system_first; // first declared in a system header (a libc function
+                     // the user may have redeclared with annotations)
   bool unsafe_file; // a file marked #pragma lendle unsafe(file): trusted
   bool unsafe_fn;   // marked unsafe: trusted, body not checked
   bool is_main;     // main: its parameters stay unannotated

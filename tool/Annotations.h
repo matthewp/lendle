@@ -24,6 +24,7 @@ struct Ann {
   bool pointeeConst = false;
   PK innerKind = PK::None;  // second level, for T *own *own and friends
   bool isUninit = false;    // T *uninit p: a mutable borrow of storage to initialize
+  bool isDrop = false;      // T *drop p: a mutable borrow whose owned fields the callee releases
   // Lifetime arguments of a struct, either the struct value itself or the
   // struct pointed to: struct LT(iter, a) it;  struct LT(iter, a) *mut(b) p;
   std::vector<std::string> args;
