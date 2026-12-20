@@ -251,6 +251,10 @@ struct lifetimes(r) fa {
   // whose status it returns as its own, negated)
   uint8_t *mut(r) site_of;
   uint8_t *mut(r) stvar; // per variable: has held a call's status
+  // per variable: a parameter with an exit obligation (uninit, drop,
+  // clear, an out-parameter) that the body points elsewhere: an error
+  // (fail closed, h66), and its exit checks are skipped
+  uint8_t *mut(r) repointed;
   // a status turned into a flag (`bool failed = f(..) != 0;`): per
   // variable, the test it holds (REL of the status against flag_k; 0 if
   // none, FLAG_MIXED if it is assigned in other ways too), and per node,
@@ -1837,6 +1841,8 @@ lifetimes(r) static uint8_t self_outcome(const struct LT(fa, r) *F, uint8_t rel,
     return OUT_UNKNOWN;
   return outcome(rel_set(rel, k), rel_set(F->self->ok_rel, F->self->ok_k));
 }
+
+lifetimes(r) static void repoint_check(struct LT(fa, r) *F, int32_t e);
 
 lifetimes(r) static struct LT(absval, r) val(const struct LT(fa, r) *F, int32_t e) {
   if (e < 0)
@@ -5392,6 +5398,7 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
           v.untracked = UT_OTHER;
       }
     } else if (n->op == LENDLE_U_INCDEC) {
+      repoint_check(F, e);
       int32_t p = place_of(F, S, n->a);
       if (p >= 0) {
         own_arith(F, p, n->loc);
@@ -5423,6 +5430,8 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
     }
     break;
   case LENDLE_N_BINARY:
+    if (n->op == LENDLE_B_ASSIGN || n->op == LENDLE_B_COMPOUND)
+      repoint_check(F, e);
     if (n->op == LENDLE_B_ASSIGN) {
       v = assign(F, S, e);
     } else if (n->op == LENDLE_B_COMPOUND) {
@@ -5808,6 +5817,8 @@ lifetimes(r) static void exit_checks(struct LT(fa, r) *F, struct LT(state, r) *S
   }
   for (uint32_t i = 0; i < fn->params.n && i < F->self->np; i++) {
     int32_t p = fn->params.v[i];
+    if (F->repointed[p])
+      continue; // (an error where it is pointed elsewhere)
     struct ann a = var_ann(F, p);
     const struct effect *ef = &F->self->eff[i];
     if (a.when == LENDLE_WHEN_ALWAYS || !F->self->status) {
@@ -6024,6 +6035,52 @@ lifetimes(r) static void status_var_store(struct LT(fa, r) *F, int32_t v, int32_
   } else if (F->flag_rel[v] != now || F->flag_k[v] != k) {
     F->flag_rel[v] = FLAG_MIXED;
   }
+}
+
+// What parameter variable V must leave in what it points to at each
+// return ("uninit", "drop", "clear"), or NULL: a contract about the
+// caller's object.
+lifetimes(r) static const char *ref(static) repoint_obligation(const struct LT(fa, r) *F, int32_t v) {
+  if (v < 0 || !is_param(F, v))
+    return NULL;
+  int32_t i = F->vars[v].param;
+  if (i < 0 || (uint32_t)i >= F->self->np)
+    return NULL;
+  const struct effect *ef = &F->self->eff[i];
+  for (int k = 0; k < 2; k++) {
+    if (ef->post[k] == POST_RELEASED)
+      return "drop";
+    if (ef->post[k] == POST_NULLED)
+      return "clear";
+    if (ef->post[k] == POST_FILLED)
+      return "uninit";
+  }
+  return NULL;
+}
+
+// The parameters with an exit obligation that the body assigns, steps
+// (p++) or adds to.
+lifetimes(r) static void find_repointed(struct LT(fa, r) *F) {
+  for (uint32_t e = 0; e < F->fn->nnodes; e++) {
+    const struct lendle_node *n = &F->nodes[e];
+    bool w = (n->kind == LENDLE_N_BINARY && (n->op == LENDLE_B_ASSIGN || n->op == LENDLE_B_COMPOUND)) ||
+             (n->kind == LENDLE_N_UNARY && n->op == LENDLE_U_INCDEC);
+    if (!w || n->a < 0 || F->nodes[n->a].kind != LENDLE_N_VAR)
+      continue;
+    int32_t v = F->nodes[n->a].var;
+    if (repoint_obligation(F, v))
+      F->repointed[v] = 1;
+  }
+}
+
+// Node E assigns or steps a parameter variable with an exit obligation.
+lifetimes(r) static void repoint_check(struct LT(fa, r) *F, int32_t e) {
+  const struct lendle_node *n = &F->nodes[e];
+  if (n->a < 0 || F->nodes[n->a].kind != LENDLE_N_VAR)
+    return;
+  int32_t v = F->nodes[n->a].var;
+  if (v >= 0 && F->repointed[v])
+    err(F, n->loc, LENDLE_D_RepointedParam, 2, var_name(F, v), repoint_obligation(F, v));
 }
 
 // The status variables: locals assigned such a call's result, and, in a
@@ -6866,6 +6923,7 @@ lifetimes(r) void analyze_fn(const struct arena *A, const struct LT(tuctx, r) *T
   F.var_stamp = arena_zalloc(A, (fn->nvars + 1) * sizeof(uint32_t));
   F.site_of = arena_zalloc(A, fn->nnodes + 1);
   F.stvar = arena_zalloc(A, fn->nvars + 1);
+  F.repointed = arena_zalloc(A, fn->nvars + 1);
   F.flag_rel = arena_zalloc(A, fn->nvars + 1);
   F.flag_k = arena_zalloc(A, (fn->nvars + 1) * sizeof(int64_t));
   F.flag_node = arena_zalloc(A, fn->nnodes + 1);
@@ -6877,6 +6935,7 @@ lifetimes(r) void analyze_fn(const struct arena *A, const struct LT(tuctx, r) *T
   F.ret_out = arena_zalloc(A, (fn->nblocks + 1) * sizeof(int32_t));
 
   find_status_vars(&F);
+  find_repointed(&F);
   double t0 = prof_now();
   compute_use_def(&F);
   compute_call_parents(&F);

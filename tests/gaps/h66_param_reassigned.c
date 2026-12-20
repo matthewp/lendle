@@ -1,4 +1,10 @@
-// h66 HOLE (body vs. contract): the exit obligations of `uninit`, `drop`,
+// h66 FIXED (fail closed): a parameter with an exit obligation (uninit,
+// drop, clear, an out-parameter) that the body assigns, steps or adds to
+// is an error where it happens ([repointed-param]): the contract is about
+// the caller's object, which lendle can't follow once the variable points
+// elsewhere. Use another variable for the new target.
+//
+// h66 HOLE (as found; body vs. contract): the exit obligations of `uninit`, `drop`,
 // `clear` and `T *own *uninit` are checked against whatever the parameter
 // *variable* points to at the return, not against the caller's object it
 // pointed to on entry. A body that re-points the parameter (`if (!out) out
@@ -27,34 +33,34 @@ struct sb {
 // (a) an init function that fills a local instead
 void sb_init(struct sb *uninit b, const char *s) {
   struct sb tmp;
-  b = &tmp; // (a slip for `*b = tmp` at the end)
+  b = &tmp; // (a slip for `*b = tmp` at the end) // expect-error: 'b' has a contract
   b->data = strdup(s);
   b->len = strlen(s);
   free(tmp.data);
-} // expect-error: 'b->data' is not initialized before returning
+}
 
 // (b) an out-parameter re-pointed at a dummy
 void get_name(char *own *uninit out, int quiet) {
   char *own dummy = NULL;
   if (quiet)
-    out = &dummy; // "the caller doesn't want it"
+    out = &dummy; // "the caller doesn't want it" // expect-error: 'out' has a contract
   *out = strdup("name");
   free(dummy);
-} // expect-error: '*out' is not initialized before returning
+}
 
 // (c) a reset function that clears another struct
 void sb_reset_into(struct sb *clear b, struct sb *spare) {
-  b = spare;
+  b = spare; // expect-error: 'b' has a contract
   free(b->data);
   b->data = NULL;
-} // known-gap: 'b->data' still holds an owned pointer when the function returns
+}
 
 // (d) an init function that steps past the element it was given
 void sb_init_next(struct sb *uninit v) {
-  v++;
+  v++; // expect-error: 'v' has a contract
   v->data = NULL;
   v->len = 0;
-} // known-gap: 'v->data' is not initialized before returning
+}
 
 // callers: all of this is accepted, on the strength of the contracts
 static void use_uninit(void) {

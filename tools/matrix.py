@@ -815,23 +815,26 @@ struct ops { void (*release)(struct h *drop p); };
 # the body re-points its parameter: the contract is about what the caller
 # passed, not what the parameter points to later (h66)
 def repoint_cells():
-    D = H + "void h_init(struct h *uninit p);\n"
+    # (fail closed: the contract is about the caller's object, which can't
+    # be followed once the variable points elsewhere; another variable
+    # can)
+    D = H
+    M = "has a contract"
     cell("repoint_param", "uninit", D,
-         ["struct h tmp;", "p = &tmp;", "p->s = NULL;", "} //!"],
+         ["struct h tmp;", "p = &tmp; //!", "p->s = NULL;"],
          ["p->s = NULL;", "struct h tmp;", "struct h *q = &tmp;", "q->s = NULL;"],
-         "'p->s' is not initialized before returning", bad_params="struct h *uninit p")
+         M, bad_params="struct h *uninit p")
     cell("repoint_param", "out", "",
-         ["char *own tmp;", "out = &tmp;", "*out = NULL;", "} //!"],
-         ["*out = NULL;"],
-         "'*out' is not initialized before returning", bad_params="char *own *uninit out")
+         ["char *own tmp;", "out = &tmp; //!", "*out = NULL;"],
+         ["*out = NULL;", "char *own tmp;", "char *own *o = &tmp;", "*o = NULL;"],
+         M, bad_params="char *own *uninit out")
     cell("repoint_param", "drop", D,
-         ["p = other;", "free(p->s);", "p->s = NULL;", "} //!"],
-         ["free(p->s);", "p = other; //?", "(void)p;", "}"],
-         "'p->s' still holds an owned pointer when the function returns",
-         bad_params="struct h *drop p, struct h *other",
-         gap="re-pointing a drop parameter at another struct isn't followed (h66)",
-         fp=[("p = other;", "is moved out of a borrowed struct and not replaced before 'p' changes"),
-             ("}", "'p->s' still holds an owned pointer when the function returns")])
+         ["p = other; //!", "free(p->s);", "p->s = NULL;"],
+         ["free(p->s);", "struct h *q = other;", "(void)q;"],
+         M, bad_params="struct h *drop p, struct h *other")
+    cell("repoint_param", "step", D,
+         ["p++; //!", "p->s = NULL;"], ["p->s = NULL;"],
+         M, bad_params="struct h *uninit p")
 
 
 # scope-exit cleanup (__attribute__((cleanup))): the function runs on the

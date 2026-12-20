@@ -315,7 +315,7 @@ enum lendle_diag_kind {
   LENDLE_D_GaveUp,
   // fail closed: what lendle can't name is an error, never silence
   LENDLE_D_Untracked, LENDLE_D_UntrackedStore, LENDLE_D_UntrackedEffect, LENDLE_D_UntrackedType,
-  LENDLE_D_AnnArg, LENDLE_D_UntrackedFnConv,
+  LENDLE_D_AnnArg, LENDLE_D_UntrackedFnConv, LENDLE_D_RepointedParam,
   // notes
   LENDLE_N_MovedHere, LENDLE_N_FreedHere, LENDLE_N_BorrowHere, LENDLE_N_UsedLater, LENDLE_N_DeclaredHere,
   LENDLE_N_AllocHere, LENDLE_N_RegionOpened, LENDLE_N_Info,

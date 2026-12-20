@@ -204,6 +204,7 @@ static const DiagSpec kDiags[] = {
     {DiagnosticsEngine::Error, "lendle can't read the pointer type of '%0' (%1): write the type out or use unsafe [untracked-type]"},
     {DiagnosticsEngine::Error, "lendle can't evaluate the argument of %0 on '%1': write an integer constant (0, -1, an enumerator) or NULL [annotation-arg]"},
     {DiagnosticsEngine::Error, "lendle can't tell which function %0 is, so it can't check its conversion to a function pointer type with annotations: convert the function by name or use unsafe [untracked-fnptr]"},
+    {DiagnosticsEngine::Error, "'%0' has a contract ('%1') about what the caller passed, so lendle can't check it once '%0' points elsewhere: use another variable for the new target [repointed-param]"},
     {DiagnosticsEngine::Note, "moved here"},
     {DiagnosticsEngine::Note, "freed here"},
     {DiagnosticsEngine::Note, "borrow of '%0' created here"},
