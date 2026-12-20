@@ -1,3 +1,8 @@
+// h61 FIXED: auto, __auto_type, typeof and _Atomic types are read through,
+// so a deduced owner is an owner; a pointer type lendle can't read is
+// [untracked-type].
+//
+// (as found:)
 // h61 HOLE: a local whose type is deduced or atomic isn't tracked at all.
 // C23 `auto p = ...`, GNU `__auto_type` (what type-generic macros expand
 // to), `typeof(char *) p` (a type operand; `typeof(expr)` is fine) and
@@ -54,7 +59,7 @@ static void generic_macro(struct str *s) {
   __auto_type old = s->p;
   free(s->p); // expect-error: use of moved value 's->p'
   s->p = strdup("new");
-  puts(old); // use after free // known-gap: after it was freed
+  puts(old); // use after free (old took it from s->p: caught at the free above)
 } // expect-error: 'old' leaks: owned pointer is not freed or moved before the end of its scope
 
 // (e) a struct with an owned field, copied into an `auto` variable: caught

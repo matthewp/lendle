@@ -1,3 +1,6 @@
+// h63 FIXED: *&x, (&x)->f, (&x)[0] and &*p are the same place.
+//
+// (as found:)
 // h63 HOLE (and false positive): `*&x`, `(&x)->f` and `&*p` name the same
 // place as `x`, `x.f` and `p`, but the checker loses the place: a free,
 // move, write, borrow or drop through one of these forms is recorded

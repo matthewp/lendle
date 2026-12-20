@@ -1,3 +1,7 @@
+// f17 FIXED: an assignment used as a null test (`if (!(p = malloc(n)))`,
+// through casts and commas) refines the place assigned.
+//
+// (as found:)
 // f17 FALSE POSITIVE: an assignment used as a truth value. The README
 // lists `if ((p = malloc(n)) == NULL)` among the null tests it
 // understands, and it does; the same test without the comparison isn't

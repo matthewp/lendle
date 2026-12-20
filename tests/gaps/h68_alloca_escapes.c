@@ -1,3 +1,7 @@
+// h68 FIXED: alloca memory is a borrow of a hidden local of the frame,
+// so it can't escape the function.
+//
+// (as found:)
 // h68 HOLE: memory from `alloca` (and so glibc's `strdupa` / `strndupa`,
 // which expand to `__builtin_alloca`) is not a local. It is the result of
 // a trusted function with no pointer argument, so it borrows nothing: it

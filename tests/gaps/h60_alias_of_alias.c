@@ -1,3 +1,10 @@
+// h60 FIXED: an alias of an alias (and **, &v.f) names the same place:
+// ownership state is kept on the place it names. Open: a pointer kept in
+// a table or a struct field isn't followed as an alias, so (h) is
+// caught only at the end of the scope (the known gap below; matrix
+// reach_table, reach_holder).
+//
+// (as found:)
 // h60 HOLE: a second local alias of the same place. A free or move through
 // an exact alias (`struct conn *cur = &c; free(cur->host);`) is carried
 // over to the original, and using the original afterwards is an error. But

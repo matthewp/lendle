@@ -1,4 +1,7 @@
-// k09 KNOWN (docs/core.md: "nesting up to FIELD_DEPTH (64)"; h58 at its
+// k09 FIXED (fail closed): a struct whose owned fields are nested past the
+// limit is an error where it is declared ([nesting-depth]).
+//
+// k09 KNOWN (as found) (docs/core.md: "nesting up to FIELD_DEPTH (64)"; h58 at its
 // new limit): owned fields nested more than 64 structs deep by value are
 // skipped by the walks over a struct's owned fields. h58 moved the limit
 // from 8 to 64. Past it, an `uninit` body that sets nothing passes with no
@@ -79,10 +82,10 @@ struct N61 { int k; struct N60 in; };
 struct N62 { int k; struct N61 in; };
 struct N63 { int k; struct N62 in; };
 struct N64 { int k; struct N63 in; };
-struct N65 { int k; struct N64 in; };
+struct N65 { int k; struct N64 in; }; // expect-error: 'N65' holds owned fields nested more than 64 structs deep
 
 // sets nothing
-void n_init(struct N65 *uninit x) { (void)x; } // known-gap: is not initialized before returning
+void n_init(struct N65 *uninit x) { (void)x; } // (refused at the struct)
 
 int main(void) {
   struct N65 v;

@@ -1,3 +1,7 @@
+// h71 FIXED: an assignment's value is the place assigned, so `a = b = x`
+// moves x into b and then b into a.
+//
+// (as found:)
 // h71 HOLE: the value of an assignment expression. In `a = b = strdup(s)`
 // the right-hand side of the outer assignment is the value of `b = ...`.
 // The checker gives that value the allocation again, not a move out of
@@ -28,7 +32,7 @@ void take(char *own p);
 // (a) two owners from one allocation
 static void chained(const char *s) {
   char *own a, *own b;
-  a = b = strdup(s); // known-gap: use of moved value 'b'
+  a = b = strdup(s); // (a takes it from b: caught at the second free)
   free(a);
   free(b); // double free // expect-error: use of moved value 'b'
 }
@@ -37,7 +41,7 @@ static void chained(const char *s) {
 static void pair_same(struct pair *p, const char *s) {
   free(p->key);
   free(p->val);
-  p->key = p->val = strdup(s); // known-gap: is moved out of a borrowed struct
+  p->key = p->val = strdup(s); // (key takes it from val: caught at the return)
 } // expect-error: 'p->val' is moved out of a borrowed struct and not replaced before returning
 
 // (c) moved into a callee and kept

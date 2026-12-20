@@ -1,3 +1,8 @@
+// h67 PARTLY FIXED (fail closed): the callee's va_arg of an owner is an
+// error ([untracked-place]). Open: the caller can't know an argument in
+// `...` is taken (it is lent), so the caller-side gap and leak below stay.
+//
+// (as found:)
 // h67 HOLE: ownership through the variadic part of a call. Arguments in
 // `...` can't be annotated, so a call only lends them (shared; scanf-like
 // libc functions mutably, h20). Inside a variadic function, though,

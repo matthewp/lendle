@@ -1,3 +1,8 @@
+// b12 FIXED: every spelling of a function-to-pointer conversion (&f, *f,
+// (f), ?: arms, comma, statement expressions, casts) is checked; a value
+// lendle can't name is [untracked-fnptr].
+//
+// (as found:)
 // b12 BYPASS (h32, h46): converting a function to a function pointer type
 // is checked (ownership, effects, on_ok / on_err, regions must agree), but
 // only when the converted expression is a plain function name. The check

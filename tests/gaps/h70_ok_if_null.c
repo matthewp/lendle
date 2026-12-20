@@ -1,3 +1,7 @@
+// h70 FIXED: ok_if(NULL) / ok_unless(NULL) are evaluated (NULL is a null
+// pointer constant); an argument lendle can't evaluate is [annotation-arg].
+//
+// (as found:)
 // h70 HOLE (and false positive): `ok_if(NULL)` on a function that returns
 // a pointer is silently ignored. The convention "returns an error message
 // (or error object), NULL on success" needs it, and `ok_if(0)` and

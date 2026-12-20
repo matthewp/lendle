@@ -1,3 +1,8 @@
+// b13 FIXED (fail closed): an owner read or freed through one of two places
+// (a ?: expression) is an error ([untracked-place]); as a call argument it
+// is handled as before.
+//
+// (as found:)
 // b13 BYPASS (h49): `c ? &a : &b` is handled when it is a call argument
 // with an effect (`sb_free(c ? &a : &b)` marks both, weakly). When the
 // same conditional is the *base of a place*, nothing is recorded:
@@ -40,7 +45,7 @@ static void field(int c) {
   sb_init(&a, "a");
   sb_init(&b, "b");
   free((c ? &a : &b)->data); // frees one of them // expect-error: lendle can't track the owned pointer read through one of two places (a ?: expression), so it can't free it
-  free(a.data); // one of these is a double free // known-gap: use of moved value 'a.data'
+  free(a.data); // one of these is a double free (follow-on: the free above is refused)
   free(b.data);
 }
 
@@ -48,14 +53,14 @@ static void field(int c) {
 static void owner(int c) {
   char *own p = strdup("p"), *own q = strdup("q");
   free(*(c ? &p : &q)); // expect-error: lendle can't track the owned pointer read through one of two places (a ?: expression), so it can't free it
-  free(p); // known-gap: use of moved value 'p'
+  free(p); // (follow-on: the free above is refused)
   free(q);
 }
 
 // (c) one of two borrowed structs: the caller keeps a freed field
 static void param(struct sb *x, struct sb *y, int c) {
   free((c ? x : y)->data); // expect-error: lendle can't track the owned pointer read through one of two places (a ?: expression), so it can't free it
-} // known-gap: is moved out of a borrowed struct and not replaced
+} // (follow-on: the free above is refused)
 
 int main(int argc, char **argv) {
   (void)argv;

@@ -687,6 +687,41 @@ lifetimes(r) static void check_decl(const struct LT(tuctx, r) *T, struct diags *
   // Globals aren't tracked, so they need no annotations.
 }
 
+// How deep the owned fields of record REC are nested in structs held by
+// value (1: a field of its own; 0: none), saturating past NEST_MAX + 2.
+// The walks over a struct's owned fields stop at NEST_MAX (the core's
+// FIELD_DEPTH): deeper ones would be skipped silently, so such a record
+// is an error (fail closed, k09). MEMO holds depth + 1 per record.
+enum { NEST_MAX = 64 };
+static uint32_t own_depth(const struct lendle_tu *tu, lendle_id rec, uint16_t *memo, uint32_t guard) {
+  if (rec < 0 || guard > NEST_MAX + 2)
+    return 0;
+  if (memo[rec])
+    return memo[rec] - 1u;
+  const struct lendle_record *R = &tu->records[rec];
+  uint32_t d = 0;
+  if (R->has_def && !R->is_union)
+    for (uint32_t i = 0; i < R->fields.n; i++) {
+      lendle_id ft = tu->fields[R->fields.v[i]].type;
+      if (ft < 0)
+        continue;
+      const struct lendle_type *t = &tu->types[ft];
+      bool one = t->is_array && t->count == 1;
+      if (t->is_array && !one)
+        continue;
+      if (t->is_ptr && t->kind == LENDLE_PK_OWN) {
+        if (d < 1)
+          d = 1;
+      } else if (!t->is_ptr && t->rec >= 0) {
+        uint32_t sub = own_depth(tu, t->rec, memo, guard + 1);
+        if (sub && sub + 1 > d)
+          d = sub + 1 > NEST_MAX + 2 ? NEST_MAX + 2 : sub + 1;
+      }
+    }
+  memo[rec] = (uint16_t)(d + 1);
+  return d;
+}
+
 // A function converted to a function pointer type: its parameters and
 // result must be owned, shared or mutable as the type says (as fn types
 // must match in Rust), or calls through the pointer would be checked
@@ -787,6 +822,25 @@ int lendle_check(const struct lendle_tu *tu, const struct lendle_options *opts) 
   double t0 = prof_now();
   for (uint32_t i = 0; i < tu->ndecls; i++)
     check_decl(&T, D, &tu->decls[i]);
+  {
+    // owned fields nested past what the walks follow (the first record
+    // past the limit only: the ones holding it are past it too)
+    uint16_t *memo = arena_zalloc(A, (tu->nrecords + 1) * sizeof(uint16_t));
+    for (uint32_t i = 0; i < tu->ndecls; i++) {
+      const struct lendle_decl *d = &tu->decls[i];
+      if (d->kind != LENDLE_DECL_RECORD || own_depth(tu, d->rec, memo, 0) <= NEST_MAX + 1)
+        continue;
+      const struct lendle_record *R = &tu->records[d->rec];
+      bool inner = false;
+      for (uint32_t k = 0; k < R->fields.n && !inner; k++) {
+        lendle_id ft = tu->fields[R->fields.v[k]].type;
+        inner = ft >= 0 && !tu->types[ft].is_ptr && tu->types[ft].rec >= 0 &&
+                own_depth(tu, tu->types[ft].rec, memo, 0) > NEST_MAX + 1;
+      }
+      if (!inner)
+        diag_error(D, d->loc, LENDLE_D_NestDepth, 2, tu->strs[R->name], "64");
+    }
+  }
   for (uint32_t i = 0; i + 2 < tu->fnconv.n; i += 3) {
     // a function pointer value whose type lendle can't read (fail closed)
     if (tu->fnconv.v[i + 1] < 0) {

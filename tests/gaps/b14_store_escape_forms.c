@@ -1,3 +1,7 @@
+// b14 FIXED: stores through alias chains and decayed-array aliases are
+// checked as stores into the place they name.
+//
+// (as found:)
 // b14 BYPASS (b06, b10, h53: stores into memory the caller can see). A
 // local's address stored through a parameter is an error for `x->p`,
 // `x[0].p`, `(x + 1)->p`, `(c ? x : y)->p`, `(&*x)->p`, a copied alias

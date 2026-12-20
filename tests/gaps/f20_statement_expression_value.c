@@ -1,3 +1,7 @@
+// f20 FIXED: a statement expression's value is its last expression; an
+// owned local yielded by it moves out.
+//
+// (as found:)
 // f20 FALSE POSITIVE: the value of a GNU statement expression. h41 made
 // moves and borrows *through* `({ ...; p; })` visible when p is declared
 // outside it. A local declared inside the statement expression and

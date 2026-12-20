@@ -1,3 +1,9 @@
+// h64 FIXED (fail closed): an owner read through a call's result, a store
+// through one, and an effect on what one points to are errors
+// ([untracked-place], [untracked-effect]). What follows a refused line is
+// a follow-on, not a gap.
+//
+// (as found:)
 // h64 HOLE: an owner reached through a call's result. `free(*slot(v))`,
 // `sb_free(buf_of(c))` (a `drop` parameter) and `sb_reset(buf_of(c))`
 // (`clear`) act on memory the accessor's argument owns, but the effect is
@@ -40,7 +46,7 @@ static void drop_twice(void) {
   struct conn c;
   conn_init(&c, "a.example");
   sb_free(buf_of(&c)); // frees c.in.data // expect-error: lendle can't tell what this argument (a call's result) points to, so it can't apply 'drop' to it
-  conn_close(&c);      // frees it again // known-gap: use of moved value 'c.in.data'
+  conn_close(&c);      // frees it again (follow-on: the call above is refused)
 }
 
 // (b) a free through a returned slot, twice
@@ -53,15 +59,15 @@ static void free_twice(struct conn *c) {
 // (c) the caller's struct is left with a freed field, and nothing is said
 static void drop_and_leave(struct conn *c) {
   sb_free(buf_of(c)); // expect-error: lendle can't tell what this argument (a call's result) points to, so it can't apply 'drop' to it
-} // known-gap: 'c->in.data' is moved out of a borrowed struct and not replaced
+} // (follow-on: the call above is refused)
 
 // (d) use after the free
 static void use_after(void) {
   struct conn c;
   conn_init(&c, "d.example");
   free(*host_slot(&c)); // expect-error: lendle can't track the owned pointer read through a call's result, so it can't free it
-  puts(c.host); // use after free // known-gap: after it was freed
-  c.host = NULL; // known-fp: assigning to 'c.host' leaks the owned pointer it held
+  puts(c.host); // use after free (follow-on: the free above is refused)
+  c.host = NULL; // (follow-on of the refused free) // known-fp: assigning to 'c.host' leaks the owned pointer it held
   conn_close(&c);
 }
 
