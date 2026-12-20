@@ -30,14 +30,14 @@ static const char *upper(const char *s) {
   char *p = alloca(n + 1);
   for (size_t i = 0; i <= n; i++)
     p[i] = (char)(s[i] >= 'a' && s[i] <= 'z' ? s[i] - 32 : s[i]);
-  return p; // known-gap: returning a reference to local
+  return p; // expect-error: returning a reference to local
 }
 
 // (b) returned as 'static
 static const char *ref(static) banner(void) {
   char *p = alloca(16);
   strcpy(p, "lendle");
-  return p; // known-gap: a 'static' borrow is needed here
+  return p; // expect-error: returning a reference to local variable 'alloca memory'
 }
 
 // (c) stored where the caller can see it
@@ -46,7 +46,7 @@ static void first_word(struct token *t, const char *s) {
   char *w = __builtin_alloca(n + 1);
   memcpy(w, s, n);
   w[n] = 0;
-  t->text = w; // known-gap: storing a reference to local
+  t->text = w; // expect-error: storing a reference to local
 }
 
 static void smash(void) { // reuse the dead frames

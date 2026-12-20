@@ -3585,7 +3585,21 @@ lifetimes(r) static struct LT(absval, r) read_place(struct LT(fa, r) *F,
   access(F, S, p, (n->flags & LENDLE_F_DEREF_BASE) || a.is_ptr ? A_READSHALLOW : A_READ, n->loc, -1);
   v.has_place = true;
   v.place = p;
-  if (ann_own(&a)) {
+  if (ann_own(&a) && (n->flags2 & LENDLE_F2_YIELD) && p_depth(F, p) == 0) {
+    // ({ T *own t = ...; t; }): t ends here, its owner goes on as the
+    // statement expression's value, a temporary (f20)
+    v.k = V_OWN;
+    v.bits = lookup_own(F, S, p).bits;
+    if (!(v.bits & (MOVED | FREED | UNINIT))) {
+      do_move(F, S, p, n->loc, false);
+      v.has_place = false;
+      v.place = -1;
+      v.own_temp = !(v.bits == NUL);
+      v.callee = CALLEE_NONE;
+      if (v.bits == NUL)
+        v.k = V_NULL;
+    }
+  } else if (ann_own(&a)) {
     v.k = V_OWN;
     v.bits = lookup_own(F, S, p).bits;
   } else if (ann_borrow(&a))
@@ -4169,7 +4183,7 @@ lifetimes(r) static void arg_effect(struct LT(fa, r) *F, struct LT(state, r) *S,
     // shared borrow leaves it valid, so that is fine.
     bool matters = ef->pre == PRE_EMPTY;
     for (int k = 0; k < 2; k++)
-      if (ef->post[k] == POST_FILLED || ef->post[k] == POST_RELEASED || ef->post[k] == POST_NULLED)
+      if (ef->post[k] == POST_RELEASED || ef->post[k] == POST_NULLED)
         matters = true;
     if (matters && pre && F->reporting && v->k != V_NULL && v->untracked != UT_GLOBAL &&
         !(v->has_place && ann_borrow(&v->ann) && v->ann.kind == LENDLE_PK_REF)) {
@@ -5284,6 +5298,15 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
   }
   case LENDLE_N_CALL:
     v = call_held(F, S, e);
+    // alloca(n): a borrow of this function's frame, like a local array
+    if (n->var >= 0) {
+      v = av_unknown();
+      v.k = V_BORROW;
+      v.has_addr = true;
+      v.addr = n->var;
+      v.inner_owner = n->var;
+      break;
+    }
     // a pointer a call returned, not a fresh owner: what it points to has
     // no place
     if (!v.own_temp && (v.k == V_BORROW || v.k == V_RAW))

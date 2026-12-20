@@ -950,6 +950,20 @@ private:
     return id;
   }
 
+  // The variable standing for the memory an alloca call returns (it lives
+  // until the function returns).
+  lendle_id addFrameVar(const CallExpr *CE) {
+    lendle_var v{};
+    v.name = T.str("alloca memory");
+    v.type = T.typeId(C.getIncompleteArrayType(C.CharTy, ArraySizeModifier::Normal, 0));
+    v.loc = T.loc(CE->getBeginLoc());
+    v.param = -1;
+    v.local = true;
+    lendle_id id = (lendle_id)vars.size();
+    vars.push_back(v);
+    return id;
+  }
+
   lendle_id sigOf(const FunctionDecl *F) { return T.sigId(F->getFirstDecl()); }
 
   static uint8_t castKind(CastKind k) {
@@ -990,8 +1004,8 @@ private:
     return -1;
   }
 
-  bool discarded(const CallExpr *CE) {
-    const Stmt *P = PM->getParentIgnoreParenImpCasts(const_cast<CallExpr *>(CE));
+  bool discarded(const Expr *CE) {
+    const Stmt *P = PM->getParentIgnoreParenImpCasts(const_cast<Expr *>(CE));
     while (P && isa<CStyleCastExpr>(P))
       P = PM->getParentIgnoreParenImpCasts(const_cast<Stmt *>(P));
     return !P || isa<CompoundStmt>(P) || isa<IfStmt>(P) || isa<WhileStmt>(P) ||
@@ -1113,11 +1127,37 @@ private:
         if (auto *Last = dyn_cast<Expr>(CS->body_back())) {
           kind = LENDLE_N_FULL;
           a = node(Last);
+          // ({ T t = ...; t; }): t ends with the braces, its value goes on
+          // (f20: TAKE_PTR, g_steal_pointer)
+          const Expr *L = Last->IgnoreParens();
+          if (discarded(SE))
+            L = nullptr; // (its value goes nowhere: t leaks at the braces)
+          if (auto *IC = dyn_cast_or_null<ImplicitCastExpr>(L); IC && IC->getCastKind() == CK_LValueToRValue)
+            if (auto *DRE = dyn_cast<DeclRefExpr>(IC->getSubExpr()->IgnoreParens()))
+              if (auto *VD = dyn_cast<VarDecl>(DRE->getDecl()))
+                for (const Stmt *St : CS->body())
+                  if (auto *DS = dyn_cast<DeclStmt>(St))
+                    for (const Decl *Dl : DS->decls())
+                      if (Dl == VD)
+                        nodes[node(IC)].flags2 |= LENDLE_F2_YIELD;
         }
     } else if (auto *CE = dyn_cast<CallExpr>(E)) {
       kind = LENDLE_N_CALL;
-      if (auto *F = CE->getDirectCallee())
+      if (auto *F = CE->getDirectCallee()) {
         sig = sigOf(F);
+        // alloca: memory of this function's frame, like a local array (h68)
+        switch (F->getBuiltinID()) {
+        case Builtin::BIalloca:
+        case Builtin::BI__builtin_alloca:
+        case Builtin::BI__builtin_alloca_uninitialized:
+        case Builtin::BI__builtin_alloca_with_align:
+        case Builtin::BI__builtin_alloca_with_align_uninitialized:
+          var = addFrameVar(CE);
+          break;
+        default:
+          break;
+        }
+      }
       else
         sig = T.fnTypeSigId(CE->getCallee()->getType());
       // (argument node, where the argument begins as written)
@@ -1202,6 +1242,36 @@ private:
     return id;
   }
 
+  // A node with no statement of its own (a cleanup call lendle adds).
+  lendle_id synthNode(uint8_t kind, QualType Ty, SourceLocation L) {
+    lendle_id id = (lendle_id)nodes.size();
+    lendle_node n{};
+    n.kind = kind;
+    n.type = T.typeId(Ty);
+    n.a = n.b = n.var = n.field = n.sig = n.free_sig = -1;
+    n.loc = T.loc(L);
+    if (Ty->isPointerType())
+      n.flags |= LENDLE_F_PTR;
+    nodes.push_back(n);
+    return id;
+  }
+
+  // fn(&v), for v's cleanup attribute, at L (where its scope ends).
+  lendle_id cleanupCall(const VarDecl *V, const FunctionDecl *CF, SourceLocation L) {
+    lendle_id var = synthNode(LENDLE_N_VAR, V->getType(), L);
+    nodes[var].var = addVar(V);
+    QualType PT = C.getPointerType(V->getType());
+    lendle_id addr = synthNode(LENDLE_N_UNARY, PT, L);
+    nodes[addr].op = LENDLE_U_ADDR;
+    nodes[addr].a = var;
+    QualType RT = CF->getReturnType();
+    lendle_id call = synthNode(LENDLE_N_CALL, RT, L);
+    nodes[call].sig = sigOf(CF);
+    nodes[call].list = T.list({addr, (lendle_id)T.loc(L)});
+    nodes[call].flags |= LENDLE_F_DISCARDED;
+    return call;
+  }
+
   lendle_id declNode(const DeclStmt *DS) {
     auto it = nodeIds.find(DS);
     if (it != nodeIds.end())
@@ -1276,7 +1346,8 @@ private:
     }
     bool nullIfTrue = false;
     const Expr *X = Cd;
-    if (auto *BO = dyn_cast<BinaryOperator>(Cd)) {
+    if (auto *BO = dyn_cast<BinaryOperator>(Cd); BO && BO->getOpcode() != BO_Assign &&
+                                                  BO->getOpcode() != BO_Comma) {
       if (BO->getOpcode() != BO_EQ && BO->getOpcode() != BO_NE)
         return;
       const Expr *l = BO->getLHS(), *r = BO->getRHS();
@@ -1289,11 +1360,21 @@ private:
       nullIfTrue = BO->getOpcode() == BO_EQ;
       X = X->IgnoreParenImpCasts();
     }
-    // (p = malloc(n)) == NULL tests p
-    while (auto *AO = dyn_cast<BinaryOperator>(X)) {
-      if (AO->getOpcode() != BO_Assign)
-        break;
-      X = AO->getLHS()->IgnoreParenImpCasts();
+    // (p = malloc(n)) == NULL, !(p = malloc(n)), while ((w = next())) test
+    // p; so do (void *)p == NULL and (f(), p) (f17)
+    for (int d = 0; d < 16; d++) {
+      if (auto *AO = dyn_cast<BinaryOperator>(X);
+          AO && (AO->getOpcode() == BO_Assign || AO->getOpcode() == BO_Comma)) {
+        X = (AO->getOpcode() == BO_Assign ? AO->getLHS() : AO->getRHS())->IgnoreParenImpCasts();
+        continue;
+      }
+      if (auto *CE = dyn_cast<CStyleCastExpr>(X);
+          CE && (CE->getCastKind() == CK_BitCast || CE->getCastKind() == CK_NoOp) &&
+          CE->getSubExpr()->getType()->isPointerType()) {
+        X = CE->getSubExpr()->IgnoreParenImpCasts();
+        continue;
+      }
+      break;
     }
     if (!X->getType()->isPointerType())
       return;
@@ -1514,6 +1595,22 @@ private:
           SourceLocation L = trig ? trig->getBeginLoc() : V->getLocation();
           if (auto *CS = dyn_cast_or_null<CompoundStmt>(trig))
             L = CS->getRBracLoc();
+          // __attribute__((cleanup(fn))): fn(&v) runs as v goes out of
+          // scope (h69), checked like any call
+          if (auto *CA = V->getAttr<CleanupAttr>())
+            if (const FunctionDecl *CF = CA->getFunctionDecl()) {
+              lendle_id call = cleanupCall(V, CF, L);
+              // its operands first, as the CFG orders a written call
+              lendle_id addr = nodes[call].list.v[0];
+              for (lendle_id x : {nodes[addr].a, addr, call}) {
+                lendle_elem c{};
+                c.kind = LENDLE_E_STMT;
+                c.node = x;
+                c.var = -1;
+                c.loc = nodes[x].loc;
+                elems.push_back(c);
+              }
+            }
           lendle_elem e{};
           e.kind = LENDLE_E_END;
           e.triggered = trig != nullptr;

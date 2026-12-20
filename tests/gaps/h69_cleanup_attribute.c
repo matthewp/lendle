@@ -27,7 +27,11 @@
 #include <string.h>
 #include "lendle.h"
 
-static inline void freep(char *own *p) {
+// FIXED: the cleanup runs as freep(&p) at the end of p's scope, checked
+// like any call. Its contract says what it does to p: `clear` (freed and
+// NULL), as here. With a plain `char *own *p` (may replace it) p would
+// still own its memory afterwards, and leak.
+static inline void freep(char *own *clear p) {
   free(*p);
   *p = NULL;
 }
@@ -40,7 +44,7 @@ struct lifetimes(a) view {
 // correct: freed by the cleanup
 static size_t correct(const char *s) {
   _cleanup_free_ char *own p = strdup(s);
-  return p ? strlen(p) : 0; // known-fp: 'p' leaks
+  return p ? strlen(p) : 0;
 }
 
 // (a) freed by hand, and again by the cleanup
@@ -49,18 +53,18 @@ static void freed_twice(const char *s) {
   if (p)
     puts(p);
   free(p);
-} // double free here // known-gap: double free of 'p'
+} // double free here // expect-error: use of 'p' after it was freed
 
 // (b) a borrow that outlives the scope: caught
 static void borrow_escapes(struct view *v, const char *s) {
   _cleanup_free_ char *own p = strdup(s);
   v->p = p; // expect-error: storing a reference to data owned by 'p' where the caller can see it
-} // known-fp: 'p' leaks
+}
 
 // (c) moved out without disarming the cleanup
 static char *own moved_out(const char *s) {
   _cleanup_free_ char *own p = strdup(s);
-  return p; // freed on the way out: the caller gets a dangling owner // known-gap: use of moved value
+  return p; // freed on the way out: the caller gets a dangling owner // expect-error: use of moved value
 }
 
 int main(int argc, char **argv) {

@@ -43,7 +43,7 @@ static int with_comparison(const char *s) {
 static int negated(const char *s) {
   char *own p;
   if (!(p = strdup(s)))
-    return -1; // known-fp: 'p' leaks
+    return -1;
   puts(p);
   free(p);
   return 0;
@@ -55,7 +55,7 @@ static void truthy(const char *s) {
     puts(p);
     free(p);
   }
-} // known-fp: 'p' may leak
+}
 
 static int count_words(const char *ref(static) s) {
   int words = 0;
@@ -64,13 +64,13 @@ static int count_words(const char *ref(static) s) {
     words++;
     free(w);
   }
-  return words; // known-fp: 'w' leaks
+  return words;
 }
 
 static int through_cast(const char *s) {
   char *own p = strdup(s);
   if ((void *)p == NULL)
-    return -1; // known-fp: 'p' leaks
+    return -1;
   free(p);
   return 0;
 }

@@ -27,12 +27,12 @@ struct sb {
 // hands the buffer to the caller and leaves the struct empty
 static char *own sb_take(struct sb *b) {
   b->len = 0;
-  return TAKE_PTR(b->data); // known-fp: 't_' leaks
+  return TAKE_PTR(b->data);
 }
 
 static void local(void) {
   char *own p = strdup("local");
-  char *own q = ({ char *own t = p; t; }); // known-fp: 't' leaks
+  char *own q = ({ char *own t = p; t; });
   free(q);
 }
 

@@ -186,10 +186,17 @@ enum lendle_node_flag {
   LENDLE_F_NONNEG = 128,   // an integer that is not negative by its type ((ssize_t)n, n a size_t)
 };
 
+enum lendle_node_flag2 {
+  // ICAST LTOR: the value of a statement expression, read from a variable
+  // declared in it ({ T t = ...; t; }): moved out as the variable ends
+  LENDLE_F2_YIELD = 1,
+};
+
 struct lendle_node {
   uint8_t kind;  // enum lendle_node_kind
   uint8_t op;
   uint8_t flags; // enum lendle_node_flag
+  uint8_t flags2; // enum lendle_node_flag2
   lendle_id type;    // -1 for statements
   lendle_loc loc;    // where it begins
   lendle_id a, b;
