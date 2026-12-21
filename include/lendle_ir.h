@@ -197,6 +197,9 @@ enum lendle_node_flag2 {
   // ICAST LTOR: the value of a statement expression, read from a variable
   // declared in it ({ T t = ...; t; }): moved out as the variable ends
   LENDLE_F2_YIELD = 1,
+  // INDEX: the index isn't the constant 0 (a pointer indexed so points to
+  // more than one element)
+  LENDLE_F2_INDEXED = 2,
 };
 
 struct lendle_node {

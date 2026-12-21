@@ -1125,7 +1125,6 @@ KNOWN_GAPS = {
     "caller_needs_init__element": ELEMENTS,
     "caller_on_ok__element": ELEMENTS,
     "caller_drop__element": ELEMENTS,
-    "caller_init_leaks__element": ELEMENTS,
 }
 # (cell, substring of the line, message, "ok" or "bad")
 UNINIT_X = "use of uninitialized owned pointer 'x'"

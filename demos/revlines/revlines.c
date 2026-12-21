@@ -78,7 +78,7 @@ int main(void) {
   }
 
 #ifdef BUG_MUTATE_WHILE_TABLE
-  tabs_to_spaces(text); // expect-error(BUG_MUTATE_WHILE_TABLE): cannot borrow '*text' as mutable because it is also borrowed as shared
+  tabs_to_spaces(text); // expect-error(BUG_MUTATE_WHILE_TABLE): cannot borrow 'text[]' as mutable because it is also borrowed as shared
 #endif
   for (size_t i = count; i-- > 0;)
     printf("%3zu  %.*s\n", i + 1, (int)lines[i].len, lines[i].start);
