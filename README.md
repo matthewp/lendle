@@ -1653,7 +1653,8 @@ borrow, status, escape and region; plus `variadic_owner` and
 (globals, elements of arrays of owners) remain. Trials: no new
 diagnostics on cgull (0, 7 unsafe sites, 14/15 + 2/2 planted bugs) or the
 curl slice (0, 15 unsafe sites, 15/16); over curl's unannotated `lib/`
-the error count went from 37332 to 37330.
+the error count went from 37332 to 37330. `make bench` is within noise
+of df266f5, and an ASan build is clean over the tests.
 
 ## What is not checked (honest limitations)
 
