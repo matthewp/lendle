@@ -785,6 +785,40 @@ lifetimes(r) static void check_fnconv(const struct arena *ref(r) A,
        (a.kind == LENDLE_PK_REF && b.kind == LENDLE_PK_MUT)))
     snprintf(msg, 200, "it returns %s but the pointer type returns %s", kind_word(a.kind),
              kind_word(b.kind));
+  // another shape (a different number of parameters, a pointer where the
+  // other has none): nothing lines up to compare. A function pointer value
+  // converted so may be any function (GLib's GCallback, a registry of
+  // void (*)(void)): which one can't be told, so its conversion to the
+  // pointer type it is called through is [untracked-fnptr]. A function
+  // named in the conversion is an error when either side says anything
+  // (b15).
+  if (!msg[0] && !trusted) {
+    bool same = f->np == t->np && fs->variadic == ts->variadic && f->ret.is_ptr == t->ret.is_ptr;
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < f->np && same; i++, at = i)
+      same = f->params[i].is_ptr == t->params[i].is_ptr && f->params[i].fn_ptr == t->params[i].fn_ptr;
+    if (!same) {
+      if (strcmp(T->tu->strs[fs->name], "function pointer") == 0) {
+        diag_error(D, loc, LENDLE_D_UntrackedFnConv, 1, "a value of a function pointer type of another shape", NULL);
+        return;
+      }
+      if (fs->annotated || ts->annotated) {
+        if (f->np != t->np)
+          snprintf(msg, 200, "it takes %u parameter%s but the pointer type takes %u", f->np,
+                   f->np == 1 ? "" : "s", t->np);
+        else if (fs->variadic != ts->variadic)
+          snprintf(msg, 200, "it is %svariadic but the pointer type is %s", fs->variadic ? "" : "not ",
+                   ts->variadic ? "" : "not");
+        else if (f->ret.is_ptr != t->ret.is_ptr)
+          snprintf(msg, 200, "it returns %s but the pointer type returns %s",
+                   f->ret.is_ptr ? "a pointer" : "no pointer", t->ret.is_ptr ? "a pointer" : "no pointer");
+        else
+          snprintf(msg, 200, "parameter %u is %s in the function but %s in the pointer type", at + 1,
+                   f->params[at].is_ptr ? "a pointer" : "not a pointer",
+                   t->params[at].is_ptr ? "a pointer" : "not a pointer");
+      }
+    }
+  }
   if (msg[0])
     diag_error(D, loc, LENDLE_D_FnPtrMismatch, 2, T->tu->strs[f->name], msg);
 }
