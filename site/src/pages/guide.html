@@ -1,0 +1,1443 @@
+<div class=masthead>
+<h1>The Lendle guide</h1>
+<p class=lede>How to run <code>lendle</code> on C code, what it checks,
+and what its annotations mean. It assumes you know C and nothing else.
+Every example on this page is a whole file, and the output under it is
+what <code>lendle</code> prints for it.</p>
+</div>
+
+<h2>CONTENTS</h2>
+<ol class=toc></ol>
+
+<h2>WHAT IT CHECKS</h2>
+<p>C leaves it to you to know, for every pointer, whether the memory
+behind it is still there. When you get it wrong the program usually keeps
+running, and the bug shows up later, somewhere else:</p>
+<ul>
+<li><b>Use after free</b>: reading through a pointer after the memory was
+freed.</li>
+<li><b>Double free</b>: freeing it twice, often once on an error path and
+again at the end.</li>
+<li><b>Leaks</b>: an early return or an overwritten pointer drops the last
+reference to an allocation.</li>
+<li><b>Dangling pointers</b>: a pointer to a local array that outlives the
+function, or a pointer into a buffer that <code>realloc</code> has
+moved.</li>
+<li><b>Aliasing a buffer while it changes</b>: one pointer reads a buffer
+while another call appends to it, reallocates it or frees it; or one
+buffer is passed as both the source and the destination of a function
+that doesn&rsquo;t expect that.</li>
+</ul>
+<p><code>lendle</code> finds these by giving every pointer one of two
+roles. An <b>owner</b> is responsible for the memory it points to: it has
+to free it, or hand it to another owner. Every other pointer is a
+<b>borrow</b>: it may use the memory for a while, and while it does, the
+owner can&rsquo;t free it, move it or change it behind its back. These
+roles are checked in each function, on every path through it, against the
+declarations of the functions it calls.</p>
+<p>Plain C already says most of this. What <code>malloc</code> returns is
+an owner; a <code>const char *</code> parameter is a borrow that only
+reads. You add an annotation only where the code can&rsquo;t say it, such
+as a struct field that holds an allocation.</p>
+<figure><figcaption>catches.c</figcaption>
+<pre>
+#include <stdlib.h>
+#include <string.h>
+
+void dup_twice(const char *s)
+{
+  char *p = strdup(s);
+  free(p);
+  free(p);
+}
+
+size_t len_after_free(const char *s)
+{
+  char *p = strdup(s);
+  free(p);
+  return strlen(p);
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle catches.c
+catches.c:8:8: error: double free of 'p'
+    8 |   free(p);
+      |        ^
+catches.c:7:3: note: freed here
+    7 |   free(p);
+      |   ^
+catches.c:15:17: error: use of 'p' after it was freed
+   15 |   return strlen(p);
+      |                 ^
+catches.c:14:3: note: freed here
+   14 |   free(p);
+      |   ^
+2 errors generated.
+Error while processing catches.c.
+</pre>
+
+<h2>INSTALLING</h2>
+<p>The source isn&rsquo;t public yet. When you have it, <code>lendle</code>
+builds against an official LLVM/Clang&nbsp;20 release (headers and
+<code>libclang-cpp</code>). The release&rsquo;s library is built with
+libc++, so the tool is compiled with that release&rsquo;s own
+<code>clang++</code>; the Makefile does this for you.</p>
+<pre class=terminal>
+$ make
+$ make test
+</pre>
+<p>The result is one binary, <code>build/lendle</code>; put it on your
+<code>PATH</code>. The annotations live in one header,
+<code>include/lendle.h</code>. Copy it into your project: it is short, has
+no dependencies, and is the only part of Lendle your code ever
+includes.</p>
+
+<h2>RUNNING</h2>
+<p>Give <code>lendle</code> the files to check, then <code>--</code> and
+the flags you compile them with:</p>
+<pre class=terminal>
+$ lendle src/main.c src/parse.c -- -Iinclude -DNDEBUG
+</pre>
+<p>It prints errors in Clang&rsquo;s format, each with notes pointing at
+the free, the move or the borrow involved, and exits non-zero if there
+were any. With no errors it prints nothing and exits 0, so it fits in a
+Makefile or a CI job next to the compiler:</p>
+<pre>
+check:
+	lendle $(SRCS) -- $(CFLAGS)
+</pre>
+<p>What gets checked:</p>
+<ul>
+<li>Every file named, and every header it includes that isn&rsquo;t a
+system header. Checking is on by default; code opts out with
+<a href="#unsafe"><code>unsafe</code></a>.</li>
+<li>System headers (the <code>&lt;...&gt;</code> headers in the system
+directories, <code>-isystem</code> paths, and headers with <code>#pragma
+clang system_header</code>) are trusted, not checked. The C library needs
+no annotations: <code>lendle</code> knows what <code>malloc</code>,
+<code>free</code>, <code>realloc</code>, <code>strdup</code>,
+<code>fopen</code>, <code>getline</code>, <code>strchr</code> and the rest
+do with their pointers.</li>
+<li>Each file is parsed as C23. <code>lendle</code> defines
+<code>__LENDLE__</code> itself; you don&rsquo;t pass it.</li>
+<li>A file that doesn&rsquo;t compile gets its compile errors only. Every
+error is reported; there is no limit of 20.</li>
+</ul>
+<h3>In a normal build</h3>
+<p><code>lendle.h</code> defines each annotation as a Clang attribute when
+<code>__LENDLE__</code> is defined, and as nothing otherwise. So
+<code>char *own p</code> is <code>char *p</code> to gcc, clang, MSVC or
+any other compiler, and the annotated program compiles to the same
+machine code as the plain one. You include <code>lendle.h</code> only in
+files that write annotations; plain C is checked without it.</p>
+<p>The header takes the annotations&rsquo; names: a file that includes it
+can&rsquo;t also use <code>own</code>, <code>ref</code>,
+<code>mut</code>, <code>uninit</code>, <code>drop</code>,
+<code>clear</code>, <code>on_ok</code>, <code>on_err</code>,
+<code>ok_if</code>, <code>ok_unless</code>, <code>lifetimes</code>,
+<code>LT</code>, <code>unsafe</code>, <code>region_mark</code>,
+<code>region_release</code> or the <code>*alloc_like</code> names as
+identifiers. If yours already do, define prefixed copies of the macros
+(<code>MYLIB_OWN</code>) with the same expansions, and use those.</p>
+<p>Type annotations go right after the <code>*</code> they describe:
+<code>char *own p</code>, never <code>own char *p</code>. Annotations on a
+whole function (<code>lifetimes</code>, <code>ok_if</code>,
+<code>alloc_like</code>, <code>region_mark</code>, <code>unsafe</code>) go
+in front of its declaration.</p>
+
+<h2>OWNERSHIP</h2>
+<p>An owner is a pointer that is responsible for its memory. Before it
+goes out of scope it must be freed, handed to another owner, or be NULL.
+<code>own</code> marks one:</p>
+<pre class=decls>
+char *own name;               /* owns what it points to */
+char *own make_name(int id);  /* the caller must free it */
+void add(struct list *l, char *own s);   /* takes s over */
+</pre>
+<p>Often you don&rsquo;t need to write it. A local variable is an owner if
+it holds what a call returning an owner gave it: <code>char *p =
+malloc(n);</code> or <code>char *s = make_name(3);</code>. The C
+library&rsquo;s allocation functions return owners, and
+<code>free</code>, <code>fclose</code> and friends take them. You write
+<code>own</code> on struct fields, on your own functions&rsquo;
+parameters and results, and on a variable that takes ownership from
+another variable.</p>
+
+<h3>Moving</h3>
+<p>Assigning an owner to another owner, passing it to an
+<code>own</code> parameter, or returning it from a function whose result
+is <code>own</code> <em>moves</em> it: the memory now belongs to the new
+owner, and the old pointer may not be used, freed or moved again until it
+is assigned something new.</p>
+<figure><figcaption>names.c</figcaption>
+<pre>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "lendle.h"
+
+struct names;
+
+/* Takes ownership of s: the list frees it later. */
+int names_add(struct names *n, char *own s);
+
+/* The caller must free what this returns. */
+char *own make_name(const char *first, const char *last)
+{
+  size_t len = strlen(first) + strlen(last) + 2;
+  char *s = malloc(len);
+  if (s)
+    snprintf(s, len, "%s %s", first, last);
+  return s;
+}
+
+void add_ada(struct names *n)
+{
+  char *s = make_name("Ada", "Lovelace");
+  if (!s)
+    return;
+  names_add(n, s);
+  printf("added %s\n", s);
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle names.c -- -Iinclude
+names.c:27:24: error: use of moved value 's'
+   27 |   printf("added %s\n", s);
+      |                        ^
+names.c:26:16: note: moved here
+   26 |   names_add(n, s);
+      |                ^
+1 error generated.
+Error while processing names.c.
+</pre>
+<p><code>make_name</code> returns its owner, so the caller now owns the
+string; <code>names_add</code> takes it over, so <code>add_ada</code>
+mustn&rsquo;t touch it afterwards. Print it first, or print the list.</p>
+<p>A plain pointer assigned from an owner is not a move but a
+<a href="#borrowing">borrow</a>: after <code>char *q = p;</code>,
+<code>p</code> still owns the memory and <code>q</code> may read it.
+Taking ownership from a variable or a field needs <code>own</code> on the
+destination: <code>char *own s = list-&gt;head;</code>.</p>
+
+<h3>Freeing and leaking</h3>
+<p>On every path out of its scope an owner must have been freed or moved,
+or be known to be NULL (after <code>if (!p) return;</code>, for example).
+Overwriting an owner that still holds memory leaks it, and so does
+throwing away an owner a call returned. <code>realloc</code> gets special
+care: when it fails it returns NULL and the old block is still yours, so
+<code>p = realloc(p, n)</code> leaks on failure.</p>
+<figure><figcaption>overwrite.c</figcaption>
+<pre>
+#include <stdlib.h>
+#include <string.h>
+#include "lendle.h"
+
+void rename_twice(void)
+{
+  char *name = strdup("first");
+  name = strdup("second");
+  free(name);
+}
+
+void shrink(char *own buf, size_t n)
+{
+  buf = realloc(buf, n);
+  free(buf);
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle overwrite.c -- -Iinclude
+overwrite.c:8:3: error: assigning to 'name' leaks the owned pointer it held
+    8 |   name = strdup("second");
+      |   ^
+overwrite.c:14:3: error: assigning to 'buf' leaks the owned pointer it held
+   14 |   buf = realloc(buf, n);
+      |   ^
+overwrite.c:14:17: note: it still holds its old value when this call fails (p = realloc(p, n) leaks)
+   14 |   buf = realloc(buf, n);
+      |                 ^
+2 errors generated.
+Error while processing overwrite.c.
+</pre>
+<p>An owner also can&rsquo;t be stepped with <code>p++</code> or
+<code>p += n</code>, since <code>free</code> needs the pointer the
+allocation returned. Step a borrow of it instead: <code>for (char *q = p;
+*q; q++)</code>.</p>
+
+<h3>Owners in structs</h3>
+<p>A struct field that holds an allocation is marked <code>own</code>
+(pointer fields always need an annotation; see
+<a href="#lifetimes-pointers-in-structs">pointers in structs</a>):</p>
+<pre class=decls>
+struct node {
+  char *own text;
+  struct node *own next;
+};
+</pre>
+<p>Then the rules follow the fields. Freeing a node whose
+<code>next</code> still holds a node leaks the rest of the list. A field
+moved out of a struct you only borrow (<code>struct node *own n =
+list-&gt;head;</code>) has to be put back before the function returns. A
+struct copied, passed or returned by value moves its owned fields along
+with it. A local struct&rsquo;s owned fields have to be freed before it
+goes out of scope, or handed to a
+<a href="#destructors">destructor</a>.</p>
+
+<h2>BORROWING</h2>
+<p>Every pointer that isn&rsquo;t an owner is a <em>borrow</em>: it points
+at memory someone else owns, for as long as it is used. There are two
+kinds, and the type says which:</p>
+<dl class="terms words">
+<dt>Shared borrow: <code>const T *</code></dt>
+<dd>Reads only. Any number of shared borrows of the same memory can be
+alive at once.</dd>
+<dt>Exclusive borrow: <code>T *</code></dt>
+<dd>May write. While it is alive, nothing else uses that memory except
+through it.</dd>
+</dl>
+<p>(<code>lendle</code>&rsquo;s messages call an exclusive borrow
+<em>mutable</em>, and a shared one a <em>shared reference</em>.)</p>
+<p>A <code>const char *</code> parameter is a shared borrow; a
+<code>char *</code> parameter is an exclusive one. A local pointer to
+<code>const</code> is shared. Any other local pointer is shared if it is
+only read through, and exclusive if it is written through, passed to a
+<code>T *</code> parameter, stored or returned.</p>
+<p>The rule is <b>many readers or one writer, and nothing frees or moves
+the owner while a borrow is alive</b>. While a shared borrow is alive, the
+memory can&rsquo;t be written, lent exclusively, moved or freed. While an
+exclusive borrow is alive, the memory can&rsquo;t be used at all except
+through that borrow.</p>
+<h3>How long a borrow lasts</h3>
+<p>A borrow is alive from where it is made to its <em>last use</em>, not
+to the end of its block. Once a pointer isn&rsquo;t going to be used
+again, its borrow is over, even though the variable is still in scope.
+That is what makes ordinary code pass: you can read through a pointer,
+then modify the buffer, as long as you don&rsquo;t read through the old
+pointer afterwards.</p>
+<p>A function that returns a pointer and takes exactly one pointer
+parameter returns a borrow of that parameter. Here
+<code>last_word</code> returns a pointer into <code>b</code>&rsquo;s
+data, and <code>append</code> may reallocate it:</p>
+<figure><figcaption>words.c</figcaption>
+<pre>
+#include <stdio.h>
+#include "lendle.h"
+
+struct buf { char *own data; size_t len, cap; };
+
+const char *last_word(const struct buf *b);
+void append(struct buf *b, const char *s);
+
+void greet(struct buf *b)
+{
+  const char *w = last_word(b);
+  append(b, " world");
+  puts(w);
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle words.c -- -Iinclude
+words.c:12:10: error: cannot borrow '*b' as mutable because it is also borrowed as shared
+   12 |   append(b, " world");
+      |          ^
+words.c:11:29: note: borrow of '*b' created here
+   11 |   const char *w = last_word(b);
+      |                             ^
+words.c:13:8: note: borrow later used here
+   13 |   puts(w);
+      |        ^
+1 error generated.
+Error while processing words.c.
+</pre>
+<p>The three locations tell the story: the borrow made by
+<code>last_word</code>, the call that needs <code>b</code> exclusively,
+and the later use that keeps the first borrow alive. Swap the last two
+lines and <code>w</code>&rsquo;s last use comes before
+<code>append</code>, so the file passes:</p>
+<figure><figcaption>words_ok.c</figcaption>
+<pre>
+#include <stdio.h>
+#include "lendle.h"
+
+struct buf { char *own data; size_t len, cap; };
+
+const char *last_word(const struct buf *b);
+void append(struct buf *b, const char *s);
+
+void greet(struct buf *b)
+{
+  const char *w = last_word(b);
+  puts(w);
+  append(b, " world");
+}
+</pre></figure>
+<pre class="terminal pass">
+$ lendle words_ok.c -- -Iinclude
+</pre>
+
+<h3>One buffer, two roles</h3>
+<p>The arguments of one call are borrowed together, so a call can&rsquo;t
+get the same memory both exclusively and in any other way. Passing one
+buffer as both destination and source is refused:</p>
+<figure><figcaption>overlap.c</figcaption>
+<pre>
+#include <stddef.h>
+
+void copy_upper(char *dst, const char *src, size_t n)
+{
+  for (size_t i = 0; i < n; i++)
+    dst[i] = (src[i] >= 'a' && src[i] <= 'z') ? src[i] - 32 : src[i];
+}
+
+void shout(char *msg, size_t n)
+{
+  copy_upper(msg, msg, n);
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle overlap.c
+overlap.c:11:19: error: cannot borrow '*msg' as mutable because another argument of the same call borrows it
+   11 |   copy_upper(msg, msg, n);
+      |                   ^
+overlap.c:11:14: note: borrow of '*msg' created here
+   11 |   copy_upper(msg, msg, n);
+      |              ^
+1 error generated.
+Error while processing overlap.c.
+</pre>
+<p>The same goes for the C library: <code>memcpy</code>&rsquo;s arguments
+may not overlap, <code>memmove</code>&rsquo;s may.</p>
+
+<h3>Pointers to locals</h3>
+<p>A pointer to a local variable borrows it, and the borrow can&rsquo;t
+outlive the variable: not past the end of its block, and not out of the
+function. Clang already warns about a plain <code>return buf</code>,
+but <code>lendle</code> follows the pointer through other variables
+too:</p>
+<figure><figcaption>dangling.c</figcaption>
+<pre>
+#include <string.h>
+
+const char *skip_spaces(const char *s)
+{
+  char copy[64];
+  strncpy(copy, s, sizeof copy - 1);
+  copy[sizeof copy - 1] = '\0';
+  const char *p = copy;
+  while (*p == ' ')
+    p++;
+  return p;
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle dangling.c
+dangling.c:11:3: error: returning a reference to local variable 'copy'
+   11 |   return p;
+      |   ^
+dangling.c:5:8: note: 'copy' declared here
+    5 |   char copy[64];
+      |        ^
+1 error generated.
+Error while processing dangling.c.
+</pre>
+
+<h3>Writing through const</h3>
+<p>A shared borrow is read-only all the way down: data reached through a
+<code>const T *</code> can&rsquo;t be written, and casting the
+<code>const</code> away doesn&rsquo;t change that:</p>
+<figure><figcaption>bump.c</figcaption>
+<pre>
+#include <stddef.h>
+#include "lendle.h"
+
+struct arena { char *own mem; size_t cap, used; };
+
+void bump(const struct arena *a, size_t n)
+{
+  struct arena *m = (struct arena *)a;
+  m->used += n;
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle bump.c -- -Iinclude
+bump.c:9:3: error: cannot assign through shared reference 'm->used'
+    9 |   m->used += n;
+      |   ^
+1 error generated.
+Error while processing bump.c.
+</pre>
+<p>If the function really is meant to write through a const pointer,
+mark that part <a href="#unsafe"><code>unsafe</code></a>.</p>
+
+<h2>LIFETIMES</h2>
+<p>A function&rsquo;s declaration is a promise to its callers, and callers
+are checked against the declaration alone, never the body. For a function
+that returns a borrow, the promise is <em>what the result points
+into</em>, so the caller knows what must stay alive and unchanged while it
+uses the result. A <em>lifetime</em> is a name for that: <code>ref(a)</code>
+on two pointers says they borrow from the same place, and
+<code>lifetimes(a)</code> in front of the function declares the name.</p>
+<h3>When you need them</h3>
+<p>Mostly you don&rsquo;t, because of the defaults:</p>
+<ul>
+<li>A pointer parameter borrows for the duration of the call, and nothing
+more.</li>
+<li>A pointer result, with exactly one pointer parameter, borrows from
+that parameter: shared if it points to <code>const</code>, exclusive
+otherwise.</li>
+</ul>
+<p>You need to write a lifetime when a function returns a borrow and has
+several pointer parameters, or none:</p>
+<figure><figcaption>longer.c</figcaption>
+<pre>
+#include <string.h>
+#include "lendle.h"
+
+const char *longer(const char *a, const char *b)
+{
+  return strlen(a) >= strlen(b) ? a : b;
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle longer.c -- -Iinclude
+longer.c:4:13: error: cannot infer which parameter the pointer returned by 'longer' borrows from: it has several; annotate the return type (own, or ref(a)/mut(a) with lifetimes(a)) or mark the function unsafe
+    4 | const char *longer(const char *a, const char *b)
+      |             ^
+1 error generated.
+Error while processing longer.c.
+</pre>
+<p>The result may be either argument, so the promise is that it borrows
+from both. Give both parameters and the result the same lifetime, and
+callers keep both arguments alive while they use the result:</p>
+<figure><figcaption>longer_ok.c</figcaption>
+<pre>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "lendle.h"
+
+lifetimes(x)
+const char *ref(x) longer(const char *ref(x) a, const char *ref(x) b)
+{
+  return strlen(a) >= strlen(b) ? a : b;
+}
+
+void show(const char *name)
+{
+  char *copy = strdup(name);
+  if (!copy)
+    return;
+  const char *l = longer(copy, "anonymous");
+  free(copy);
+  puts(l);
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle longer_ok.c -- -Iinclude
+longer_ok.c:18:3: error: cannot free 'copy' because it is borrowed
+   18 |   free(copy);
+      |   ^
+longer_ok.c:17:26: note: borrow of '*copy' created here
+   17 |   const char *l = longer(copy, "anonymous");
+      |                          ^
+longer_ok.c:19:8: note: borrow later used here
+   19 |   puts(l);
+      |        ^
+1 error generated.
+Error while processing longer_ok.c.
+</pre>
+<p><code>longer</code> now passes; the error is the caller&rsquo;s, which
+frees one of its arguments while it still uses the result.</p>
+<h3>Promising less</h3>
+<p>Leaving a parameter out of the lifetime promises that the result
+doesn&rsquo;t point into it, so callers may free it as soon as the call
+returns. The body is held to that:</p>
+<figure><figcaption>find.c</figcaption>
+<pre>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "lendle.h"
+
+lifetimes(h)
+const char *ref(h) find(const char *ref(h) hay, const char *needle)
+{
+  size_t n = strlen(needle);
+  for (; *hay; hay++)
+    if (strncmp(hay, needle, n) == 0)
+      return hay;
+  return needle;
+}
+
+void show(const char *text)
+{
+  char *pat = strdup("lo");
+  if (!pat)
+    return;
+  const char *at = find(text, pat);
+  free(pat);
+  puts(at);
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle find.c -- -Iinclude
+find.c:13:3: error: returned borrow has lifetime '_' but the signature promises 'h'
+   13 |   return needle;
+      |   ^
+1 error generated.
+Error while processing find.c.
+</pre>
+<p><code>show</code> frees <code>pat</code> before using
+<code>at</code>, and that is fine: <code>find</code> promised its result
+points into <code>hay</code> only. The broken promise is in
+<code>find</code>&rsquo;s last line. (<code>_</code> is the lifetime of a
+parameter with no name: valid for the call only.)</p>
+<h3>Forever: ref(static)</h3>
+<p>A function with no pointer parameters that returns string literals or
+globals promises the result is valid forever, with
+<code>ref(static)</code>. A function returning memory the caller must
+free says <code>own</code> instead.</p>
+<figure><figcaption>levels.c</figcaption>
+<pre>
+#include "lendle.h"
+
+const char *ref(static) level_name(int level)
+{
+  switch (level) {
+  case 0: return "debug";
+  case 1: return "info";
+  default: return "error";
+  }
+}
+
+const char *color_name(int c)
+{
+  return c ? "red" : "blue";
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle levels.c -- -Iinclude
+levels.c:12:13: error: cannot infer what the pointer returned by 'color_name' points to: it has no pointer parameter to borrow from; write 'own' if the caller must free it, or 'ref(static)'
+   12 | const char *color_name(int c)
+      |             ^
+1 error generated.
+Error while processing levels.c.
+</pre>
+<h3>Pointers in structs</h3>
+<p>A pointer field always needs an annotation, since a struct definition
+has no default to fall back on: <code>own</code> if the struct owns what
+it points to, or a lifetime if it borrows. A struct that borrows declares
+its lifetime names between <code>struct</code> and its tag:</p>
+<figure><figcaption>word.c</figcaption>
+<pre>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "lendle.h"
+
+/* A word inside some text: it borrows the text. */
+struct lifetimes(t) word {
+  const char *ref(t) start;
+  size_t len;
+};
+
+struct word first_word(const char *s)
+{
+  while (*s == ' ')
+    s++;
+  struct word w = { s, strcspn(s, " ") };
+  return w;
+}
+
+void print_first(const char *msg)
+{
+  char *text = strdup(msg);
+  if (!text)
+    return;
+  struct word w = first_word(text);
+  free(text);
+  printf("%.*s\n", (int)w.len, w.start);
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle word.c -- -Iinclude
+word.c:26:3: error: cannot free 'text' because it is borrowed
+   26 |   free(text);
+      |   ^
+word.c:25:30: note: borrow of '*text' created here
+   25 |   struct word w = first_word(text);
+      |                              ^
+word.c:27:25: note: borrow later used here
+   27 |   printf("%.*s\n", (int)w.len, w.start);
+      |                         ^
+1 error generated.
+Error while processing word.c.
+</pre>
+<p>A <code>struct word</code> value carries its borrow with it, so using
+<code>w.start</code> keeps <code>text</code> borrowed. In function
+signatures and local variables, plain <code>struct word</code> gets the
+same defaults as a pointer. To name the lifetime, as a field of another
+struct must, write <code>struct LT(word, t)</code>.</p>
+
+<h2>INIT FUNCTIONS</h2>
+<p>An init function fills in a struct the caller provides. Mark its
+parameter <code>uninit</code>: inside, the owned fields start out unset,
+and every one must be set (or NULL) by each return. At the call, the
+struct mustn&rsquo;t hold anything yet; afterwards its fields are owned
+and must be freed.</p>
+<figure><figcaption>person.c</figcaption>
+<pre>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "lendle.h"
+
+struct person {
+  char *own name;
+  char *own email;
+};
+
+void person_init(struct person *uninit p, const char *name)
+{
+  p->name = strdup(name);
+}
+
+void person_free(struct person *drop p)
+{
+  free(p->name);
+}
+
+void hello(void)
+{
+  struct person p;
+  person_init(&p, "Ada");
+  person_free(&p);
+  puts(p.name);
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle person.c -- -Iinclude
+person.c:14:1: error: 'p->email' is not initialized before returning, but 'p' is an uninit parameter
+   14 | }
+      | ^
+person.c:11:40: note: 'p' declared here
+   11 | void person_init(struct person *uninit p, const char *name)
+      |                                        ^
+person.c:19:1: error: 'p->email' still holds an owned pointer when the function returns, but 'p' is a drop parameter: free it, move it out or set it to NULL
+   19 | }
+      | ^
+person.c:16:38: note: 'p' declared here
+   16 | void person_free(struct person *drop p)
+      |                                      ^
+person.c:26:8: error: use of moved value 'p.name'
+   26 |   puts(p.name);
+      |        ^
+person.c:25:15: note: moved here
+   25 |   person_free(&p);
+      |               ^
+3 errors generated.
+Error while processing person.c.
+</pre>
+<p>Without <code>uninit</code>, <code>p-&gt;name = strdup(name)</code>
+through a plain <code>struct person *</code> would be an overwrite of a
+pointer the caller owns.</p>
+
+<h2>DESTRUCTORS</h2>
+<p>Two annotations cover functions that release a struct&rsquo;s
+fields:</p>
+<dl class=terms>
+<dt><code>T *drop p</code></dt>
+<dd>A destructor: it frees (or moves out) every owned field. Afterwards
+the caller&rsquo;s fields are gone, so using them is an error, as in
+<code>person.c</code> above. The struct can be set up again with an init
+function.</dd>
+<dt><code>T *clear p</code></dt>
+<dd>A reset: it frees every owned field <em>and sets it to NULL</em>, so
+the struct is still valid, empty, and the caller may keep using it.</dd>
+</dl>
+<p>Each is checked at both ends: the function must really release every
+field on every return, and the caller must stop using (for
+<code>drop</code>) or may reuse (for <code>clear</code>) the struct.</p>
+<figure><figcaption>reset.c</figcaption>
+<pre>
+#include <stdlib.h>
+#include <string.h>
+#include "lendle.h"
+
+struct strbuf {
+  char *own data;
+  size_t len, cap;
+};
+
+/* Empties the buffer; it can be used again afterwards. */
+void strbuf_reset(struct strbuf *clear b)
+{
+  free(b->data);
+  b->len = b->cap = 0;
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle reset.c -- -Iinclude
+reset.c:15:1: error: 'b->data' is freed or moved out but not set to NULL when the function returns, but 'b' is a clear parameter: the caller may use it again
+   15 | }
+      | ^
+reset.c:13:3: note: freed here
+   13 |   free(b->data);
+      |   ^
+1 error generated.
+Error while processing reset.c.
+</pre>
+<p>Add <code>b-&gt;data = NULL;</code> after the <code>free</code> and it
+passes. A destructor is called explicitly, as C always does; nothing is
+freed for you at the end of a scope.</p>
+
+<h2>OUT-PARAMETERS</h2>
+<p>A function that hands back an allocation through a pointer argument,
+the way <code>getline</code> does, takes <code>T *own *</code>: the
+caller&rsquo;s pointer holds an owner (or NULL) before the call and holds
+one after it, which the caller must free. A plain <code>T **</code> could
+receive a borrowed pointer, so passing the address of an owner for one is
+refused:</p>
+<figure><figcaption>readline.c</figcaption>
+<pre>
+#include <stdio.h>
+#include <stdlib.h>
+
+int read_line(FILE *f, char **out);
+
+void echo(FILE *f)
+{
+  char *line = malloc(1);
+  if (!line)
+    return;
+  if (read_line(f, &line) == 0)
+    puts(line);
+  free(line);
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle readline.c
+readline.c:11:20: error: 'line' is an owned pointer, but 'read_line' may store a borrowed one in it: declare the parameter 'T *own *'
+   11 |   if (read_line(f, &line) == 0)
+      |                    ^
+1 error generated.
+Error while processing readline.c.
+</pre>
+<p>Declared <code>int read_line(FILE *f, char *own *out)</code>, it
+passes. Two variants:</p>
+<dl class=terms>
+<dt><code>T *own *uninit out</code></dt>
+<dd>Out only: the function sets <code>*out</code> on every path and never
+reads it, so the caller&rsquo;s variable needn&rsquo;t hold anything
+first.</dd>
+<dt><code>const T *ref(a) *out</code></dt>
+<dd>Hands back a borrow: afterwards the caller&rsquo;s pointer borrows
+whatever was passed under lifetime <code>a</code>.</dd>
+</dl>
+<figure><figcaption>split.c</figcaption>
+<pre>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "lendle.h"
+
+/* Returns the length of the first field of s and points *rest past it. */
+lifetimes(a)
+size_t field(const char *ref(a) s, const char *ref(a) *rest)
+{
+  size_t n = strcspn(s, ",");
+  *rest = s[n] ? s + n + 1 : s + n;
+  return n;
+}
+
+void second_field(const char *line)
+{
+  char *copy = strdup(line);
+  if (!copy)
+    return;
+  const char *rest;
+  field(copy, &rest);
+  free(copy);
+  puts(rest);
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle split.c -- -Iinclude
+split.c:22:3: error: cannot free 'copy' because it is borrowed
+   22 |   free(copy);
+      |   ^
+split.c:21:9: note: borrow of '*copy' created here
+   21 |   field(copy, &rest);
+      |         ^
+split.c:23:8: note: borrow later used here
+   23 |   puts(rest);
+      |        ^
+1 error generated.
+Error while processing split.c.
+</pre>
+
+<h2>SUCCESS AND FAILURE</h2>
+<p>Many C functions do something only when they succeed: take ownership
+of an argument, fill an out-parameter. Two annotations say so:</p>
+<dl class=terms>
+<dt><code>ok_if(K)</code>, <code>ok_unless(K)</code></dt>
+<dd>In front of the function: it succeeds when it returns <code>K</code>
+(or anything but <code>K</code>). A function returning a pointer succeeds
+when the pointer isn&rsquo;t NULL, without saying so; a
+<code>bool</code> result succeeds when it is true.</dd>
+<dt><code>on_ok</code>, <code>on_err</code></dt>
+<dd>After a parameter&rsquo;s other annotations: what the parameter says
+(taken, filled, freed) happens only when the call succeeds, or only when
+it fails. Otherwise the argument is as it was.</dd>
+</dl>
+<p>The caller then has both outcomes until it tests the result:
+<code>if (f(...))</code>, <code>if (f(...) != 0)</code>, a status saved
+in a local and tested later, a <code>switch</code>. Until the test, the
+argument is &ldquo;taken on one outcome only&rdquo;, so it can be neither
+used nor dropped:</p>
+<figure><figcaption>add.c</figcaption>
+<pre>
+#include <stdlib.h>
+#include <string.h>
+#include "lendle.h"
+
+struct names;
+
+/* Returns 0 and keeps s, or returns -1 and leaves s with the caller. */
+ok_if(0) int names_add(struct names *n, char *own on_ok s);
+
+int add_copy(struct names *n, const char *name)
+{
+  char *s = strdup(name);
+  if (!s)
+    return -1;
+  if (names_add(n, s) != 0) {
+    free(s);
+    return -1;
+  }
+  return 0;
+}
+
+void add_carelessly(struct names *n, const char *name)
+{
+  char *s = strdup(name);
+  if (s)
+    names_add(n, s);
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle add.c -- -Iinclude
+add.c:27:1: error: 's' may leak: owned pointer is freed or moved on some paths but not others
+   27 | }
+      | ^
+add.c:24:9: note: 's' declared here
+   24 |   char *s = strdup(name);
+      |         ^
+1 error generated.
+Error while processing add.c.
+</pre>
+<p><code>add_copy</code> passes: it frees <code>s</code> on exactly the
+path where <code>names_add</code> didn&rsquo;t take it. Inside the
+function, each <code>return</code> counts as success or failure, and only
+that outcome&rsquo;s promises are checked there:</p>
+<figure><figcaption>read_name.c</figcaption>
+<pre>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "lendle.h"
+
+/* On success, *out is a new string the caller must free. */
+ok_if(0) int read_name(FILE *f, char *own *uninit on_ok out)
+{
+  char line[64];
+  if (!fgets(line, sizeof line, f))
+    return -1;
+  line[strcspn(line, "\n")] = '\0';
+  *out = strdup(line);
+  return *out ? 0 : -1;
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle read_name.c -- -Iinclude
+read_name.c:14:3: error: '*out' holds an owned pointer on a return that fails, but the caller doesn't take it then: free it or set it to NULL
+   14 |   return *out ? 0 : -1;
+      |   ^
+read_name.c:14:3: note: this return may succeed or fail: return a constant, or test the status first
+1 error generated.
+Error while processing read_name.c.
+</pre>
+<p>Written as <code>if (!*out) return -1; return 0;</code>, each return
+is one outcome and the function passes. A caller that ignores the status
+must start the out-variable at NULL, since on failure it is left as it was
+or NULL, never filled.</p>
+
+<h2>ALLOCATORS</h2>
+<p>A project&rsquo;s own allocation functions look, to the defaults, like
+any other function. One that takes <code>__FILE__</code> for debugging
+seems to return a borrow of that string:</p>
+<figure><figcaption>dbg.c</figcaption>
+<pre>
+#include <stdio.h>
+#include <stdlib.h>
+#include "lendle.h"
+
+void *dbg_malloc(size_t n, const char *file, int line);
+void dbg_free(void *p, const char *file, int line);
+
+#define MALLOC(n) dbg_malloc(n, __FILE__, __LINE__)
+#define FREE(p) dbg_free(p, __FILE__, __LINE__)
+
+void work(void)
+{
+  char *buf = MALLOC(64);
+  if (!buf)
+    return;
+  snprintf(buf, 64, "hi");
+  FREE(buf);
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle dbg.c -- -Iinclude
+dbg.c:16:12: error: cannot borrow 'buf' as mutable: it is a shared reference
+   16 |   snprintf(buf, 64, "hi");
+      |            ^
+dbg.c:17:3: error: cannot borrow 'buf' as mutable: it is a shared reference
+   17 |   FREE(buf);
+      |   ^
+2 errors generated.
+Error while processing dbg.c.
+</pre>
+<p>Say what they are instead, in front of each declaration, and they get
+the C library&rsquo;s rules; their other parameters are only lent for the
+call:</p>
+<dl class=terms>
+<dt><code>alloc_like</code></dt>
+<dd>Returns new owned memory, like <code>malloc</code>.</dd>
+<dt><code>zalloc_like</code></dt>
+<dd>&hellip;zeroed, like <code>calloc</code>, so its owned fields start
+NULL.</dd>
+<dt><code>realloc_like</code></dt>
+<dd>Like <code>realloc</code>: takes its first owned (or pointer)
+parameter when the result isn&rsquo;t NULL, and leaves it with the caller
+when it is.</dd>
+<dt><code>dealloc_like</code></dt>
+<dd>Like <code>free</code>: frees its first owned (or pointer)
+parameter.</dd>
+</dl>
+<p>With <code>alloc_like void *dbg_malloc(...)</code> and
+<code>dealloc_like void dbg_free(...)</code>, <code>dbg.c</code> passes,
+and a second <code>FREE(buf)</code> is reported as a double free.</p>
+
+<h2>ARENAS</h2>
+<p>An arena hands out memory that is all released at once. Lendle calls
+the span between taking a mark and releasing it a <em>region</em>, and
+three annotations describe an arena&rsquo;s API:</p>
+<dl class=terms>
+<dt><code>region_mark</code></dt>
+<dd>On a function: calling it opens a region, and the integer it returns
+names it.</dd>
+<dt><code>region_release</code></dt>
+<dd>On a function taking that integer: calling it closes the region, and
+every region opened after it.</dd>
+<dt><code>ref(region)</code>, <code>mut(region)</code></dt>
+<dd>On a result: memory from the innermost open region. On the arena
+parameter: the arena memory is allocated from.</dd>
+</dl>
+<figure><figcaption>arena.h</figcaption>
+<pre>
+#include <stddef.h>
+#include "lendle.h"
+
+struct arena {
+  char *own mem;
+  size_t cap, used;
+};
+
+/* Opens a region: everything allocated from now on belongs to it. */
+region_mark size_t arena_mark(const struct arena *a);
+/* Closes the region mark opened, and any opened after it. */
+region_release void arena_release(const struct arena *a, size_t mark);
+
+/* Memory from the innermost open region. */
+char *mut(region) arena_strdup(const struct arena *ref(region) a, const char *s);
+</pre></figure>
+<p>Releasing a region while something still points into it is a use after
+free, and the regions open must be the same on every path that meets:</p>
+<figure><figcaption>lines.c</figcaption>
+<pre>
+#include <stdio.h>
+#include <string.h>
+#include "arena.h"
+
+void print_lines(const struct arena *a, FILE *f)
+{
+  char line[256];
+  const char *first = NULL;
+  while (fgets(line, sizeof line, f)) {
+    size_t m = arena_mark(a);
+    char *copy = arena_strdup(a, line);
+    if (!first)
+      first = copy;
+    if (copy[0] == '#')
+      continue;
+    fputs(copy, stdout);
+    arena_release(a, m);
+  }
+  if (first)
+    fputs(first, stdout);
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle lines.c -- -Iinclude
+lines.c:17:5: error: region released while 'first' still points into it
+   17 |     arena_release(a, m);
+      |     ^
+lines.c:11:18: note: allocated from the region here
+   11 |     char *copy = arena_strdup(a, line);
+      |                  ^
+lines.c:12:10: note: borrow later used here
+   12 |     if (!first)
+      |          ^
+lines.c:15:7: error: open regions differ between the paths that meet here
+   15 |       continue;
+      |       ^
+lines.c:10:16: note: this region is open on one path but not the other
+   10 |     size_t m = arena_mark(a);
+      |                ^
+2 errors generated.
+Error while processing lines.c.
+</pre>
+<p>The <code>continue</code> skips the release, so the next turn of the
+loop would start with the region still open. No region may be open when
+the function returns. Memory from a region can be stored in a
+<code>ref(region)</code> struct field or variable, but a pointer to a
+local can&rsquo;t, since the local may be gone before the region is
+released.</p>
+<p>Inside the arena itself, bumping <code>used</code> through a
+<code>const struct arena *</code> is a write through a shared borrow, so
+the few lines that do it go in an <code>unsafe</code> block.</p>
+
+<h2>UNSAFE</h2>
+<p>Everything is checked unless you say otherwise. <code>unsafe</code>
+says otherwise, at three sizes:</p>
+<dl class=terms>
+<dt><code>unsafe { ... }</code></dt>
+<dd>A block: no errors are reported inside it, but what it does (moves,
+frees, borrows) still counts afterwards.</dd>
+<dt><code>unsafe T f(...) { ... }</code></dt>
+<dd>A function: its body isn&rsquo;t checked, and its declaration is
+trusted as written. Its callers are still checked against that
+declaration.</dd>
+<dt><code>#pragma lendle unsafe(file)</code></dt>
+<dd>A file or header: not checked, and its declarations trusted, the way
+a system header&rsquo;s are.</dd>
+</dl>
+<p>A trusted declaration with plain pointers is read the way the C library
+is: a call borrows its pointer arguments for the duration of the call,
+and a pointer it returns may point into any of them. A header for code
+the checker can&rsquo;t describe, such as a doubly linked list where every
+node is pointed to twice, can be trusted whole, and code that uses it is
+still checked:</p>
+<figure><figcaption>dlist.h</figcaption>
+<pre>
+/* A doubly linked list: every node is pointed to twice, which
+   ownership can't describe, so this header is trusted as written. */
+#pragma lendle unsafe(file)
+#include <stddef.h>
+
+struct node {
+  struct node *prev, *next;
+  int value;
+};
+struct list { struct node *head, *tail; };
+
+int list_push(struct list *l, int value);
+void list_clear(struct list *l);
+</pre></figure>
+<figure><figcaption>uselist.c</figcaption>
+<pre>
+#include <stdio.h>
+#include "dlist.h"
+
+int sum(const struct list *l)
+{
+  int total = 0;
+  for (const struct node *n = l->head; n; n = n->next)
+    total += n->value;
+  return total;
+}
+
+void demo(void)
+{
+  struct list l = {0};
+  list_push(&l, 1);
+  list_push(&l, 2);
+  printf("%d\n", sum(&l));
+  list_clear(&l);
+}
+</pre></figure>
+<pre class="terminal pass">
+$ lendle uselist.c
+</pre>
+<p>In a normal build the <code>unsafe</code> macro is empty. The pragma
+is unknown to other compilers, which ignore it; with <code>-Wall</code>
+they warn unless given <code>-Wno-unknown-pragmas</code>.</p>
+<p>Use it for what the rules can&rsquo;t express: allocator internals,
+intrusive and doubly linked structures, memory whose ownership is decided
+at run time. Keep it small, and give the trusted code a declaration that
+says what it does, so its callers are checked.</p>
+
+<h2>UNTRACKED ERRORS</h2>
+<p>When <code>lendle</code> can&rsquo;t tell which owner some code frees,
+moves or overwrites, it doesn&rsquo;t skip the check: it reports an error
+with a tag in brackets. The code may be correct; the error says it
+can&rsquo;t be checked as written.</p>
+<figure><figcaption>table.c</figcaption>
+<pre>
+#include <stdlib.h>
+#include <string.h>
+#include "lendle.h"
+
+struct entry { char *own value; };
+struct table;
+
+lifetimes(t)
+struct entry *mut(t) lookup(struct table *mut(t) tab, const char *key);
+
+void forget(struct table *t, const char *key)
+{
+  free(lookup(t, key)->value);
+}
+
+void forget_ok(struct table *t, const char *key)
+{
+  struct entry *e = lookup(t, key);
+  free(e->value);
+  e->value = NULL;
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle table.c -- -Iinclude
+table.c:13:8: error: lendle can't track the owned pointer read through a call's result, so it can't free it: name the owner as a plain place (x, x.f, p->f, *p, a[i]) or use unsafe [untracked-place]
+   13 |   free(lookup(t, key)->value);
+      |        ^
+1 error generated.
+Error while processing table.c.
+</pre>
+<p>The fix is almost always to give the thing a name, as
+<code>forget_ok</code> does. The tags:</p>
+<dl class=terms>
+<dt>[untracked-place]</dt>
+<dd>An owner freed, moved or assigned through storage a call returned,
+through one of two places (<code>(c ? a : b)-&gt;s</code>), or read with
+<code>va_arg</code>. Name the owner as a plain variable or field.</dd>
+<dt>[untracked-effect]</dt>
+<dd>An init, destructor or reset applied to what such an expression
+points to; an owner passed in the <code>...</code> of a function that
+isn&rsquo;t known only to read it; an <code>__atomic</code> builtin on a
+pointer. Pass a named place, or the owner as a named parameter.</dd>
+<dt>[untracked-fnptr]</dt>
+<dd>A function pointer whose function can&rsquo;t be told, such as one
+made from a <code>void *</code> or from a function pointer of another
+type. Convert the function by name.</dd>
+<dt>[untracked-type]</dt>
+<dd>A pointer type spelled in a way the front end can&rsquo;t read. Write
+the type out.</dd>
+<dt>[annotation-arg]</dt>
+<dd>An <code>ok_if</code> or <code>ok_unless</code> argument that
+isn&rsquo;t an integer constant or NULL.</dd>
+<dt>[repointed-param]</dt>
+<dd>A parameter with a duty at return (<code>uninit</code>,
+<code>drop</code>, <code>clear</code>, an out-parameter) that the body
+reassigns, steps or indexes. Copy it to another variable first.</dd>
+<dt>[nesting-depth]</dt>
+<dd>Owned fields nested more than 64 structs deep by value. Hold the inner
+struct by pointer.</dd>
+</dl>
+<p>If none of that fits, the code belongs in
+<a href="#unsafe"><code>unsafe</code></a>.</p>
+
+<h2>ADOPTING</h2>
+<p>Since checking is on by default, the first run on an existing project
+can print a lot. A good order:</p>
+<ol class=steps>
+<li><b>Start with headers.</b> Callers are checked against declarations,
+so annotating a library&rsquo;s header (which structs own their fields,
+which functions return memory to free, which take ownership) fixes errors
+in every file that includes it.</li>
+<li><b>Trust what you can&rsquo;t do yet.</b> Put <code>#pragma lendle
+unsafe(file)</code> in the files you aren&rsquo;t ready for, and remove it
+one file at a time.</li>
+<li><b>Work through the errors</b> file by file. Most first errors are a
+few kinds, below.</li>
+</ol>
+<figure><figcaption>first.c</figcaption>
+<pre>
+#include <stdlib.h>
+#include <string.h>
+
+char *join(const char *a, const char *b)
+{
+  char *s = malloc(strlen(a) + strlen(b) + 1);
+  if (s) {
+    strcpy(s, a);
+    strcat(s, b);
+  }
+  return s;
+}
+
+char *copy_of(const char *s)
+{
+  return strdup(s);
+}
+
+void lowercase(char *s)
+{
+  char *p = strdup(s);
+  for (; *p; p++)
+    if (*p >= 'A' && *p <= 'Z')
+      *p += 32;
+  free(p);
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle first.c
+first.c:4:7: error: cannot infer which parameter the pointer returned by 'join' borrows from: it has several; annotate the return type (own, or ref(a)/mut(a) with lifetimes(a)) or mark the function unsafe
+    4 | char *join(const char *a, const char *b)
+      |       ^
+first.c:16:3: error: 'copy_of' returns owned memory, but its return type has no 'own' (an unannotated pointer result is a borrow of its pointer parameter); write 'own' after the '*'
+   16 |   return strdup(s);
+      |   ^
+first.c:22:14: error: cannot advance owned pointer 'p': free() needs the pointer the allocation returned; advance a borrow of it instead (char *q = p;)
+   22 |   for (; *p; p++)
+      |              ^
+3 errors generated.
+Error while processing first.c.
+</pre>
+<dl class="terms words">
+<dt>Functions that return new memory</dt>
+<dd>Write <code>own</code> after the <code>*</code> of the result:
+<code>char *own join(...)</code>. That is the most common annotation by
+far.</dd>
+<dt>Pointer fields</dt>
+<dd>&ldquo;pointer 'next' needs an ownership annotation&rdquo;: decide
+whether the struct owns it (<code>own</code>) or borrows it (a
+<a href="#lifetimes-pointers-in-structs">lifetime</a>).</dd>
+<dt>Parameters that only read</dt>
+<dd>A <code>T *</code> parameter is an exclusive borrow even if the
+function only reads through it, so a caller can&rsquo;t hold another
+pointer into the same data across the call. Add <code>const</code>; it was
+true anyway.</dd>
+<dt>Owners stepped or replaced</dt>
+<dd>Step a borrow instead of the owner, and use a temporary for
+<code>realloc</code>.</dd>
+<dt>Out-parameters</dt>
+<dd>A <code>T **</code> that receives an allocation becomes <code>T *own
+*</code>.</dd>
+</dl>
+<p>Here is the parameter case. <code>count_spaces</code> takes
+<code>char *</code>, so the call needs <code>copy</code> exclusively while
+<code>dot</code> still points into it:</p>
+<figure><figcaption>report.c</figcaption>
+<pre>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+size_t count_spaces(char *s);
+
+void report(const char *text)
+{
+  char *copy = strdup(text);
+  if (!copy)
+    return;
+  const char *dot = strchr(copy, '.');
+  size_t n = count_spaces(copy);
+  printf("%zu spaces, then %s\n", n, dot ? dot : "");
+  free(copy);
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle report.c
+report.c:13:27: error: cannot borrow '*copy' as mutable because it is also borrowed as shared
+   13 |   size_t n = count_spaces(copy);
+      |                           ^
+report.c:12:28: note: borrow of '*copy' created here
+   12 |   const char *dot = strchr(copy, '.');
+      |                            ^
+report.c:14:38: note: borrow later used here
+   14 |   printf("%zu spaces, then %s\n", n, dot ? dot : "");
+      |                                      ^
+1 error generated.
+Error while processing report.c.
+</pre>
+<p>With <code>size_t count_spaces(const char *s)</code> both borrows are
+shared, and it passes.</p>
+<p><code>unsafe</code> is right for code that is correct for reasons the
+rules can&rsquo;t see: an allocator&rsquo;s internals, a structure with
+back pointers, a pointer that owns its memory only sometimes. It is the
+wrong answer to an error you haven&rsquo;t understood yet: those are
+usually a missing <code>own</code> or <code>const</code>.</p>
+
+<h2>LIMITATIONS</h2>
+<p>Lendle is a prototype. What it does not do, plainly:</p>
+<h3>Refused, with a way around</h3>
+<ul>
+<li><b>Elements of an array are one place.</b> <code>&amp;v[0]</code> and
+<code>&amp;v[n - 1]</code> are two borrows of the same thing, so two
+writable pointers into one array at once are refused. Index the array
+directly instead of holding pointers to its elements.</li>
+<li><b>A struct together with a pointer into it.</b> <code>f(c,
+c-&gt;name)</code>, where <code>f</code> takes <code>c</code> as a
+<code>T *</code>, lends <code>c</code> exclusively and a part of it at
+the same time, and is refused. Make the parameter <code>const</code> if
+<code>f</code> only reads, or pass the fields it needs.</li>
+<li><b>Structures with more than one pointer to a node</b> (doubly linked
+lists, intrusive lists, parent pointers) can&rsquo;t be described: there
+is no annotation for a pointer that neither owns nor borrows. Put them
+behind an <code>unsafe</code> header.</li>
+<li><b>Ownership decided at run time</b> (a flag that says whether to
+free) can&rsquo;t be said; an annotation means always or never.</li>
+<li><b>Writing through a const pointer</b> on purpose, as an arena or a
+cache does, needs <code>unsafe</code>.</li>
+<li><b>Two named lifetimes are unrelated:</b> you can&rsquo;t say that one
+lives at least as long as another.</li>
+</ul>
+<h3>Not checked</h3>
+<ul>
+<li><b>Globals</b> aren&rsquo;t tracked, except that
+<code>static T *own g</code> is moved in and out, and a store into a
+<code>ref(static)</code> or <code>ref(region)</code> global is checked. A
+use after free of a global isn&rsquo;t caught.</li>
+<li><b>An array of several owners</b> (<code>char *own names[8]</code>, or
+a heap block of them) has no ownership state per element: a mistake with
+one element goes unseen.</li>
+<li><b>One pointer level.</b> Ownership is tracked for the outermost
+pointer of each place; in <code>char *own *own</code> the elements are
+one summary.</li>
+<li><b>Laundered pointers:</b> a pointer converted to an integer, or
+copied with <code>memcpy</code>, loses its owner or borrow.</li>
+<li>A pointer to a compound literal kept past the literal&rsquo;s block
+isn&rsquo;t caught (returning one is).</li>
+<li>A status is followed through local variables, <code>?:</code>,
+<code>&amp;&amp;</code> and <code>||</code>, but not through a struct
+field or another function that returns it.</li>
+<li>Callees are trusted to keep their declarations&rsquo; promises; a
+trusted callee is assumed not to keep the pointers it is given.</li>
+<li>Unions, <code>setjmp</code>/<code>longjmp</code>, threads and C++
+aren&rsquo;t supported.</li>
+</ul>
+<h3>Other things to know</h3>
+<ul>
+<li>A shared header is checked again for each file that includes it, so
+<code>lendle a.c b.c</code> reports an error in it twice.</li>
+<li>A &ldquo;may leak&rdquo; where paths join is reported at the end of
+the scope, not on the path that forgot.</li>
+<li>After an error the analysis carries on as if the operation happened,
+so one mistake can occasionally cause a second, related error.</li>
+<li>A function too large or tangled to settle within the analysis&rsquo;s
+iteration limit gets &ldquo;lendle gave up on 'f'&rdquo; rather than a
+partial check.</li>
+</ul>

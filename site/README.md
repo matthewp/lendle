@@ -1,25 +1,41 @@
 # The Lendle site
 
-A small project page for Lendle, written as a [cgull](https://cgull.org)
+A small project site for Lendle, written as a [cgull](https://cgull.org)
 program (Cloudflare Workers in C). The text is HTML in `src/pages/`,
 compiled in with C23's `#embed`; `src/main.c` lays it out, `src/render.c`
 turns `<h2>` headings into man-page sections, and `src/highlight.c`
 highlights C and lendle's diagnostics on the server. No JavaScript.
 
-- `/` is the project page, `/lendle.1` the manual page.
+- `/` is the project page, `/guide` the user's guide, `/lendle.1` the
+  manual page.
+- Page conventions (in `src/site.h`): `<h2>` starts a section, `<h3>` a
+  subsection (id `section-title`), `<ol class=toc></ol>` becomes a list of
+  the sections after it, `<figure><figcaption>name.c</figcaption><pre>`
+  is a listing, and `<pre class=terminal>` a shell session (`class="terminal
+  pass"` for a run that prints nothing).
 - `public/` holds the stylesheet, the IBM Plex fonts (OFL,
   `public/fonts/LICENSE-IBM-Plex.txt`) and `_headers`. Bump
   `STYLE_VERSION` in `src/main.c` when `public/site.css` changes.
-- The examples on the page are real lendle output. If a diagnostic's
-  wording changes, rerun them and paste the new output (directory prefixes
-  stripped).
+- What the site says is for users: how to use lendle and what it does.
+  Development history, test counts and trial results belong in the repo,
+  not here. Rust is mentioned only in the home page's pitch; the guide
+  explains every idea in C terms.
+
+## The examples are real
+
+Every listing is a whole file, and the output under it is what lendle
+prints. `npm run examples` (after `make` in the repo) writes each listing
+to a scratch directory, runs every `$ lendle file.c ...` block shown, and
+reports any difference. When a diagnostic's wording changes, rerun it and
+paste the new output.
 
 ```sh
 npm install
-npx cgull run -i /lendle.1   # one request, no server
+npx cgull run -i /guide      # one request, no server
 npm run dev                  # cf dev, rebuilds on change
 npm run build                # then: npm run preview (127.0.0.1:8430)
 npm run check                # lendle on the site's own C (after make)
+npm run examples             # the page examples against lendle (after make)
 ```
 
 It isn't deployed. On homelab2 it runs from the main checkout as the user

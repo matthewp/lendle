@@ -22,10 +22,29 @@ static void slug(cg_res *res, const char *s, size_t n) {
 	cg_write(res, out, len);
 }
 
+// The contents list: a link to every <h2> section from here on.
+static void contents(cg_res *res, const char *s) {
+	cg_puts(res, "<ol class=toc>");
+	while ((s = strstr(s, "<h2>"))) {
+		const char *title = s + 4;
+		const char *end = strstr(title, "</h2>");
+		if (!end) break;
+		size_t n = (size_t)(end - title);
+		cg_puts(res, "<li><a href=\"#");
+		slug(res, title, n);
+		cg_printf(res, "\">%.*s</a>", (int)n, title);
+		s = end + 5;
+	}
+	cg_puts(res, "</ol>");
+}
+
 void render_text(cg_res *res, const char *html) {
 	bool open = false, in_dt = false;
 	const char *run = html;
 	const char *s = html;
+	// The current section's title, so a subsection's id can start with it.
+	const char *section = "";
+	size_t section_len = 0;
 #define FLUSH() (cg_write(res, run, (size_t)(s - run)))
 
 	while (*s) {
@@ -59,11 +78,33 @@ void render_text(cg_res *res, const char *html) {
 			highlight_c(res, code, (size_t)(end - code));
 			cg_puts(res, "</code>");
 			s = run = end + 7;
+		} else if (starts(s, "<ol class=toc></ol>")) {
+			FLUSH();
+			contents(res, s);
+			s = run = s + strlen("<ol class=toc></ol>");
+		} else if (starts(s, "<h3>")) {
+			const char *title = s + 4;
+			const char *end = strstr(title, "</h3>");
+			if (!end) break;
+			size_t n = (size_t)(end - title);
+			FLUSH();
+			cg_puts(res, "<h3 id=\"");
+			slug(res, section, section_len);
+			cg_puts(res, "-");
+			slug(res, title, n);
+			cg_puts(res, "\"><a href=\"#");
+			slug(res, section, section_len);
+			cg_puts(res, "-");
+			slug(res, title, n);
+			cg_printf(res, "\">%.*s</a></h3>", (int)n, title);
+			s = run = end + 5;
 		} else if (starts(s, "<h2>")) {
 			const char *title = s + 4;
 			const char *end = strstr(title, "</h2>");
 			if (!end) break;
 			size_t n = (size_t)(end - title);
+			section = title;
+			section_len = n;
 			FLUSH();
 			if (open) cg_puts(res, "</div></section>\n");
 			cg_puts(res, "<section id=\"");

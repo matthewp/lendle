@@ -1,6 +1,7 @@
-// The Lendle site, served by cgull. Two pages: the project page at / and
-// the manual page at /lendle.1. Their text is HTML in pages/, built in
-// with C23's #embed; this file wraps it in the layout.
+// The Lendle site, served by cgull. Three pages: the project page at /,
+// the guide at /guide and the manual page at /lendle.1. Their text is
+// HTML in pages/, built in with C23's #embed; this file wraps it in the
+// layout.
 
 #include <string.h>
 
@@ -9,12 +10,15 @@
 static const char text_home[] = {
 #embed "pages/home.html"
 	, 0};
+static const char text_guide[] = {
+#embed "pages/guide.html"
+	, 0};
 static const char text_man[] = {
 #embed "pages/lendle.1.html"
 	, 0};
 
 // Bump when public/site.css changes, so browsers fetch the new one.
-#define STYLE_VERSION "1"
+#define STYLE_VERSION "2"
 
 // What the running head and foot say about the version: there are no
 // releases yet.
@@ -22,11 +26,12 @@ static const char text_man[] = {
 #define DATE "December 2026"
 
 #define DESCRIPTION                                                          \
-	"Lendle is a borrow checker for C: Rust-style ownership and borrowing, " \
-	"checked in plain C, with annotations that vanish in a normal build."
+	"Lendle is a borrow checker for C. It finds use after free, double "  \
+	"frees, leaks and dangling pointers before the program runs, with "    \
+	"annotations that vanish in a normal build."
 
 // head: the man-page running head, left, middle and right. current: which
-// page this is in the nav ("home", "man", or "").
+// page this is in the nav ("home", "guide", "man", or "").
 static void page_start(cg_res *res, const char *current, const char *title,
                        const char *description, const char *head_l, const char *head_m,
                        const char *head_r) {
@@ -46,15 +51,15 @@ static void page_start(cg_res *res, const char *current, const char *title,
 	          "<header class=running><span>%s</span><span class=mid>%s</span><span>%s</span></header>\n"
 	          "<nav class=top aria-label=Site>"
 	          "<a href=/%s>home</a>"
-	          "<a href=/#example>example</a>"
-	          "<a href=/#testing>testing</a>"
-	          "<a href=/#news>news</a>"
+	          "<a href=/#getting-started>start</a>"
+	          "<a href=/guide%s>guide</a>"
 	          "<a href=/lendle.1%s>lendle(1)</a>"
-	          "<a href=/#source>source</a>"
+	          "<a href=/#status>status</a>"
 	          "</nav>\n"
 	          "<main id=main>\n",
 	          cg_esc(title), cg_esc(description), head_l, head_m, head_r,
 	          strcmp(current, "home") == 0 ? " aria-current=page" : "",
+	          strcmp(current, "guide") == 0 ? " aria-current=page" : "",
 	          strcmp(current, "man") == 0 ? " aria-current=page" : "");
 }
 
@@ -76,6 +81,16 @@ static void home(cg_req *req, cg_res *res) {
 	page_end(res, "LENDLE");
 }
 
+static void guide(cg_req *req, cg_res *res) {
+	page_start(res, "guide", "The Lendle guide: borrow checking for C",
+	           "How to run lendle on C code: ownership, borrowing, lifetimes, "
+	           "and the annotations for init functions, destructors, status "
+	           "codes, allocators and arenas.",
+	           "LENDLE GUIDE", "Using Lendle", "GUIDE");
+	render_text(res, text_guide);
+	page_end(res, "GUIDE");
+}
+
 static void man(cg_req *req, cg_res *res) {
 	page_start(res, "man", "lendle(1): check C for ownership and borrowing errors",
 	           "The manual page for lendle, a borrow checker for C: options, "
@@ -93,8 +108,8 @@ static void not_found(cg_req *req, cg_res *res) {
 	          "<section id=error><h2>ERROR</h2><div class=body>"
 	          "<pre class=terminal><span class=prompt>$</span> <span class=cmd>cat %s</span>\n"
 	          "cat: %s: No such file or directory</pre>\n"
-	          "<p>Try <a href=/>the project page</a> or "
-	          "<a href=/lendle.1>the manual</a>.</p></div></section>\n",
+	          "<p>Try <a href=/>the project page</a>, <a href=/guide>the "
+	          "guide</a> or <a href=/lendle.1>the manual</a>.</p></div></section>\n",
 	          path, path);
 	page_end(res, "404");
 }
@@ -119,6 +134,7 @@ static void to_man(cg_req *req, cg_res *res) {
 int main(void) {
 	cg_use(tidy);
 	cg_get("/", home);
+	cg_get("/guide", guide);
 	cg_get("/lendle.1", man);
 	cg_get("/man", to_man);
 	cg_not_found(not_found);

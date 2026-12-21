@@ -5,12 +5,16 @@
 <p class=synopsis><b>lendle</b> <span>[<b>--debug</b>]</span> <span>[<b>--profile</b>]</span> <span>[<b>--dump-ir</b>]</span> <span><i>file.c</i>&nbsp;...</span> <span>[<b>--</b>&nbsp;<i>compiler&nbsp;flags</i>]</span></p>
 
 <h2>DESCRIPTION</h2>
-<p><code>lendle</code> checks each <i>file</i> against Rust-style ownership
-and borrowing rules and reports what breaks them, in Clang&rsquo;s format,
-with notes pointing at the borrow or move involved. Flags after
-<code>--</code> go to the compiler (<code>-Iinclude</code>,
-<code>-DFOO</code>).</p>
-<p>Each file is parsed as C23, with <code>-std=c23 -D__LENDLE__</code>.
+<p><code>lendle</code> checks each <i>file</i> for ownership and borrowing
+errors: use after free, double free, leaks, pointers that outlive what
+they point to, and memory changed or freed while another pointer still
+uses it. Every pointer is either an <i>owner</i>, which must free its
+memory or hand it on, or a <i>borrow</i> of memory someone else owns.
+Errors are printed in Clang&rsquo;s format, with notes pointing at the
+borrow, move or free involved. Flags after <code>--</code> go to the
+compiler (<code>-Iinclude</code>, <code>-DFOO</code>).</p>
+<p>Each file is parsed as C23, with <code>-std=c23 -D__LENDLE__</code>
+added by <code>lendle</code>.
 Every file named is checked, and so is every header it includes that
 isn&rsquo;t a system header. System headers are trusted, not checked. A
 file that doesn&rsquo;t compile gets only its compile errors. Every error
@@ -45,8 +49,8 @@ at once.</dd>
 <dd>An exclusive borrow with lifetime <code>a</code>: no other access
 while it&rsquo;s alive.</dd>
 <dt><code>ref(_)</code>, <code>ref(static)</code></dt>
-<dd>An elided lifetime; one that lives forever (string literals,
-globals).</dd>
+<dd>An unnamed lifetime, valid for the call only; one that lives forever
+(string literals, globals).</dd>
 <dt><code>lifetimes(a, b)</code></dt>
 <dd>Before a function: the lifetime names it uses. Between
 <code>struct</code> and the tag: the struct&rsquo;s lifetime parameters.
@@ -60,6 +64,9 @@ afterwards the caller&rsquo;s fields are moved out (a destructor).</dd>
 <dt><code>T *clear p</code></dt>
 <dd>The function frees every owned field and leaves it NULL, so the
 struct stays valid and empty (a reset).</dd>
+<dt><code>T *own *out</code></dt>
+<dd>An owned out-parameter: <code>*out</code> holds an owner or NULL
+before the call and after it.</dd>
 <dt><code>T *own *uninit out</code></dt>
 <dd>An out-only owned out-parameter: set on every path, never read.</dd>
 <dt><code>const T *ref(a) *out</code></dt>
@@ -96,58 +103,130 @@ file.</dd>
 <dt><code>T *</code> parameter</dt>
 <dd><code>mut(_)</code>, a mutable borrow.</dd>
 <dt>returned pointer</dt>
-<dd>A borrow of the one pointer parameter. With none or several, an
-error asks for an annotation.</dd>
+<dd>A borrow of the one pointer parameter: shared if it points to
+<code>const</code>. With none or several, an error asks for an
+annotation.</dd>
+<dt><code>T **</code> parameter</dt>
+<dd>The pointer it points to has an unnamed lifetime of its own.</dd>
 <dt><code>malloc</code>&rsquo;s result</dt>
 <dd><code>own</code>, and likewise <code>calloc</code>,
 <code>realloc</code>, <code>strdup</code> and the rest.</dd>
 <dt>local</dt>
 <dd>Inferred: <code>own</code> if a call returning <code>own</code> is
-stored in it, otherwise a borrow of what it is given.</dd>
+stored in it, otherwise a borrow of what it is given, shared unless it is
+written through, passed to a <code>T *</code> parameter, stored or
+returned.</dd>
+<dt>struct with lifetimes</dt>
+<dd>In a signature or a local, unnamed lifetimes; in a field, an error
+asking for <code>LT(name, a)</code>.</dd>
 <dt>struct field</dt>
 <dd>Needs <code>own</code>, <code>ref(a)</code> or <code>mut(a)</code>;
 an error otherwise.</dd>
 <dt>global</dt>
 <dd>Not tracked, unless it is declared <code>own</code>.</dd>
+<dt><code>main</code>&rsquo;s parameters</dt>
+<dd>Plain pointers, borrowed from no one.</dd>
+<dt>system headers, <code>unsafe</code> declarations</dt>
+<dd>Trusted: a call borrows its pointer arguments for the call, and a
+returned pointer may borrow from all of them. The C library&rsquo;s
+allocation, string and stdio functions have built-in rules.</dd>
 </dl>
 
 <h2>DIAGNOSTICS</h2>
-<p>What <code>lendle</code> can&rsquo;t name, it refuses rather than
-skips, with a tag: <code>[untracked-place]</code>,
-<code>[untracked-effect]</code>, <code>[untracked-type]</code>,
-<code>[untracked-fnptr]</code>, <code>[annotation-arg]</code>,
-<code>[repointed-param]</code>, <code>[nesting-depth]</code>. Rewriting
-the code as a plain place, or <code>unsafe</code>, is the way out.</p>
+<p>Each error is one line, <i>file</i>:<i>line</i>:<i>column</i>:
+<code>error:</code> <i>message</i>, followed by notes with their own
+locations: where the borrow was created, where it is used later, where
+the value was moved, freed or declared. Compile errors and warnings from
+Clang are printed as usual.</p>
+<p>What <code>lendle</code> can&rsquo;t follow, it refuses rather than
+skips, with a tag at the end of the message:</p>
+<dl class=terms>
+<dt>[untracked-place]</dt>
+<dd>An owner freed, moved or assigned through storage a call returned,
+through one of two places, or read with <code>va_arg</code>.</dd>
+<dt>[untracked-effect]</dt>
+<dd>An <code>uninit</code>, <code>drop</code> or <code>clear</code>
+effect on such a place; an owner passed in the <code>...</code> of a
+function not known only to lend it; an <code>__atomic</code> builtin on a
+pointer.</dd>
+<dt>[untracked-fnptr]</dt>
+<dd>A function pointer whose function can&rsquo;t be told.</dd>
+<dt>[untracked-type]</dt>
+<dd>A pointer type spelled in a way <code>lendle</code> can&rsquo;t
+read.</dd>
+<dt>[annotation-arg]</dt>
+<dd>An <code>ok_if</code> or <code>ok_unless</code> argument that
+isn&rsquo;t an integer constant or NULL.</dd>
+<dt>[repointed-param]</dt>
+<dd>A parameter with a duty at return (<code>uninit</code>,
+<code>drop</code>, <code>clear</code>, an out-parameter) that the body
+reassigns, steps or indexes.</dd>
+<dt>[nesting-depth]</dt>
+<dd>Owned fields nested more than 64 structs deep by value.</dd>
+</dl>
+<p>Naming the owner as a plain variable or field is usually the way out;
+otherwise, <code>unsafe</code>. A function the analysis can&rsquo;t
+settle gets &ldquo;lendle gave up on '<i>f</i>'&rdquo;.</p>
 
 <h2>EXIT STATUS</h2>
 <p>0 if no errors were reported, non-zero otherwise.</p>
 
+<h2>FILES</h2>
+<dl class=terms>
+<dt><code>lendle.h</code></dt>
+<dd>The annotation macros. Empty unless <code>__LENDLE__</code> is
+defined, so annotated code builds with any C compiler, to the same
+machine code.</dd>
+</dl>
+
 <h2>EXAMPLES</h2>
-<p>A demo with one of its bugs switched on:</p>
+<p>Check a program with the flags it is compiled with:</p>
 <pre class=terminal>
-$ lendle demos/tokenize/tokenize.c -- -Iinclude -DBUG_KEEP_TOKEN
-demos/tokenize/tokenize.c:166:5: error: region released while 'first' still points into it
-  166 |     arena_release(a, m); // expect-error(BUG_KEEP_TOKEN): region released while 'first' still points into it
-      |     ^
-demos/tokenize/tokenize.c:137:31: note: allocated from the region here
-  137 |     struct LT(tokens, _) ts = tokenize(a, line);
-      |                               ^
-demos/tokenize/tokenize.c:169:7: note: borrow later used here
-  169 |   if (first)
-      |       ^
+$ lendle src/*.c -- -Iinclude -DNDEBUG
+</pre>
+<p>A borrow still in use when its buffer may be reallocated:</p>
+<figure><figcaption>words.c</figcaption>
+<pre>
+#include <stdio.h>
+#include "lendle.h"
+
+struct buf { char *own data; size_t len, cap; };
+
+const char *last_word(const struct buf *b);
+void append(struct buf *b, const char *s);
+
+void greet(struct buf *b)
+{
+  const char *w = last_word(b);
+  append(b, " world");
+  puts(w);
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle words.c -- -Iinclude
+words.c:12:10: error: cannot borrow '*b' as mutable because it is also borrowed as shared
+   12 |   append(b, " world");
+      |          ^
+words.c:11:29: note: borrow of '*b' created here
+   11 |   const char *w = last_word(b);
+      |                             ^
+words.c:13:8: note: borrow later used here
+   13 |   puts(w);
+      |        ^
 1 error generated.
-Error while processing demos/tokenize/tokenize.c.
+Error while processing words.c.
 </pre>
 
 <h2>BUGS</h2>
-<p>A prototype. Checking is intraprocedural: callees are trusted to keep
-their signatures. Ownership is tracked for the outermost pointer of each
-place, so <code>char *own *own</code> isn&rsquo;t tracked per element.
-<code>a[i]</code> and <code>a[j]</code> are the same place. There are no
-outlives relations between named lifetimes (Rust&rsquo;s
-<code>'a: 'b</code>). The README lists every known hole with a test
-case.</p>
+<p>A prototype. Checking is one function at a time: callees are trusted
+to keep the promises in their declarations. Ownership is tracked for the
+outermost pointer of each place, so <code>char *own *own</code>
+isn&rsquo;t tracked per element, and the elements of an array are one
+place. Globals aren&rsquo;t tracked. Two named lifetimes are unrelated.
+Structures with several pointers to one node need <code>unsafe</code>.
+Unions, <code>setjmp</code> and threads aren&rsquo;t supported. The
+guide lists the rest.</p>
 
 <h2>SEE ALSO</h2>
-<p><a href=/>The Lendle project page</a>, <code>clang(1)</code>,
-<code>clang-tidy(1)</code>.</p>
+<p><a href=/guide>The Lendle guide</a>, <a href=/>the project page</a>,
+<code>clang(1)</code>, <code>clang-tidy(1)</code>.</p>

@@ -158,14 +158,59 @@ h2 a:hover::after { content: " #"; color: var(--muted); }
 .body > :last-child { margin-bottom: 0; }
 
 p { margin: 0 0 1rem; max-width: 38em; hanging-punctuation: first; }
-i { font-style: italic; }
+i, em { font-style: italic; }
+
+/* Subsections: a sans heading inside the body, with a link to itself. */
+h3 {
+	font: 600 1.0625rem/1.4 var(--sans);
+	letter-spacing: -0.005em;
+	margin: 2rem 0 0.6rem;
+	max-width: 38em;
+}
+h3 a { text-decoration: none; }
+h3 a:hover { color: var(--accent); }
+h3 a:hover::after { content: " #"; color: var(--muted); font-weight: 400; }
+.body > h3:first-child { margin-top: 0; }
+
+ul, ol { margin: 0 0 1rem; padding-left: 1.35rem; max-width: 38em; }
+li { margin: 0.3rem 0; padding-left: 0.15rem; }
+li::marker { color: var(--muted); }
+li b { font-weight: 600; }
+
+/* Numbered steps: the number hangs in the margin, set like the headings. */
+ol.steps { list-style: none; padding-left: 0; counter-reset: step; }
+ol.steps > li { counter-increment: step; position: relative; padding-left: 2.1rem; margin: 0 0 0.9rem; }
+ol.steps > li::before {
+	content: counter(step, decimal-leading-zero);
+	position: absolute; left: 0; top: 0.18rem;
+	font: 600 0.75rem/1.6 var(--mono);
+	color: var(--accent);
+}
+ol.steps pre.terminal { margin: 0.55rem 0 0.6rem; }
+
+/* The guide's contents: the section names, numbered, in two columns. */
+ol.toc {
+	list-style: none;
+	padding: 0;
+	margin: 0;
+	counter-reset: toc;
+	columns: 2 15rem;
+	column-gap: 2rem;
+	font: 400 0.8125rem/1.5 var(--mono);
+	letter-spacing: 0.04em;
+	max-width: none;
+}
+ol.toc li { counter-increment: toc; margin: 0 0 0.35rem; padding: 0; break-inside: avoid; }
+ol.toc li::before { content: counter(toc, decimal-leading-zero) "  "; white-space: pre; color: var(--muted); }
+ol.toc a { text-decoration: none; color: var(--ink-2); }
+ol.toc a:hover { color: var(--accent); }
 
 code {
 	font-family: var(--mono);
 	font-size: 0.9em;
 	color: var(--ink);
 }
-p code, dd code, dt code { white-space: nowrap; }
+p code, dd code, dt code, li code { white-space: nowrap; }
 
 /* --- Code blocks -------------------------------------------------------- */
 
@@ -208,6 +253,13 @@ pre.terminal {
 	overflow-wrap: anywhere;
 	overflow-x: visible;
 }
+/* A run that prints nothing: say so, as the shell wouldn't. */
+pre.terminal.pass::after {
+	content: "no errors \00b7  exit status 0";
+	display: block;
+	color: var(--muted);
+	font-style: italic;
+}
 /* A long message wraps under itself, indented, like a hanging paragraph. */
 pre.terminal .ln { display: block; padding-left: 4ch; text-indent: -4ch; }
 
@@ -245,7 +297,7 @@ pre.art { background: none; border: 0; padding: 0.25rem 0; color: var(--ink-2); 
 .caret { color: var(--accent); font-weight: 600; }
 .sum { color: var(--muted); }
 
-/* --- Definition lists: annotations, options, tests ---------------------- */
+/* --- Definition lists: annotations, options, diagnostics ---------------- */
 
 dl.terms { margin: 0.25rem 0 1.1rem; }
 dl.terms dt { font-family: var(--mono); font-size: 0.875rem; font-weight: 600; margin-top: 0.95rem; }
@@ -253,11 +305,10 @@ dl.terms dt:first-child { margin-top: 0; }
 dl.terms dt code { font-size: 1em; font-weight: 600; }
 dl.terms dt .ty, dl.terms dt .kw { font-weight: 600; color: inherit; }
 dl.terms dd { margin: 0.15rem 0 0 1.6rem; max-width: 36em; color: var(--ink-2); }
+/* Terms that are words rather than code. */
+dl.terms.words dt { font: 600 1rem/1.5 var(--sans); }
+dl.terms.words dt code { font-size: 0.875em; }
 
-dl.news { margin: 0; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.6rem 1.25rem; }
-dl.news dt { font: 400 0.8125rem/1.65rem var(--mono); color: var(--muted); font-variant-numeric: tabular-nums; }
-dl.news dd { margin: 0; color: var(--ink-2); max-width: 34em; }
-dl.news dt:first-of-type, dl.news dt:first-of-type + dd { color: var(--ink); }
 
 /* --- Colophon ----------------------------------------------------------- */
 
@@ -278,8 +329,7 @@ dl.news dt:first-of-type, dl.news dt:first-of-type + dd { color: var(--ink); }
 	pre.terminal { padding-left: 0.8rem; }
 	p.synopsis { font-size: 0.875rem; }
 	dl.terms dd { margin-left: 0.9rem; }
-	dl.news { grid-template-columns: minmax(0, 1fr); gap: 0; }
-	dl.news dd { margin-bottom: 0.8rem; }
+	ol.steps > li { padding-left: 1.8rem; }
 }
 
 @media print {

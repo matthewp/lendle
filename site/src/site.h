@@ -1,4 +1,4 @@
-// The Lendle site: two pages of HTML in pages/, built into the program
+// The Lendle site: three pages of HTML in pages/, built into the program
 // with C23's #embed, laid out by main.c and rendered by render.c.
 
 #ifndef SITE_H
@@ -12,6 +12,10 @@
 //   <h2>NAME</h2>   starts a section, man-page style: the heading hangs in
 //                   the left margin, and the section gets an id ("name")
 //                   and a link to itself
+//   <h3>Moving</h3> a subsection, with an id made of both titles
+//                   ("ownership-moving") and a link to itself
+//   <ol class=toc></ol>
+//                   becomes the contents: a link to every <h2> after it
 //   <pre>...</pre>  is escaped and highlighted (highlight.c), so code and
 //                   terminal output are written as they are; <pre
 //                   class=art> is escaped only
