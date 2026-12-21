@@ -819,6 +819,26 @@ def held_cells():
              bad_params="struct pr *x")
 
 
+# a borrow taken through a shared borrow kept in a struct lives as long as
+# that borrow (Rust: &t.pa[i] with pa: &'a [S] is &'a S, whatever t's own
+# lifetime)
+def shared_reborrow_cells():
+    D = ("struct s2 { int x; };\n"
+         "struct lifetimes(a, b) two { struct s2 *ref(a) pa; struct s2 *ref(b) pb; };\n")
+    RT = "struct S { x: i32 }\nstruct Two<'a, 'b> { pa: &'a [S], pb: &'b [S] }"
+    for ctx, (bad, ok, rb, ro) in {
+        "element": ("return &t->pb[i]; //!", "return &t->pa[i];",
+                    "fn f<'a, 'b>(t: &Two<'a, 'b>, i: usize) -> &'a S { &t.pb[i] }",
+                    "fn f<'a, 'b>(t: &Two<'a, 'b>, i: usize) -> &'a S { &t.pa[i] }"),
+        "member": ("return &t->pb[i].x; //!", "return &t->pa[i].x;",
+                   "fn f<'a, 'b>(t: &Two<'a, 'b>, i: usize) -> &'a i32 { &t.pb[i].x }",
+                   "fn f<'a, 'b>(t: &Two<'a, 'b>, i: usize) -> &'a i32 { &t.pa[i].x }"),
+    }.items():
+        ret = "lifetimes(a, b) const struct s2 *ref(a)" if ctx == "element" else "lifetimes(a, b) const int *ref(a)"
+        cell("reborrow_shared", ctx, D, [bad], [ok], "has lifetime 'b' but the signature promises 'a'",
+             ret=ret, bad_params="const struct LT(two, a, b) *t, int i", rust=(RT, rb, ro))
+
+
 # an owner in the `...` of a call: lent to libc and to printf- or
 # scanf-style functions (a format attribute); for any other variadic
 # function, whether it takes it can't be told (fail closed, h67)
@@ -1086,6 +1106,7 @@ def build():
     reach_cells()
     held_cells()
     variadic_cells()
+    shared_reborrow_cells()
     type_spelling_cells()
     value_source_cells()
     fnptr_cells()

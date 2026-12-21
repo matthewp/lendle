@@ -1456,7 +1456,7 @@ lifetimes(r) static const struct LT(sig, r) *ref(r)
     site_sig(const struct LT(fa, r) *F, int32_t site) {
   if ((uint32_t)site == F->self_site)
     return F->self;
-  return F->sigs + F->nodes[F->site_node[site]].sig;
+  return &F->sigs[F->nodes[F->site_node[site]].sig];
 }
 
 lifetimes(r) static bool same_pred(const struct LT(fa, r) *F, int32_t s1, int32_t s2) {
@@ -2592,7 +2592,24 @@ lifetimes(r) static bool through_region_ptr(const struct LT(fa, r) *F, int32_t p
 
 // Loans a borrow of Q also depends on: anything reached through a pointer
 // stored in Q's root variable.
-lifetimes(r) static const struct iset *ref(r) inherited(const struct LT(fa, r) *F,
+// The last shared borrow (a ref pointer) that place Q goes through, past
+// its root (a field or an element holding it), or -1.
+lifetimes(r) static int32_t shared_base(const struct LT(fa, r) *F, int32_t q) {
+  for (int32_t x = q; F->places[x].depth > 1; x = F->places[x].parent) {
+    if (F->places[x].pk != PK_DEREF)
+      continue;
+    int32_t b = F->places[x].parent;
+    struct ann ba = place_ann(F, b);
+    if (ann_borrow(&ba) && ba.kind == LENDLE_PK_REF)
+      return b;
+  }
+  return -1;
+}
+
+lifetimes(r) static const struct iset *ref(r) field_loans(struct LT(fa, r) *F,
+                                                          const struct LT(state, r) *S,
+                                                          int32_t p, const struct ann *a);
+lifetimes(r) static const struct iset *ref(r) inherited(struct LT(fa, r) *F,
                                                         const struct LT(state, r) *S,
                                                         int32_t q) {
   if (!p_has_deref(F, q))
@@ -2603,6 +2620,15 @@ lifetimes(r) static const struct iset *ref(r) inherited(const struct LT(fa, r) *
   // the borrow of the root (region memory isn't borrowed exclusively)
   if (through_region_ptr(F, q))
     return region_loans(F, iset_union(F->A, vm_get(&S->outer, root), vm_get(&S->inner, root)));
+  // through a shared borrow stored in the root's memory (&F->sigs[i],
+  // with sigs a ref(r)): it lives as long as that borrow, whatever the
+  // path to it (Rust: a shared reference is Copy, so a reborrow through
+  // one isn't bounded by the borrows it was reached through)
+  int32_t sb = shared_base(F, q);
+  if (sb >= 0) {
+    struct ann ba = place_ann(F, sb);
+    return field_loans(F, S, sb, &ba);
+  }
   const struct iset *r = NULL;
   if (is_borrow_var(F, root))
     r = vm_get(&S->outer, root);
@@ -3448,6 +3474,10 @@ lifetimes(r) static void check_escape(struct LT(fa, r) *F, const struct iset *ls
     // into region memory, through a 'region pointer (&r->cells[i]): the
     // pointer's own (region) loans are in the set too
     if (viaDeref && through_region_ptr(F, L.place))
+      continue;
+    // through a shared borrow stored in a field or element: its loans are
+    // in the set too (inherited)
+    if (shared_base(F, L.place) >= 0)
       continue;
     if (!viaDeref && p_has_deref(F, L.place)) {
       // A reborrow through a borrowed pointer stored in a field or element
