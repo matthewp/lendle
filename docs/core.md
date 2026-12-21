@@ -54,6 +54,7 @@ part of it (another file's prototype) must say all of it.
 | status: `ok_if(K)` / `ok_unless(K)` | `edge_outcome`, `refine_status` | `ret_outcome` classifies each return; POSIX reading of `ok_unless(K<0)` (`StatusConvention`) |
 | result memory (`ret_mem`) | `res.fresh` / `res.zeroed` | `AllocFields`, `ZallocNotZero`, `VoidOwnFields` |
 | result lifetime (`rlt`, `rilt`, `rargs`) | `byLt` | `check_return_loans` |
+| ties (`tie`, `itie`, `atie`, `retout`, `inout`) | `minus_tied`, `shared_tie`, the result loan | `entry_state` (`tie_loan`), `check_retout` |
 | region behaviour (`mark`, `release`, `region_global`, arena parameters) | region loop in `call()`, h56 check | `RegionArenaKept`; front end computes `region_global` |
 | a status enum is closed | a switch default left one enumerator is that one | returning a non-enumerator is an error (h54) |
 
@@ -240,6 +241,67 @@ for results, out-parameters, struct arguments it may fill (h42), and
 globals it may store into (h56). A set holding more than a few loans of
 one region holds that region's summary loan instead (`region_cap`, p05).
 
+### Borrows tied to a parameter or the result
+
+A lifetime can be named after a parameter of the same declaration, or
+after the result. This is sugar over the lifetimes above: `build_sig`
+(`param_lt`, `sub_lt`) resolves each name to a lifetime or a loan before
+anything else reads the contract, so calls and the body see one contract
+as usual.
+
+* **`T *ref(p) x` / `T *mut(p) x`**: `x` borrows from what parameter `p`
+  points to. If `p` is a borrow, that is `p`'s own lifetime (written or
+  elided: an elided one gets a name of its own). If `p` is `own`, it is a
+  loan of the caller's argument: the cursor lives as long as the buffer
+  stays where it is, and dies when the buffer is moved, freed or
+  reallocated (`LT_OWNP`, no placeholder of the caller's).
+* **`T *ref(return) *uninit out`**, **`struct LT(s, return) *uninit
+  out`**: what the out-parameter points to borrows from the result. With
+  an `own` result, that is the result's memory (`retout`); with a borrowed
+  result, it is the result's lifetime.
+* **`T *ref(p, return) *io`**: an in/out cursor (`p` own, the result own).
+  In, it borrows from what `p` points to; out, from the result.
+* **`lifetimes(...)` wins**: a name declared there is that lifetime even
+  if a parameter has the same name.
+
+At a **call**, arguments tied to an `own` parameter are taken in with
+it: the owner's move skips the shared loans of those arguments
+(`minus_tied`), since the callee knows they point into it. Any other
+borrow of the owner still makes the move an error, and so does a tied
+argument used after the call (unless the call gave it a new value): the
+move ended it. A `ref(return)` result gets a result loan (`RES_LOAN`) that
+the out-parameter takes. The result must be assigned to a variable or a
+field, or returned (`res_dest`); then `res_bind` turns that loan into a
+loan of what the variable points to. Anything else is `[untracked-place]`.
+
+The **body** starts with a loan on `*p` in each parameter tied to `p`
+(`tie_loan`), so moving, freeing or reallocating `p` while the cursor is
+live, or writing `*p` while a shared one is, is an error. Each return
+checks every `ref(return)` out-parameter (`check_retout`): what it points
+to must be the result loan of this return's value or inside the buffer
+returned; a loan of another owner is `OutNotResult`. A strong store
+`*out = x` replaces what `*out` held (`out_store`, `store`), so an in/out
+cursor is moved to the new buffer by `*p = NULL; ...; *p = n + off;`.
+Without the reset, the old cursor is still in `*p` when the old buffer
+is reallocated, and that is an error, as it is in Rust.
+
+**The context object** (`f(d, d->x)`) stays an error when either side
+may write, with or without a tie: `mut(d)` gets no exemption. Only a
+shared tie, `const T *ref(d) x`, lets the field go along with its struct
+(`shared_tie`), since the callee then can't write `*d` while it uses `x`.
+
+What can't be said is an error in the declaration (`TieBad`,
+`[annotation-arg]`): a name that isn't a pointer parameter or a declared
+lifetime; a result or out-parameter tied to an `own` parameter (it is
+gone after the call: use `ref(return)`); a cycle; `ref(return)` on an
+input, on a function whose result isn't a pointer, or as a
+`lifetimes(...)` name; `ref(x, return)` anywhere but an in/out cursor of
+an own `x`; two names on a struct field. Function pointer types don't
+carry parameter names, so a function with ties can't be converted to one
+(`FnPtrMismatch`), and `ref(return)` in a function pointer type is an
+error at its calls (`ref(x)` there is a lifetime named `x`, which must be
+declared).
+
 ### Status
 
 A call with `on_ok`/`on_err` effects gets a site tag. Places it changed
@@ -265,10 +327,10 @@ ownership state is kept on the place an exact alias chain names
 
 | Tag | When | Instead |
 |---|---|---|
-| `[untracked-place]` | an owner is freed, moved or overwritten through storage a call returned, one of two places (`c ? &a : &b`), `va_arg` or another expression lendle doesn't follow | name the owner as a plain place |
+| `[untracked-place]` | an owner is freed, moved or overwritten through storage a call returned, one of two places (`c ? &a : &b`), `va_arg` or another expression lendle doesn't follow; the result of a call that an out-parameter borrows from (`ref(return)`) is used other than by assigning or returning it | name the owner as a plain place; assign the result first |
 | `[untracked-effect]` | an `uninit` / `drop` / `clear` effect on what such an argument points to; an owner, or a struct with owners by value, passed in the `...` of a function not known to only lend it (libc and printf- or scanf-style `format` functions lend; a pointer to non-const data there is lent mutably, h75); an `__atomic_*` builtin on a pointer or struct object (no signature to check, h76) | pass a plain place, or the owner as a named parameter; a plain load or store |
 | `[untracked-type]` | a pointer type spelled in a way the front end doesn't read | write the type out |
-| `[annotation-arg]` | an `ok_if` / `ok_unless` argument that isn't an integer constant or NULL | write a constant |
+| `[annotation-arg]` | an `ok_if` / `ok_unless` argument that isn't an integer constant or NULL; a `ref(p)` / `ref(return)` that can't be modelled ("Borrows tied to a parameter or the result"), including a `ref(return)` in a function pointer type | write a constant; tie it another way, or call the function by name |
 | `[untracked-fnptr]` | a function pointer value whose function can't be told (a call's result whose type can't be read, a `void *` made into an annotated function pointer type, a function pointer type converted to one of another shape: `void (*)(void)` as a carrier, b15) | convert the function by name |
 | `[repointed-param]` | a parameter with an exit obligation (`uninit`, `drop`, `clear`, an out-parameter) that the body assigns, steps, adds to or indexes | use another variable |
 | `[nesting-depth]` | owned fields nested more than 64 structs deep by value | hold the inner struct by pointer |
@@ -318,12 +380,19 @@ borrowed pointer used as an array), **holder location** for the put-back
 duty (`duty_holder`: freed, returned, by value, nested by value, and a
 pop whose take is tested NULL) and **callee route** to a holder
 (`callee_route`: a context struct, `**`, a table, a `void *` context, a
-slot's address).
+slot's address). **Ties** (`tie_*`) put a cursor's buffer in each place
+kind (local, field, heap, parameter) under each way a cursor goes wrong
+(a second cursor across the call that takes the buffer, plain and in/out;
+the new cursor after a free; a write while a shared cursor is live; an
+untied cursor; a result with nowhere to go), put the tie in each position
+in the callee (parameter, out, in/out, struct out, result, a write, a
+forwarding call), and cross the context object with the place of the
+struct (plain and `mut(d)` stay errors, a shared tie passes).
 
 Cells known to be wrong carry a reason (`gap=` on the cell,
 `KNOWN_GAPS`, `fp=`, `KNOWN_FPS`). They become `known-gap` / `known-fp`
 markers, so one that starts working fails the run until its marker is
-flipped. Of 387 cells (49 with a Rust twin), 14 are known gaps today,
+flipped. Of 424 cells (55 with a Rust twin), 14 are known gaps today,
 from two limits the README already lists:
 
 * **globals** (6 cells: use after free/move, double free, overwrite,

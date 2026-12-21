@@ -71,6 +71,9 @@ checker core (see "How it works") instead of checking.
 | `char *mut(a) s` | exclusive borrow with lifetime `a` (no other access while it's alive) |
 | `ref(_)` / `mut(_)` | anonymous lifetime (elided) |
 | `ref(static)` | lives forever (string literals, globals) |
+| `char *ref(bk) p` / `mut(bk)` | borrows from what parameter `bk` points to, also when `bk` is `own` (a cursor into a buffer the call takes and gives back: it dies when the buffer is moved, freed or reallocated) |
+| `char *ref(return) *uninit newp` | an out-parameter whose cursor borrows from the result (`bk = bk_insert(bk, p, &newp)`); `struct LT(s, return) *uninit v` for a struct |
+| `char *ref(bk, return) *p` | an in/out cursor: in, it borrows from `bk` (own); out, from the result |
 | `struct sb *uninit b` | a mutable borrow of memory not set up yet: the function must fill in every owned field before returning (an init function; Rust's `&mut MaybeUninit<T>`) |
 | `struct sb *drop b` | a mutable borrow of a struct the caller owns, whose owned fields the function releases: it must free, move out or null every one before returning, and afterwards the caller's fields are moved out (a destructor; Rust's `drop_in_place`) |
 | `char *own *uninit out` | an out-only owned out-parameter: the function sets `*out` on every path (unless `out` is null) without reading it; the caller's pointer needn't hold anything first |
@@ -381,6 +384,20 @@ works.
   result. Elision follows Rust: if there is exactly one input lifetime, an
   `_` output takes it; otherwise you must name it. A function body may only
   return borrows whose lifetime its signature promises.
+* **Borrows tied to a parameter or the result.** `ref(p)` / `mut(p)`,
+  with `p` a parameter of the same declaration (and no declared lifetime
+  of that name), borrows from what `p` points to. With `p` own, the
+  borrow lasts while the caller's argument stays put: a call that takes
+  the buffer may take its tied cursors with it (`bk = bk_insert(bk, p,
+  &p)`), but any other borrow of the buffer, or the old cursor used after
+  the call, is an error. `ref(return)` on what an out-parameter points to
+  borrows from the result: the caller must assign the result (or return
+  it), and the body must leave every such out-parameter pointing into
+  the buffer it returns. A shared tie also lets a struct and a field of
+  it into one call (`ctx_ref(d, d->x)` with `const char *ref(d) x`); a
+  mutable or untied one is still "more than once". Function pointer types
+  can't carry the ties. Details and the errors: `docs/core.md`, "Borrows
+  tied to a parameter or the result".
 * **Struct lifetimes.** A struct value (or a pointer to one) carries the
   loans stored in its borrowed fields. Passing `&it` to a `mut(b)` parameter
   of type `struct LT(splitter, a) *` gives the callee the `a` loans
@@ -1889,12 +1906,16 @@ the curl slice 0, 15/16; curl's unannotated `lib/` 10 errors fewer (all
   * Writes through a pointer read out of an unannotated slot use every
     loan the slot's variable holds, so a table of pointers into two
     buffers counts as borrowing both (a possible false positive).
+* Borrows tied to a parameter or the result (`ref(bk)`, `ref(return)`):
+  * An in/out cursor (`ref(bk, return) *p`) must be reset (`*p = NULL`)
+    before the buffer it points into is reallocated, then set again; the
+    old cursor in `*p` keeps the old buffer borrowed otherwise.
+  * A tie names the parameter as the declaration that supplies the slot
+    spells it; a function pointer type has no names, so a function with
+    ties can't be called through one.
+  * A `mut(p)` tie is not exempt from "more than once" at a call: an
+    owner and a mutable cursor into it can't be passed together.
 * From the third trial, in order of payoff:
-  * A cursor into an owner passed along with the owner, and an
-    out-cursor into the owner the call returns (`bk =
-    bk_insert(bk, ..., p, ..., &p)`): needs a borrow tied to an `own`
-    parameter or to the result (`ref(bk)`, `ref(return)`); 8 `unsafe`
-    sites in the buffer code.
   * Raw pointer fields for intrusive and doubly linked structures: there is no `raw`/`*const T` annotation, so the
     files are trusted whole.
   * Ownership chosen at run time (a hash table's copy and free
