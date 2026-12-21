@@ -3154,6 +3154,8 @@ lifetimes(r) static const struct iset *ref(r) targets(struct LT(fa, r) *F,
   }
   if (v->k == V_NULL)
     return NULL; // points nowhere: nothing can be moved through it
+  if (v->rawp)
+    return iset_one(F->A, ALIAS_UNKNOWN); // a raw pointer: not followed
   int32_t q = -1;
   if (v->has_addr)
     q = v->decayed ? p_index(F, v->addr) : v->addr; // a = t->arr: its elements

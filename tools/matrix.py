@@ -1518,6 +1518,17 @@ def raw_cells():
          ["unsafe struct rp *mut(_) b = r;", "b->n = 1;", "rp_take(b); //!"],
          ["unsafe struct rp *mut(_) b = r;", "b->n = 1;"],
          "cannot store a borrowed pointer in owned", bad_params="struct rp *raw r")
+    # (its owned fields are its own places, as a borrowed parameter's)
+    c = cell("raw_unsafe_state", "borrow_fields", RAWD,
+             ["unsafe struct ro *mut(_) b = r;", "rp_take(b->o);", "} //!"],
+             ["unsafe struct ro *mut(_) b = r;", "rp_take(b->o);", "b->o = rp_new();"],
+             "moved out of a borrowed struct", bad_params="struct ro *raw r")
+    c.rust = (RRUST, "fn f(r: *mut Ro) { let b = unsafe { &mut *r }; let o = b.o; drop(o); }",
+              "fn f(r: *mut Ro) { let b = unsafe { &mut *r }; let o = std::mem::replace(&mut b.o, Box::new(Rp { n: 0 })); drop(o); }")
+    cell("raw_unsafe_state", "borrow_twice", RAWD,
+         ["unsafe struct ro *mut(_) b = r;", "rp_take(b->o);", "rp_take(b->o); //!", "b->o = rp_new();"],
+         ["unsafe struct ro *mut(_) b = r;", "rp_take(b->o);", "b->o = rp_new();"],
+         "use of moved value", bad_params="struct ro *raw r")
     # the unsafe statement: one statement, wherever it stands
     pos = {
         "statement": (["r->n = 1; //!"], ["unsafe r->n = 1;"]),
