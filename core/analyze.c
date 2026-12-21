@@ -8344,7 +8344,12 @@ lifetimes(r) static bool raw_source(const struct LT(fa, r) *F, int32_t e) {
         e = n->b;
         continue;
       }
-      if (n->op == LENDLE_B_ASSIGN || n->op == LENDLE_B_COMPOUND)
+      // (a = b = x: the value is x's, as the dataflow reads it)
+      if (n->op == LENDLE_B_ASSIGN) {
+        e = n->b;
+        continue;
+      }
+      if (n->op == LENDLE_B_COMPOUND)
         return raw_lval(F, n->a);
       return false;
     case LENDLE_N_UNARY:
