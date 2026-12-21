@@ -3,7 +3,7 @@
 // counted_by bound, typeof_unqual. [untracked-type] is the backstop for
 // a pointer spelled some other way; every kind of type sugar clang has
 // for C is peeled, so no C spelling reaches it (checked against clang
-// 20.1.s Type classes: the rest are C++, Objective-C, OpenCL and HLSL
+// 20.1's Type classes: the rest are C++, Objective-C, OpenCL and HLSL
 // only).
 #include <stddef.h>
 #include <stdlib.h>
