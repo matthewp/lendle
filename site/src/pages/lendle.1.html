@@ -72,6 +72,16 @@ before the call and after it.</dd>
 <dt><code>const T *ref(a) *out</code></dt>
 <dd>An out-parameter that hands back a borrow under
 <code>a</code>.</dd>
+<dt><code>T *ref(p) x</code>, <code>T *mut(p) x</code></dt>
+<dd><code>x</code> borrows from what parameter <code>p</code> points to,
+also when <code>p</code> is <code>own</code> (a cursor into a buffer
+the call takes).</dd>
+<dt><code>T *ref(return) *uninit out</code></dt>
+<dd>An out-parameter set to a borrow of the result (a cursor into the
+buffer returned).</dd>
+<dt><code>T *ref(p, return) *io</code></dt>
+<dd>A cursor in and out: into <code>p</code> on the way in, into the
+result on the way out.</dd>
 <dt><code>ok_if(K)</code>, <code>ok_unless(K)</code></dt>
 <dd>Before a function: it succeeds when its result is (isn&rsquo;t)
 <code>K</code>. A pointer result succeeds when it isn&rsquo;t NULL.</dd>

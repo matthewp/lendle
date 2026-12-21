@@ -680,6 +680,189 @@ signatures and local variables, plain <code>struct word</code> gets the
 same defaults as a pointer. To name the lifetime, as a field of another
 struct must, write <code>struct LT(word, t)</code>.</p>
 
+<h3>Cursors into a buffer the call takes</h3>
+<p>Some functions take a buffer together with a cursor into it, may
+reallocate the buffer, and give both back: the buffer as the result, the
+cursor at the same place in the new buffer. Naming a parameter, or the
+result, in a borrow says what the cursor points into:</p>
+<dl class="terms words">
+<dt><code>char *ref(buf) at</code></dt>
+<dd><code>at</code> points into what parameter <code>buf</code> points
+to, also when <code>buf</code> is <code>own</code>. A caller may pass a
+buffer and a cursor into it to the same call: the cursor goes in with
+the buffer.</dd>
+<dt><code>char *ref(return) *uninit next</code></dt>
+<dd>The function sets <code>*next</code> to a pointer into the buffer it
+returns. The caller must assign the result to a variable or a field, or
+return it; the cursor then points into that.</dd>
+<dt><code>char *ref(buf, return) *at</code></dt>
+<dd>A cursor passed in and out through one pointer: on the way in it
+points into <code>buf</code>, on the way out into the result.</dd>
+</dl>
+<p>Any other pointer into the old buffer is stale once the call has
+it:</p>
+<figure><figcaption>cursor.c</figcaption>
+<pre>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "lendle.h"
+
+/* Insert c before 'at', which points into buf. The buffer may move:
+   the result is the buffer now, and *next points to the new byte in it. */
+char *own insert(char *own buf, size_t len, char *ref(buf) at, char c,
+                 char *ref(return) *uninit next)
+{
+  size_t off = (size_t)(at - buf);
+  char *n = realloc(buf, len + 2);
+  if (!n)
+    abort();
+  memmove(n + off + 1, n + off, len + 1 - off);
+  n[off] = c;
+  *next = n + off;
+  return n;
+}
+
+void spell(void)
+{
+  char *buf = strdup("ac");
+  if (!buf)
+    return;
+  char *p = buf + 1;
+  const char *start = buf;
+  buf = insert(buf, 2, p, 'b', &p);
+  printf("%c %s\n", *p, start);
+  free(buf);
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle cursor.c -- -Iinclude
+cursor.c:28:16: error: cannot move out of 'buf' because it is borrowed
+   28 |   buf = insert(buf, 2, p, 'b', &p);
+      |                ^
+cursor.c:27:3: note: borrow of 'buf[]' created here
+   27 |   const char *start = buf;
+      |   ^
+cursor.c:29:25: note: borrow later used here
+   29 |   printf("%c %s\n", *p, start);
+      |                         ^
+1 error generated.
+Error while processing cursor.c.
+</pre>
+<p><code>p</code> is fine: it goes in with the buffer and comes back
+pointing into the new one. <code>start</code> is a second pointer into
+the old buffer, read after <code>insert</code> may have freed it. A
+cursor is also stale once its buffer is freed, or given to another call
+that takes it.</p>
+<p>The body is held to the same declaration. Here the cursor comes in
+pointing into <code>buf</code>, and is still there when
+<code>realloc</code> may free <code>buf</code>:</p>
+<figure><figcaption>grow.c</figcaption>
+<pre>
+#include <stdlib.h>
+#include <string.h>
+#include "lendle.h"
+
+/* Double the byte at *at. On the way in, *at points into buf; on the way
+   out, into the buffer returned. */
+char *own twice(char *own buf, size_t len, char *ref(buf, return) *at)
+{
+  size_t off = (size_t)(*at - buf);
+  char *n = realloc(buf, len + 2);
+  if (!n)
+    abort();
+  memmove(n + off + 1, n + off, len + 1 - off);
+  *at = n + off + 1;
+  return n;
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle grow.c -- -Iinclude
+grow.c:10:21: error: cannot move out of 'buf' because it is borrowed
+   10 |   char *n = realloc(buf, len + 2);
+      |                     ^
+grow.c:7:68: note: borrow of 'buf[]' created here
+    7 | char *own twice(char *own buf, size_t len, char *ref(buf, return) *at)
+      |                                                                    ^
+grow.c:14:4: note: borrow later used here
+   14 |   *at = n + off + 1;
+      |    ^
+1 error generated.
+Error while processing grow.c.
+</pre>
+<p>Clear the cursor before the buffer moves, and set it again in the new
+one:</p>
+<figure><figcaption>grow_ok.c</figcaption>
+<pre>
+#include <stdlib.h>
+#include <string.h>
+#include "lendle.h"
+
+/* Double the byte at *at. On the way in, *at points into buf; on the way
+   out, into the buffer returned. */
+char *own twice(char *own buf, size_t len, char *ref(buf, return) *at)
+{
+  size_t off = (size_t)(*at - buf);
+  *at = NULL;
+  char *n = realloc(buf, len + 2);
+  if (!n)
+    abort();
+  memmove(n + off + 1, n + off, len + 1 - off);
+  *at = n + off + 1;
+  return n;
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle grow_ok.c -- -Iinclude
+</pre>
+<p>At each return, a <code>ref(return)</code> cursor must be NULL or
+point into the buffer returned. A <code>mut(buf)</code> or
+<code>mut(return)</code> cursor may write through, but it can&rsquo;t go
+in the same call as its buffer: that is two exclusive borrows. A name
+declared in <code>lifetimes(...)</code> is that lifetime, even if a
+parameter has the same name. A function pointer type has no parameter
+names, so a function declared this way can&rsquo;t be called through
+one.</p>
+<p>A struct and a pointer from inside it can&rsquo;t go to the same call
+either, since the callee could free or overwrite the field through the
+struct. The exception is a shared borrow tied to the struct: the callee
+only reads the field, and the body is checked not to write the struct
+while it does.</p>
+<figure><figcaption>show.c</figcaption>
+<pre>
+#include <stdio.h>
+#include "lendle.h"
+
+struct person { char *own name; int age; };
+
+void show(struct person *p, const char *ref(p) name)
+{
+  printf("%s, %d\n", name, p->age);
+}
+
+void print(struct person *p, const char *name)
+{
+  printf("%s, %d\n", name, p->age);
+}
+
+void greet(struct person *p)
+{
+  show(p, p->name);
+  print(p, p->name);
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle show.c -- -Iinclude
+show.c:19:12: error: cannot borrow '*p' as mutable because another argument of the same call borrows it
+   19 |   print(p, p->name);
+      |            ^
+show.c:19:9: note: borrow of '*p' created here
+   19 |   print(p, p->name);
+      |         ^
+1 error generated.
+Error while processing show.c.
+</pre>
+
 <h2>INIT FUNCTIONS</h2>
 <p>An init function fills in a struct the caller provides. Mark its
 parameter <code>uninit</code>: inside, the owned fields start out unset,
