@@ -186,7 +186,7 @@ struct lifetimes(r) sig {
 
 enum { RET_OK, RET_NO_INPUT, RET_SEVERAL };
 enum tie_err { TE_NONE, TE_NOT_PTR, TE_OWN_OUT, TE_CYCLE, TE_RETURN_INPUT, TE_RETURN_RESULT,
-               TE_INOUT };
+               TE_INOUT, TE_FNPTR };
 // RM_FRESH: new memory whose owned fields hold nothing (malloc, alloc_like);
 // RM_ZEROED: new zeroed memory, owned fields NULL (calloc, zalloc_like);
 // RM_UNLESS_GIVEN: fresh when the call is given no owner (a 'void *own'

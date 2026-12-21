@@ -755,6 +755,23 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
   }
   for (uint32_t i = 0; i < np; i++)
     s->pargs[i].v = argv[i];
+  // A function pointer type has no parameter names to tie to, and ref(x)
+  // there is a lifetime named x; 'return or ref(x, return) can't be
+  // followed through it (fail closed: an error at each call)
+  if (!b->pnames) {
+    bool bad = s->ret.lt == T->s_return || s->rilt == T->s_return;
+    for (uint32_t i = 0; i < np; i++) {
+      lendle_id pt = s->params[i].is_ptr && !s->params[i].fn_ptr ? tu->types[b->params.v[i]].pointee : -1;
+      bad = bad || s->params[i].lt == T->s_return || s->retout[i] || s->inout[i] ||
+            (pt >= 0 && tu->types[pt].lt2 >= 0);
+    }
+    if (bad) {
+      s->tie_err = TE_FNPTR;
+      s->ret_tied = false;
+      for (uint32_t i = 0; i < np; i++)
+        s->retout[i] = s->inout[i] = false;
+    }
+  }
 
   // Status-correlated effects: what success is. A pointer result succeeds
   // when it isn't NULL, unless ok_if/ok_unless says otherwise; anything
@@ -1171,6 +1188,15 @@ lifetimes(r) static void check_fnconv(const struct arena *ref(r) A,
       }
     }
   }
+  // borrows tied to a parameter or the result: a function pointer type
+  // can't say them (it has no parameter names), so calls through it
+  // would be checked against something else
+  bool ties = f->ret_tied;
+  for (uint32_t i = 0; i < f->np; i++)
+    ties = ties || f->tie[i] >= 0 || f->itie[i] >= 0 || f->atie[i] >= 0;
+  if (!msg[0] && ties && !trusted)
+    snprintf(msg, 200, "it ties borrows to its parameters or its result (ref(p), ref(return)), "
+                       "which a function pointer type can't say");
   if (msg[0])
     diag_error(D, loc, LENDLE_D_FnPtrMismatch, 2, T->tu->strs[f->name], msg);
 }

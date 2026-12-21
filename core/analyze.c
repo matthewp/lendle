@@ -2490,6 +2490,15 @@ lifetimes(r) static void scope_add(struct LT(fa, r) *F, const struct iset *s,
   }
 }
 
+// A ref(return) out-parameter of this function (what it points to counts
+// as live to the end: the caller gets it).
+lifetimes(r) static bool is_retout(const struct LT(fa, r) *F, int32_t v) {
+  for (uint32_t i = 0; i < F->retout.n; i++)
+    if (F->retout.v[i] == v)
+      return true;
+  return false;
+}
+
 // Which of variable v's loan sets in_scope leaves out (scope_skip): 1 its
 // own (outer), 2 what it points to (inner).
 lifetimes(r) static uint8_t scope_skipped(const struct LT(fa, r) *F, int32_t v) {
@@ -4586,8 +4595,19 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
       else if (v->has_place && !v->derived && v->arm_a < 0)
         alias_copy(F, S, v->place, p);
     }
-    lunion(F, &S->inner, root, outer);
-    lunion(F, &S->inner, root, v->inner);
+    // *p = x, p a ref(return) out-parameter T **p: what p points to is
+    // that one pointer, so its old value is gone (it may have pointed into
+    // a buffer that is about to change), except the caller's placeholder
+    if (p == p_deref(F, root) && a->is_ptr && is_retout(F, root) && !F->repointed[root]) {
+      const struct iset *old = vm_get(&S->inner, root), *keep = iset_union(F->A, outer, v->inner);
+      for (uint32_t k = 0; k < iset_size(old); k++)
+        if (F->loans[old->v[k]].param == root)
+          keep = iset_add(F->A, keep, old->v[k]);
+      lset(F, &S->inner, root, keep);
+    } else {
+      lunion(F, &S->inner, root, outer);
+      lunion(F, &S->inner, root, v->inner);
+    }
     // a borrow stored through a local alias lives in what it points to
     const struct iset *as = aliases(F, S, p);
     for (uint32_t i = 0; i < iset_size(as); i++) {
@@ -5489,7 +5509,16 @@ lifetimes(r) static void out_store(struct LT(fa, r) *F, struct LT(state, r) *S,
     }
     return;
   }
-  lunion(F, &S->inner, root, ls);
+  // (always written, into *P with P a T **: what P points to is that one
+  // pointer, so its old loans are gone, except the caller's placeholder)
+  if (strong && q == p_deref(F, root) && place_ann(F, q).is_ptr) {
+    const struct iset *old = vm_get(&S->inner, root), *keep = ls;
+    for (uint32_t k = 0; k < iset_size(old); k++)
+      if (F->loans[old->v[k]].param == root)
+        keep = iset_add(F->A, keep, old->v[k]);
+    lset(F, &S->inner, root, keep);
+  } else
+    lunion(F, &S->inner, root, ls);
   // through a local alias (pp = &s; get(pp, b)): in what it points to
   const struct iset *as = aliases(F, S, q);
   for (uint32_t i = 0; i < iset_size(as); i++) {
@@ -5597,6 +5626,10 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
   // out-parameter doesn't hold its old loans past it (scope_skip).
   for (uint32_t i = 0; i < na; i++)
     av[i] = val(F, n->list.v[2 * i]);
+  if (direct && sig->tie_err == TE_FNPTR && F->reporting)
+    err(F, n->loc, LENDLE_D_TieBad, 2, "a function pointer type",
+        "it can't tie a borrow to the result (ref(return), ref(p, return)): its parameter names "
+        "aren't part of the type; call the function by name");
   uint32_t *ord = arena_alloc(A, (na + 1) * sizeof(uint32_t));
   bool *done = arena_zalloc(A, na + 1);
   uint32_t no = 0;
@@ -5977,6 +6010,18 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
   if (direct && sig->region_global && S->regions.n && F->reporting)
     check_region(F, iset_one(A, current_region_loan(F, S, e)), n->loc, true);
 
+  // An owned result that out-parameters borrow from (ref(return)): a
+  // loan standing for it, which becomes a borrow of where it is stored
+  // (assign, decl_stmt: res_bind). Nowhere else can be followed.
+  int32_t rl = -1;
+  if (direct && sig->ret_tied && ann_own(&sig->ret)) {
+    rl = mk_res_loan(F, e, sig->ret_tie_mut);
+    lt_union(A, &byLt, F->T->s_return, iset_one(A, rl));
+    if (F->reporting && !F->res_dest[e])
+      err(F, n->loc, LENDLE_D_ResultNotStored, 2, callee_name(F, sig->name, ""),
+          "an out-parameter");
+  }
+
   // loans flowing into mut parameters whose pointee carries a lifetime
   for (uint32_t i = 0; i < na && direct && i < sig->np; i++) {
     struct ann pa = sig->params[i];
@@ -6029,18 +6074,6 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
       struct ann qa = place_ann(F, q);
       check_store_escape(F, q, &qa, NULL, &x, (lendle_loc)n->list.v[2 * i + 1]);
     }
-  }
-
-  // An owned result that out-parameters borrow from (ref(return)): a
-  // loan standing for it, which becomes a borrow of where it is stored
-  // (assign, decl_stmt: res_bind). Nowhere else can be followed.
-  int32_t rl = -1;
-  if (direct && sig->ret_tied && ann_own(&sig->ret)) {
-    rl = mk_res_loan(F, e, sig->ret_tie_mut);
-    lt_union(A, &byLt, F->T->s_return, iset_one(A, rl));
-    if (F->reporting && !F->res_dest[e])
-      err(F, n->loc, LENDLE_D_ResultNotStored, 2, callee_name(F, sig->name, ""),
-          "an out-parameter");
   }
 
   // T *ref(a) *out (or an unannotated T ** of a checked callee): the
@@ -7680,7 +7713,7 @@ lifetimes(r) static void prune(struct LT(fa, r) *F, struct LT(state, r) *S,
     for (uint32_t i = 0; i < vm->n; i++)
       if (m == 3 ? live_in_has(F, b, p_root(F, vm->v[i].var)) ||
                        F->var_stamp[p_root(F, vm->v[i].var)] == F->vstamp
-                 : live_in_has(F, b, vm->v[i].var))
+                 : live_in_has(F, b, vm->v[i].var) || (m == 1 && is_retout(F, vm->v[i].var)))
         vm->v[k++] = vm->v[i];
     vm->n = k;
   }
