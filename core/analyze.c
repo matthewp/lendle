@@ -41,6 +41,9 @@ enum { UNINIT = 1, INIT = 2, MOVED = 4, FREED = 8, NUL = 16, UNKNOWN = 32 };
 // element was moved out or freed at some point (sticky, unlike MOVED and
 // FREED, which a store into an element clears; see set_own1).
 enum { RELEASED = 64 };
+// with UNINIT: a bitwise copy of another owner (a struct copied out of a
+// shared borrow, f25), for the message
+enum { COPIED = 128 };
 // How deep the walks over a struct's owned fields go (members nested by
 // value, and owned pointers with entries below them). By-value nesting
 // can't be cyclic, so this only stops pathological input; every walk uses
@@ -2656,7 +2659,10 @@ lifetimes(r) static void own_use(struct LT(fa, r) *F, const struct LT(state, r) 
       return;
     }
     if (o.bits & UNINIT) {
-      err(F, loc, LENDLE_D_UseUninit, 1, place_name(F, pk), NULL);
+      if (err(F, loc, LENDLE_D_UseUninit, 1, place_name(F, pk), NULL) && (o.bits & COPIED))
+        note(F, o.where, LENDLE_N_Info, 1,
+             "it holds a bitwise copy made here, of a struct behind a shared borrow: its owned "
+             "fields are the source's, not owners, until they are given values of their own");
       return;
     }
   }
@@ -3325,6 +3331,18 @@ lifetimes(r) static int32_t borrow_base(const struct LT(fa, r) *F, int32_t op) {
   return -1;
 }
 
+// Whether place P is reached through a shared borrow (the last pointer on
+// its path that doesn't own what it points to is to const, or ref).
+lifetimes(r) static bool shared_behind(const struct LT(fa, r) *F, int32_t p) {
+  if (!p_has_deref(F, p))
+    return false;
+  int32_t b = borrow_base(F, p);
+  if (b < 0)
+    return false;
+  struct ann a = place_ann(F, b);
+  return a.pointee_const || a.kind == LENDLE_PK_REF;
+}
+
 // Owned place OP (moved out or freed) was reached through a pointer that
 // doesn't own what it points to (anywhere on its path: behind an owner
 // too, h72), and isn't carried over to an exact alias's target: the
@@ -3437,7 +3455,7 @@ lifetimes(r) static void move_fields(struct LT(fa, r) *F, struct LT(state, r) *S
         if ((lookup_own(F, S, d2).bits & INIT) && !loose_at(F, S, d2))
           err(F, loc, LENDLE_D_Overwrite, 1, place_name(F, d2), NULL);
         erase_sub(F, S, d2);
-        set_own(F, S, d2, nb, 0);
+        set_own(F, S, d2, nb, nb & COPIED ? loc : 0);
       }
     } else if (struct_owns(F, &fa)) {
       move_fields(F, S, s2, d2, fa.rec, bits, loc, depth + 1);
@@ -3460,6 +3478,14 @@ lifetimes(r) static void move_struct(struct LT(fa, r) *F, struct LT(state, r) *S
     }
     if (dst >= 0)
       move_fields(F, S, -1, dst, rec, UNKNOWN, loc, 0);
+    return;
+  }
+  // *dst = *src out of a shared borrow: a bitwise copy, whose owned fields
+  // are the source's, not owners of their own: uninitialized until a store
+  // gives them values (copy, then replace the owners: f25). Nothing moves
+  // out of the source.
+  if (dst >= 0 && v->has_place && !v->derived && shared_behind(F, v->place)) {
+    move_fields(F, S, -1, dst, rec, UNINIT | COPIED, loc, 0);
     return;
   }
   move_fields(F, S, v->has_place ? v->place : -1, dst, rec, v->own_struct ? INIT : UNKNOWN, loc, 0);
@@ -5843,6 +5869,21 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
     err(F, n->loc, LENDLE_D_OwnTempDiscarded, 1, callee_name(F, sig->name, ""), NULL);
   if (site)
     res.status = iset_one(A, site);
+  // memcpy(dst, src, n) out of a shared borrow into a struct with owners:
+  // as *dst = *src (f25), its owned fields are copies, not owners
+  if (direct && sig->ret_arg0 == RA_COPY && na >= 2) {
+    int32_t q = av[0].has_addr ? av[0].addr
+                : av[0].has_place && av[0].ann.is_ptr && !av[0].derived ? p_deref(F, av[0].place) : -1;
+    int32_t sp = av[1].has_addr ? av[1].addr
+                 : av[1].has_place && av[1].ann.is_ptr && !av[1].derived ? p_deref(F, av[1].place) : -1;
+    if (q >= 0 && sp >= 0 && shared_behind(F, sp)) {
+      struct ann qa = place_ann(F, q);
+      if (!qa.is_ptr && !qa.is_array && struct_owns(F, &qa)) {
+        erase_sub(F, S, q);
+        set_fields(F, S, q, qa.rec, UNINIT | COPIED, n->loc, 0, false);
+      }
+    }
+  }
   // memcpy(p, s, n) is p (f24): the argument's value, as if written alone
   if (direct && sig->ret_arg0 && na >= 1 && av[0].ann.is_ptr && !(n->flags & LENDLE_F_DISCARDED))
     return av[0];

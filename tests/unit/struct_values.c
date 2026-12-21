@@ -90,8 +90,8 @@ void use_after_copy(void) {
 }
 
 void copy_out_of_shared(const struct str *s) {
-  struct str mine = *s; // expect-error: cannot move out of 's->p', which is behind a shared reference
-  free(mine.p);
+  struct str mine = *s; // a bitwise copy: mine.p is s->p, not an owner (f25)
+  free(mine.p); // expect-error: use of uninitialized owned pointer 'mine.p'
 }
 
 struct str pick(int c, struct str x, struct str y) {
