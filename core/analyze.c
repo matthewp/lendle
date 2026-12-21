@@ -2949,8 +2949,16 @@ lifetimes(r) static const struct iset *ref(r) rebase_targets(struct LT(fa, r) *F
 // t[i]->s, an element's), with ALIAS_UNKNOWN if that pointer may point
 // somewhere else too. The first pointer on P's path with an alias is
 // used; what it leads to is resolved further by canon.
+lifetimes(r) static const struct iset *ref(r) aliases_at(struct LT(fa, r) *F,
+                                                         const struct LT(state, r) *S, int32_t p,
+                                                         uint32_t depth);
 lifetimes(r) static const struct iset *ref(r) aliases(struct LT(fa, r) *F,
                                                       const struct LT(state, r) *S, int32_t p) {
+  return aliases_at(F, S, p, 0);
+}
+lifetimes(r) static const struct iset *ref(r) aliases_at(struct LT(fa, r) *F,
+                                                         const struct LT(state, r) *S, int32_t p,
+                                                         uint32_t depth) {
   if (p < 0 || !p_has_deref(F, p))
     return NULL;
   if (!alias_deep(F, S)) {
@@ -2974,7 +2982,18 @@ lifetimes(r) static const struct iset *ref(r) aliases(struct LT(fa, r) *F,
       kts = ts;
     }
   }
-  return key >= 0 ? rebase_targets(F, p, kk, kts) : NULL;
+  if (key < 0)
+    return NULL;
+  const struct iset *r = rebase_targets(F, p, kk, kts);
+  // pw = &w, w.h -> {&u, &v}: pw->h->s is w.h->s, which is u.s or v.s
+  // (one exact step, then what the place it leads to names: k11)
+  int32_t t = alias_one(r);
+  if (t >= 0 && t != p && p_has_deref(F, t) && depth < 4) {
+    const struct iset *more = aliases_at(F, S, t, depth + 1);
+    if (iset_size(more) > 1)
+      return more;
+  }
+  return r;
 }
 
 // What a pointer value points to, as places (for S->alias): the place
