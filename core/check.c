@@ -235,6 +235,8 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
   const struct lendle_tu *tu = T->tu;
   s->name = b->name;
   s->variadic = b->variadic;
+  s->system = b->system;
+  s->format = b->format;
   s->mark = b->mark;
   s->release = b->release;
   s->region_global = b->region_global;

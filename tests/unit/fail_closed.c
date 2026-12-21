@@ -69,3 +69,16 @@ void take_all(int n, ...) {
   }
   va_end(ap);
 }
+
+// ...and an owner passed in the `...` of a function that isn't known to
+// only lend it: [untracked-effect]. printf- and scanf-style functions (a
+// format attribute) and libc lend them.
+void log_line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void variadic_caller(void) {
+  char *own a = strdup("a");
+  char *own b = strdup("b");
+  log_line("%s", a); // lent
+  take_all(1, b); // expect-error: lendle can't tell whether 'take_all' takes the owner passed in its '...' ('b'
+  take_all(1, strdup("c")); // expect-error: (the result of 'strdup'
+  free(a);
+}

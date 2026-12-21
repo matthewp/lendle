@@ -819,6 +819,21 @@ def held_cells():
              bad_params="struct pr *x")
 
 
+# an owner in the `...` of a call: lent to libc and to printf- or
+# scanf-style functions (a format attribute); for any other variadic
+# function, whether it takes it can't be told (fail closed, h67)
+def variadic_cells():
+    D = ("void take_all(int n, ...);\nvoid log_line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));\n"
+         "int printf(const char *fmt, ...);\n")
+    for ctx, (call, ok_call) in {
+        "user": ("take_all(1, x); //!", 'log_line("%s", x);'),
+        "temp": ('take_all(1, strdup("b")); //!', 'printf("%s", x);'),
+    }.items():
+        cell("variadic_owner", ctx, D, ['char *own x = strdup("a");', call, "free(x);"] if ctx == "temp" else
+             ['char *own x = strdup("a");', call],
+             ['char *own x = strdup("a");', ok_call, "free(x);"], "[untracked-effect]")
+
+
 # type spelling: the owner's declared type written another way
 TYPE_SPELL = {
     "typedef": ("typedef char *own ostr;\n", "ostr X = strdup(\"a\");"),
@@ -1070,6 +1085,7 @@ def build():
     spelling_cells()
     reach_cells()
     held_cells()
+    variadic_cells()
     type_spelling_cells()
     value_source_cells()
     fnptr_cells()

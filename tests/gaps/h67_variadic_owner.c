@@ -1,6 +1,9 @@
-// h67 PARTLY FIXED (fail closed): the callee's va_arg of an owner is an
-// error ([untracked-place]). Open: the caller can't know an argument in
-// `...` is taken (it is lent), so the caller-side gap and leak below stay.
+// h67 FIXED (fail closed): the callee's va_arg of an owner is an error
+// ([untracked-place]), and so is passing an owner in the `...` of a
+// function that isn't known to only lend it ([untracked-effect]; libc and
+// printf- or scanf-style format functions lend). What the caller's
+// variable holds afterwards is unknown, so nothing follows on: no leak in
+// the correct caller, no second error in the wrong one.
 //
 // (as found:)
 // h67 HOLE: ownership through the variadic part of a call. Arguments in
@@ -41,17 +44,17 @@ void free_all(char *own first, ...) {
 static void wrong(void) {
   char *own a = strdup("a");
   char *own b = strdup("b");
-  free_all(a, b, NULL); // a is moved; b is only lent
+  free_all(a, b, NULL); // a is moved; b may be // expect-error: lendle can't tell whether 'free_all' takes the owner passed in its '...' ('b'
   if (b)
-    puts(b); // use after free // known-gap: use of moved value 'b'
+    puts(b); // use after free (reported at the call)
   free(b);   // double free
 }
 
 static void right(void) {
   char *own a = strdup("a");
   char *own b = strdup("b");
-  free_all(a, b, NULL);
-} // known-fp: 'b' leaks
+  free_all(a, b, NULL); // expect-error: lendle can't tell whether 'free_all' takes the owner passed in its '...' ('b'
+}
 
 int main(int argc, char **argv) {
   (void)argv;

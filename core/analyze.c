@@ -4990,7 +4990,27 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
       else if (nodes[arg].flags & LENDLE_F_PTR) {
         pa.is_ptr = true;
         // variadic / unknown: assume read only, except scanf's outputs
-        pa.pointee_const = !(direct && sig->builtin == B_SCANF);
+        pa.pointee_const = !(direct && (sig->builtin == B_SCANF || sig->format == LENDLE_FMT_SCANF));
+        // an owner in the `...` of a function that isn't known to only
+        // lend it (libc, a printf- or scanf-style format): it may take it
+        // (va_arg into an owner), and nothing says so (fail closed, h67).
+        // What it holds afterwards is unknown, so nothing follows on.
+        if (direct && sig->variadic && !sig->system && sig->format == LENDLE_FMT_NONE &&
+            (ann_own(&v.ann) || v.k == V_OWN || v.own_temp) && v.k != V_NULL && !v.derived) {
+          if (F->reporting)
+          {
+            struct LT(sbuf, r) b = {NULL, 0, 0};
+            sb_add(F->A, &b, v.has_place ? "'" : "the result of '");
+            sb_add(F->A, &b, v.has_place ? place_name(F, v.place) : callee_name(F, v.callee, "a call"));
+            sb_add(F->A, &b, "'");
+            err(F, aloc, LENDLE_D_VariadicOwner, 2, b.s, callee_name(F, sig->name, "the callee"));
+          }
+          if (v.has_place) {
+            erase_sub(F, S, v.place);
+            set_own(F, S, v.place, UNKNOWN, aloc);
+          }
+          continue;
+        }
       }
       if (pa.is_ptr && pa.kind == LENDLE_PK_OWN) {
         struct dest d = {DEST_PARAM, sig->name};

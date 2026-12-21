@@ -85,12 +85,17 @@ struct lendle_field {
 };
 
 // A callee as declared: the redeclaration whose annotations count.
+enum lendle_format { LENDLE_FMT_NONE, LENDLE_FMT_PRINTF, LENDLE_FMT_SCANF };
+
 struct lendle_sig {
   lendle_id name;
   struct lendle_list params; // parameter types
   lendle_id ret;             // return type
   bool annotated;        // some parameter or the result has an annotation
   bool variadic;
+  // a format attribute (enum lendle_format): what it does with the
+  // arguments in its `...` (printf reads them; scanf writes through them)
+  uint8_t format;
   bool mark;    // region_mark
   bool release; // region_release
   // its body (or a function it calls, in this translation unit) stores into
@@ -316,6 +321,7 @@ enum lendle_diag_kind {
   // fail closed: what lendle can't name is an error, never silence
   LENDLE_D_Untracked, LENDLE_D_UntrackedStore, LENDLE_D_UntrackedEffect, LENDLE_D_UntrackedType,
   LENDLE_D_AnnArg, LENDLE_D_UntrackedFnConv, LENDLE_D_RepointedParam, LENDLE_D_NestDepth,
+  LENDLE_D_VariadicOwner,
   // notes
   LENDLE_N_MovedHere, LENDLE_N_FreedHere, LENDLE_N_BorrowHere, LENDLE_N_UsedLater, LENDLE_N_DeclaredHere,
   LENDLE_N_AllocHere, LENDLE_N_RegionOpened, LENDLE_N_Info,

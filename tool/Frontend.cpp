@@ -206,6 +206,7 @@ static const DiagSpec kDiags[] = {
     {DiagnosticsEngine::Error, "lendle can't tell which function %0 is, so it can't check its conversion to a function pointer type with annotations: convert the function by name or use unsafe [untracked-fnptr]"},
     {DiagnosticsEngine::Error, "'%0' has a contract ('%1') about what the caller passed, so lendle can't check it once '%0' points elsewhere: use another variable for the new target [repointed-param]"},
     {DiagnosticsEngine::Error, "'%0' holds owned fields nested more than %1 structs deep by value, past what lendle tracks: flatten it, or hold the inner struct by pointer [nesting-depth]"},
+    {DiagnosticsEngine::Error, "lendle can't tell whether '%1' takes the owner passed in its '...' (%0; only libc and printf- or scanf-style functions are known to lend them): pass it as a named parameter or use unsafe [untracked-effect]"},
     {DiagnosticsEngine::Note, "moved here"},
     {DiagnosticsEngine::Note, "freed here"},
     {DiagnosticsEngine::Note, "borrow of '%0' created here"},
@@ -746,6 +747,14 @@ struct TUBuilder {
     s.annotated = sigHasAnn(best);
     s.system_first = inSystem(FD->getFirstDecl()->getLocation());
     s.variadic = FD->isVariadic();
+    for (const FunctionDecl *R : FD->redecls())
+      for (const auto *FA : R->specific_attrs<FormatAttr>()) {
+        llvm::StringRef k = FA->getType()->getName();
+        if (k.contains("printf") || k == "NSString" || k == "strftime" || k == "strfmon")
+          s.format = LENDLE_FMT_PRINTF;
+        else if (k.contains("scanf"))
+          s.format = LENDLE_FMT_SCANF;
+      }
     s.mark = hasDeclAnnotation(FD, "lendle.region_mark");
     s.release = hasDeclAnnotation(FD, "lendle.region_release");
     s.system = inSystem(best->getLocation());
