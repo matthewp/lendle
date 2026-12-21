@@ -23,10 +23,10 @@ are empty macros.</p>
 <pre class=decls>
 #include "lendle.h"
 
-/* p owns its memory: whoever holds it must free it */
+/* p owns its memory and must free it */
 char *own p;
 
-/* any other pointer borrows: const to read, plain to write */
+/* borrows: const reads, plain writes */
 size_t count(const char *s);
 void upcase(char *s);
 </pre>
