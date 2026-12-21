@@ -47,6 +47,6 @@ that changes something here: root directory `site`, deploy command
 downloads wasi-sdk itself). Node is pinned in `.node-version`. Building
 needs no lendle binary; only `check` and `examples` do.
 
-There are no branch previews: `<branch>.lendle.cgull.org` would be two
-levels under cgull.org, which its certificate doesn't cover. To deploy by
-hand, run `npx cf deploy` here.
+Other branches get previews at `https://<branch>.previews.lendle.cgull.org`
+(deploy command `npx cf previews deploy`). To deploy by hand, run
+`npx cf deploy` here.
