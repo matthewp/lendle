@@ -121,6 +121,7 @@ void diag_note(struct diags *D, lendle_loc loc, int kind, int nargs,
 lifetimes(r) struct ann ann_of(const struct LT(tuctx, r) *T, lendle_id type) {
   struct ann a = {0};
   a.lt = LT_NONE;
+  a.lt2 = LT_NONE;
   a.rec = -1;
   if (type < 0)
     return a;
@@ -132,6 +133,7 @@ lifetimes(r) struct ann ann_of(const struct LT(tuctx, r) *T, lendle_id type) {
   a.kind = t->kind;
   a.inner_kind = t->inner_kind;
   a.lt = t->lt;
+  a.lt2 = t->lt2;
   a.rec = t->rec;
   a.args = t->args;
   a.is_uninit = t->is_uninit;
@@ -145,6 +147,11 @@ lifetimes(r) struct ann ann_of(const struct LT(tuctx, r) *T, lendle_id type) {
 lifetimes(r) const char *ref(r) lt_name(const struct LT(tuctx, r) *T, lendle_id lt) {
   if (lt == LT_FAILED)
     return "?";
+  // named after a parameter (ref(bk)): its name
+  if (lt <= LT_PNAME && lt > LT_PNAME - 0x0fffffff && (uint32_t)(LT_PNAME - lt) < T->tu->nstrs)
+    return T->tu->strs[LT_PNAME - lt];
+  if (lt_ownp(lt) && (uint32_t)(LT_OWNP - lt) < T->tu->nstrs)
+    return T->tu->strs[LT_OWNP - lt];
   if (lt < 0)
     return "_";
   const char *s = T->tu->strs[lt];
@@ -226,6 +233,149 @@ static struct effect lower_param(const struct ann *a, lendle_id ilt, bool checke
   else if (a->when == LENDLE_WHEN_ERR)
     e.post[0] = POST_UNTOUCHED;
   return e;
+}
+
+// ---------------------------------------------------------------------------
+// Lifetimes named after a parameter or the result (docs/core.md, "Borrows
+// tied to a parameter or the result")
+
+// A struct with a mutably borrowed field (mut(a)), by value at any depth.
+static bool rec_mut_field(const struct lendle_tu *tu, lendle_id rec) {
+  if (rec < 0)
+    return false;
+  const struct lendle_record *R = &tu->records[rec];
+  for (uint32_t i = 0; i < R->fields.n; i++) {
+    lendle_id ft = tu->fields[R->fields.v[i]].type;
+    if (ft < 0)
+      continue;
+    const struct lendle_type *t = &tu->types[ft];
+    if (t->is_ptr && t->kind == LENDLE_PK_MUT)
+      return true;
+    if (!t->is_ptr && t->rec >= 0 && t->rec != rec && rec_mut_field(tu, t->rec))
+      return true;
+  }
+  return false;
+}
+
+// The parameter that lifetime name l, written in slot `slot` (a parameter,
+// or np for the result), names, or -1.
+static int32_t names_param(const struct lendle_sig *b, uint32_t slot, lendle_id l) {
+  if (l < 0 || !b->pnames)
+    return -1;
+  struct lendle_list nm = b->pnames[slot];
+  for (uint32_t k = 0; k < nm.n && k < b->params.n; k++)
+    if (nm.v[k] == l)
+      return (int32_t)k;
+  return -1;
+}
+
+lifetimes(r) static void tie_error(struct LT(sig, r) *s, uint8_t kind, int32_t slot,
+                                   int32_t param) {
+  if (s->tie_err != TE_NONE)
+    return;
+  s->tie_err = kind;
+  s->tie_slot = slot;
+  s->tie_param = param;
+}
+
+// An input lifetime (one a result may be elided from): not 'static or
+// 'region, not 'return, nor what an owned parameter owns.
+lifetimes(r) static bool in_lt(const struct LT(tuctx, r) *T, lendle_id l) {
+  return l != T->s_static && l != T->s_region && l != T->s_return && !lt_ownp(l) &&
+         l != LT_FAILED && l != LT_NONE;
+}
+
+// The name a slot's lifetime gives each parameter it names (the first).
+lifetimes(r) static void note_names(const struct LT(tuctx, r) *T, const struct lendle_sig *b,
+                                    lendle_id *refname, uint32_t slot, const struct ann *a,
+                                    lendle_id ty) {
+  const struct lendle_tu *tu = T->tu;
+  lendle_id ls[4] = {a->lt, LT_NONE, LT_NONE, LT_NONE};
+  lendle_id pt = ty >= 0 && a->is_ptr && !a->fn_ptr ? tu->types[ty].pointee : -1;
+  struct lendle_list args = a->args;
+  if (pt >= 0) {
+    ls[1] = tu->types[pt].lt;
+    ls[2] = tu->types[pt].lt2;
+    if (!args.n && tu->types[pt].is_ptr)
+      args = tu->types[pt].args;
+  }
+  for (uint32_t k = 0; k < 3 + args.n; k++) {
+    lendle_id l = k < 3 ? ls[k] : args.v[k - 3];
+    int32_t m = names_param(b, slot, l);
+    if (m >= 0 && refname[m] < 0)
+      refname[m] = l;
+  }
+}
+
+// Parameter k's own lifetime, following ties (ref(bk) on p is bk's): a
+// borrow's (named, elided, or named after it when another slot names it),
+// what an owned parameter owns (when named), LT_NONE for the rest.
+lifetimes(r) static lendle_id param_lt(const struct LT(tuctx, r) *T, const struct lendle_sig *b,
+                                       struct LT(sig, r) *s, const lendle_id *refname, uint8_t *st,
+                                       lendle_id *pl, uint32_t k) {
+  if (st[k] == 2)
+    return pl[k];
+  if (st[k] == 1) {
+    tie_error(s, TE_CYCLE, (int32_t)k, (int32_t)k);
+    return LT_FAILED;
+  }
+  st[k] = 1;
+  struct ann a = s->params[k];
+  lendle_id r = LT_NONE;
+  if (ann_own(&a) && !a.is_array)
+    r = refname[k] >= 0 ? LT_OWNP - refname[k] : LT_NONE;
+  else if (a.is_ptr && !a.fn_ptr && a.kind != LENDLE_PK_OWN) {
+    lendle_id l = a.lt;
+    int32_t m = names_param(b, k, l);
+    if (a.lt2 != LT_NONE)
+      tie_error(s, TE_INOUT, (int32_t)k, m);
+    if (m == (int32_t)k)
+      m = -1, l = T->s_under; // ref(p) on p itself: its own lifetime
+    if (m >= 0) {
+      s->tie[k] = m;
+      r = param_lt(T, b, s, refname, st, pl, (uint32_t)m);
+      struct ann ma = s->params[m];
+      if (!ma.is_ptr || ma.fn_ptr) {
+        tie_error(s, TE_NOT_PTR, (int32_t)k, m);
+        r = LT_FAILED;
+      }
+    } else if (l == T->s_return) {
+      tie_error(s, TE_RETURN_INPUT, (int32_t)k, -1);
+      r = LT_FAILED;
+    } else if (l == T->s_under || l == LT_NONE)
+      r = refname[k] >= 0 ? LT_PNAME - refname[k] : elided(k, -1);
+    else
+      r = l;
+  } else if (refname[k] >= 0 && a.is_ptr && !a.fn_ptr)
+    r = LT_PNAME - refname[k]; // an array own: named, but owns many
+  st[k] = 2;
+  pl[k] = r;
+  return r;
+}
+
+// Lifetime l written in slot `slot`, with a parameter's name replaced by
+// that parameter's lifetime (*tie: which one). In the result (out), what
+// an owned parameter owns can't be named: the function takes it.
+lifetimes(r) static lendle_id sub_lt(const struct LT(tuctx, r) *T, const struct lendle_sig *b,
+                                     struct LT(sig, r) *s, const lendle_id *pl, uint32_t slot,
+                                     lendle_id l, bool out, int32_t *tie) {
+  int32_t m = names_param(b, slot, l);
+  if (m < 0)
+    return l;
+  if (tie)
+    *tie = m;
+  struct ann ma = s->params[m];
+  if (!ma.is_ptr || ma.fn_ptr) {
+    tie_error(s, TE_NOT_PTR, (int32_t)slot, m);
+    return LT_FAILED;
+  }
+  lendle_id r = pl[m];
+  if (out && (lt_ownp(r) || (ann_own(&ma) && !ma.is_array))) {
+    tie_error(s, TE_OWN_OUT, (int32_t)slot, m);
+    return LT_FAILED;
+  }
+  (void)T;
+  return r == LT_NONE ? LT_FAILED : r;
 }
 
 lifetimes(r) static void build_sig(const struct arena *ref(r) A,
@@ -418,15 +568,46 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
   // so only what *out held already (or 'static data) may be stored there,
   // and a result can't be elided from it and another input.
   bool checked = !b->system && !b->unsafe_file && !b->is_main;
+  // Lifetimes named after a parameter (ref(bk)) or the result
+  // (ref(return)): docs/core.md, "Borrows tied to a parameter or the
+  // result". First the name each named parameter goes by, then each
+  // parameter's own lifetime (following ties: ref(bk) on p is bk's), then
+  // every slot's lifetimes with the names replaced.
+  uint32_t np = s->np;
+  s->tie = arena_alloc(A, (np + 1) * sizeof(int32_t));
+  s->itie = arena_alloc(A, (np + 1) * sizeof(int32_t));
+  s->atie = arena_alloc(A, (np + 1) * sizeof(int32_t));
+  s->retout = arena_zalloc(A, np + 1);
+  s->inout = arena_zalloc(A, np + 1);
+  s->ret_tied = s->ret_tie_mut = false;
+  s->tie_err = TE_NONE;
+  s->tie_slot = s->tie_param = -1;
+  lendle_id *refname = arena_alloc(A, (np + 1) * sizeof(lendle_id));
+  lendle_id *pl = arena_alloc(A, (np + 1) * sizeof(lendle_id));
+  uint8_t *st = arena_zalloc(A, np + 1);
+  for (uint32_t i = 0; i < np; i++) {
+    s->tie[i] = s->itie[i] = s->atie[i] = -1;
+    refname[i] = -1;
+  }
+  for (uint32_t i = 0; i <= np; i++) {
+    lendle_id ty = i < np ? b->params.v[i] : b->ret;
+    struct ann a = i < np ? s->params[i] : s->ret;
+    note_names(T, b, refname, i, &a, ty);
+  }
+  for (uint32_t i = 0; i < np; i++)
+    param_lt(T, b, s, refname, st, pl, i);
   struct LT(ivec, r) inputs = {NULL, 0, 0};
+  lendle_id *mut(r) *argv = arena_alloc(A, (np + 1) * sizeof(lendle_id *));
   for (uint32_t i = 0; i < s->np; i++) {
     struct ann a = s->params[i];
     bool borrow = ann_borrow(&a);
-    lendle_id l = a.lt;
-    if (borrow && l == T->s_under)
-      l = elided(i, -1);
-    s->plt[i] = borrow ? l : LT_NONE;
-    if (borrow && l != T->s_static && l != T->s_region && !lt_input(&inputs, l))
+    lendle_id l = borrow ? pl[i] : LT_NONE;
+    s->plt[i] = l;
+    // (the contract's annotation: a tie's resolved lifetime when it has a
+    // name ('static, 'region, a declared one), else elided)
+    if (borrow && s->tie[i] >= 0)
+      s->params[i].lt = l >= 0 ? l : T->s_under;
+    if (borrow && in_lt(T, l) && !lt_input(&inputs, l))
       ivec_push(A, &inputs, l);
     s->ilt[i] = LT_NONE;
     lendle_id pt = a.is_ptr && !a.fn_ptr ? tu->types[b->params.v[i]].pointee : -1;
@@ -437,8 +618,22 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
                                                             : LT_NONE;
       if (il == T->s_under)
         il = elided(i, 4094);
+      int32_t m = -1;
+      il = sub_lt(T, b, s, pl, i, il, false, &m);
+      if (m >= 0)
+        s->itie[i] = m;
+      if (ia.lt2 != LT_NONE) {
+        // ref(x, return): in tied to x (an owned parameter), out to the
+        // (owned) result
+        if (ia.lt2 == T->s_return && m >= 0 && ann_own(&s->params[m]) &&
+            !s->params[m].is_array && ann_borrow(&ia)) {
+          il = T->s_return;
+          s->inout[i] = true;
+        } else
+          tie_error(s, TE_INOUT, i, m);
+      }
       s->ilt[i] = il;
-      if (il != LT_NONE && il != T->s_static && il != T->s_region && !lt_input(&inputs, il))
+      if (il != LT_NONE && in_lt(T, il) && !lt_input(&inputs, il))
         ivec_push(A, &inputs, il);
     }
     // T **out to a struct with lifetimes (struct LT(view, a) *own *uninit
@@ -451,12 +646,20 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
       lendle_id x = a.args.v[j];
       if (x == T->s_under)
         x = elided(i, (int32_t)j);
+      int32_t m = -1;
+      x = sub_lt(T, b, s, pl, i, x, false, &m);
+      if (m >= 0 && s->atie[i] < 0)
+        s->atie[i] = m;
+      // (a struct passed by value can't borrow from a result that doesn't
+      // exist yet)
+      if (x == T->s_return && !a.is_ptr)
+        tie_error(s, TE_RETURN_INPUT, i, -1);
       args[j] = x;
-      if (x != T->s_static && x != T->s_region && !lt_input(&inputs, x))
+      if (in_lt(T, x) && !lt_input(&inputs, x))
         ivec_push(A, &inputs, x);
     }
-    s->pargs[i].v = args;
     s->pargs[i].n = a.args.n;
+    argv[i] = args;
   }
   if (s->ret_inferred) {
     if (inputs.n == 1) {
@@ -477,10 +680,27 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
     }
   }
   bool failed = false;
-  s->rlt = ann_borrow(&s->ret) ? resolve_out(T, &inputs, &failed, s->ret.lt) : LT_NONE;
+  // (the result's lifetimes may name a parameter, never an owned one,
+  // whose memory the function takes, nor the result itself)
+  if (s->ret.lt2 != LT_NONE)
+    tie_error(s, TE_INOUT, (int32_t)np, -1);
+  lendle_id rl = ann_borrow(&s->ret) ? sub_lt(T, b, s, pl, np, s->ret.lt, true, NULL) : LT_NONE;
+  if (rl == T->s_return) {
+    tie_error(s, TE_RETURN_RESULT, (int32_t)np, -1);
+    rl = LT_FAILED;
+  }
+  s->rlt = ann_borrow(&s->ret) ? resolve_out(T, &inputs, &failed, rl) : LT_NONE;
+  if (ann_borrow(&s->ret) && rl != s->ret.lt)
+    s->ret.lt = s->rlt >= 0 ? s->rlt : T->s_under;
   lendle_id *rargs = arena_alloc(A, (s->ret.args.n + 1) * sizeof(lendle_id));
-  for (uint32_t j = 0; j < s->ret.args.n; j++)
-    rargs[j] = resolve_out(T, &inputs, &failed, s->ret.args.v[j]);
+  for (uint32_t j = 0; j < s->ret.args.n; j++) {
+    lendle_id x = sub_lt(T, b, s, pl, np, s->ret.args.v[j], true, NULL);
+    if (x == T->s_return) {
+      tie_error(s, TE_RETURN_RESULT, (int32_t)np, -1);
+      x = LT_FAILED;
+    }
+    rargs[j] = resolve_out(T, &inputs, &failed, x);
+  }
   s->rargs.v = rargs;
   s->rargs.n = s->ret.args.n;
   // T *ref(a) *f(...): the lifetime of the borrow the result points to
@@ -489,12 +709,52 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
   if (rpt >= 0 && tu->types[rpt].is_ptr && !tu->types[rpt].fn_ptr) {
     struct ann ia = ann_of(T, rpt);
     bool f2 = false;
-    if (ann_borrow(&ia))
-      s->rilt = resolve_out(T, &inputs, &f2, ia.lt);
+    if (ia.lt2 != LT_NONE)
+      tie_error(s, TE_INOUT, (int32_t)np, -1);
+    if (ann_borrow(&ia)) {
+      lendle_id x = sub_lt(T, b, s, pl, np, ia.lt, true, NULL);
+      if (x == T->s_return) {
+        tie_error(s, TE_RETURN_RESULT, (int32_t)np, -1);
+        x = LT_FAILED;
+      }
+      s->rilt = resolve_out(T, &inputs, &f2, x);
+    }
     if (f2)
       s->rilt = LT_NONE;
   }
   s->elision_failed = failed;
+  // 'return in a parameter: what an out-parameter points to (or the
+  // struct it fills) borrows from the result. A borrowed result: its
+  // lifetime. An owned one: the memory the caller gets back (retout; the
+  // caller ties it to where it stores the result). Anything else has no
+  // result to borrow from.
+  for (uint32_t i = 0; i < np; i++) {
+    bool any = s->ilt[i] == T->s_return;
+    for (uint32_t j = 0; j < s->pargs[i].n; j++)
+      any = any || argv[i][j] == T->s_return;
+    if (!any)
+      continue;
+    if (ann_own(&s->ret) && !s->ret.is_array) {
+      s->retout[i] = true;
+      s->ret_tied = true;
+      // (a mutable borrow of it: a mut(return) cursor, or a struct with
+      // a mutable borrowed field)
+      lendle_id pt = tu->types[b->params.v[i]].pointee;
+      struct ann ia = pt >= 0 ? ann_of(T, pt) : s->params[i];
+      if ((s->ilt[i] == T->s_return && ia.kind == LENDLE_PK_MUT) ||
+          (s->ilt[i] != T->s_return && rec_mut_field(tu, s->params[i].rec)))
+        s->ret_tie_mut = true;
+    } else if (ann_borrow(&s->ret) && s->rlt != LT_FAILED && s->rlt != LT_NONE) {
+      if (s->ilt[i] == T->s_return)
+        s->ilt[i] = s->rlt;
+      for (uint32_t j = 0; j < s->pargs[i].n; j++)
+        if (argv[i][j] == T->s_return)
+          argv[i][j] = s->rlt;
+    } else
+      tie_error(s, TE_RETURN_RESULT, (int32_t)i, -1);
+  }
+  for (uint32_t i = 0; i < np; i++)
+    s->pargs[i].v = argv[i];
 
   // Status-correlated effects: what success is. A pointer result succeeds
   // when it isn't NULL, unless ok_if/ok_unless says otherwise; anything
@@ -541,20 +801,75 @@ static bool lt_declared(struct lendle_list declared, lendle_id lt) {
   return false;
 }
 
+// A lifetime name that names a parameter of declaration FD, or the
+// result (ref(bk), ref(return)): resolved by build_sig, not declared.
+lifetimes(r) static bool lt_named(const struct LT(tuctx, r) *T, const struct lendle_decl *fd,
+                                  lendle_id lt) {
+  if (!fd)
+    return false;
+  if (lt == T->s_return)
+    return true;
+  for (uint32_t k = 0; k < fd->nparams; k++)
+    if (fd->params[k].name == lt && !lt_declared(fd->lts, lt))
+      return true;
+  return false;
+}
+
 lifetimes(r) static void check_lt(const struct LT(tuctx, r) *T, struct diags *D,
-                                  struct lendle_list declared, lendle_id lt, lendle_loc loc) {
+                                  struct lendle_list declared, lendle_id lt, lendle_loc loc,
+                                  const struct lendle_decl *fd) {
   if (lt == LT_NONE || lt == T->s_under || lt == T->s_static || lt == T->s_region)
     return;
-  if (!lt_declared(declared, lt))
+  if (!lt_declared(declared, lt) && !lt_named(T, fd, lt))
     diag_error(D, loc, LENDLE_D_UndeclaredLt, 1, T->tu->strs[lt], NULL);
 }
 
 lifetimes(r) static void check_lts(const struct LT(tuctx, r) *T, struct diags *D,
                                    struct lendle_list declared, const struct ann *a,
-                                   lendle_loc loc) {
-  check_lt(T, D, declared, a->lt, loc);
+                                   lendle_loc loc, const struct lendle_decl *fd) {
+  check_lt(T, D, declared, a->lt, loc, fd);
+  check_lt(T, D, declared, a->lt2, loc, fd);
   for (uint32_t i = 0; i < a->args.n; i++)
-    check_lt(T, D, declared, a->args.v[i], loc);
+    check_lt(T, D, declared, a->args.v[i], loc, fd);
+}
+
+// What a tie the contract can't have says (enum tie_err).
+lifetimes(r) static void tie_message(const struct LT(tuctx, r) *T, const struct lendle_decl *d,
+                                     const struct LT(sig, r) *s, char *buf, size_t n) {
+  const struct lendle_tu *tu = T->tu;
+  const char *slot = s->tie_slot >= 0 && (uint32_t)s->tie_slot < d->nparams
+                         ? tu->strs[d->params[s->tie_slot].name]
+                         : "the result";
+  const char *named = s->tie_param >= 0 && (uint32_t)s->tie_param < d->nparams
+                          ? tu->strs[d->params[s->tie_param].name]
+                          : "?";
+  switch (s->tie_err) {
+  case TE_NOT_PTR:
+    snprintf(buf, n, "'%s' borrows from parameter '%s', which isn't a pointer", slot, named);
+    break;
+  case TE_OWN_OUT:
+    snprintf(buf, n, "the result can't borrow from '%s': the function takes it (own), so nothing "
+                     "borrowed from it outlives the call (tie an out-parameter to the result "
+                     "instead: ref(return))", named);
+    break;
+  case TE_CYCLE:
+    snprintf(buf, n, "'%s' borrows from itself through other parameters", slot);
+    break;
+  case TE_RETURN_INPUT:
+    snprintf(buf, n, "'%s' comes in before there is a result to borrow from: only what an "
+                     "out-parameter points to can borrow from the result (T *ref(return) *out, "
+                     "struct LT(s, return) *out)", slot);
+    break;
+  case TE_RETURN_RESULT:
+    snprintf(buf, n, "%s%s%s can't borrow from the result: ref(return) needs a pointer result and "
+                     "goes on what an out-parameter points to", s->tie_slot >= 0 && (uint32_t)s->tie_slot < s->np ? "'" : "",
+             slot, s->tie_slot >= 0 && (uint32_t)s->tie_slot < s->np ? "'" : "");
+    break;
+  default:
+    snprintf(buf, n, "ref(x, return) on '%s': it goes on what an out-parameter points to "
+                     "(T *ref(x, return) *p), with x an owned parameter and an owned result", slot);
+    break;
+  }
 }
 
 static bool needs_ann(const struct ann *a) {
@@ -630,17 +945,29 @@ lifetimes(r) static void check_decl(const struct LT(tuctx, r) *T, struct diags *
     for (uint32_t i = 0; i < d->nparams; i++) {
       const struct lendle_param *p = &d->params[i];
       struct ann a = ann_of(T, p->type);
-      check_lts(T, D, d->lts, &a, p->loc);
+      check_lts(T, D, d->lts, &a, p->loc, d);
       // T *ref(a) *out: the pointer it points to
       lendle_id pt = p->type >= 0 ? tu->types[p->type].pointee : -1;
       if (a.is_ptr && pt >= 0 && tu->types[pt].is_ptr) {
         struct ann ia = ann_of(T, pt);
-        check_lts(T, D, d->lts, &ia, p->loc);
+        check_lts(T, D, d->lts, &ia, p->loc, d);
       }
     }
     struct ann r = ann_of(T, d->type);
-    check_lts(T, D, d->lts, &r, d->loc);
+    check_lts(T, D, d->lts, &r, d->loc, d);
     const struct LT(sig, r) *s = &T->sigs[d->sig];
+    if (s->tie_err != TE_NONE) {
+      char buf[400];
+      tie_message(T, d, s, buf, sizeof buf);
+      lendle_loc at = s->tie_slot >= 0 && (uint32_t)s->tie_slot < d->nparams
+                          ? d->params[s->tie_slot].loc
+                          : d->loc;
+      diag_error(D, at, LENDLE_D_TieBad, 2, tu->strs[d->name], buf);
+    }
+    // (lifetimes(return) would hide what ref(return) means)
+    if (lt_declared(d->lts, T->s_return))
+      diag_error(D, d->loc, LENDLE_D_TieBad, 2, tu->strs[d->name],
+                 "'return' names the result's lifetime (ref(return)), not one to declare");
     if (d->sig_loc && redecl_differs(T, d, true)) {
       if (diag_error(D, d->loc, LENDLE_D_RedeclMismatch, 1, tu->strs[d->name], NULL))
         diag_note(D, d->sig_loc, LENDLE_N_Info, 1, "the definition, whose annotations calls in this file are checked against, is here", NULL);
@@ -704,7 +1031,11 @@ lifetimes(r) static void check_decl(const struct LT(tuctx, r) *T, struct diags *
                      tu->strs[tu->records[a.rec].name]);
           break;
         }
-      check_lts(T, D, rec->lts, &a, f->loc);
+      check_lts(T, D, rec->lts, &a, f->loc, NULL);
+      if (a.lt2 != LT_NONE)
+        diag_error(D, f->loc, LENDLE_D_TieBad, 2, tu->strs[rec->name],
+                   "a field has one lifetime: ref(x, return) goes on what an out-parameter "
+                   "points to");
     }
   }
   // Globals aren't tracked, so they need no annotations.
@@ -868,6 +1199,9 @@ int lendle_check(const struct lendle_tu *tu, const struct lendle_options *opts) 
   T.s_static = find_str(tu, "static");
   T.s_region = find_str(tu, "region");
   T.s_under = find_str(tu, "_");
+  T.s_return = find_str(tu, "return");
+  if (T.s_return < 0)
+    T.s_return = -0x7ffffff5; // (matches nothing: no -1000 that another absent name has)
   T.debug = opts->debug;
   T.profile = opts->profile;
   T.sigs = NULL;

@@ -13,6 +13,16 @@
 // T *clear p     a reset function's parameter: it frees every owned field
 //                and leaves it NULL (the struct stays usable, empty)
 //
+// Borrows tied to a parameter or the result (docs/core.md):
+//   ref(p) / mut(p)   p a parameter's name: borrows from what p points to
+//                     (p's lifetime; for an owned p, the memory the
+//                     callee takes with it: a cursor into p's buffer)
+//   ref(return)       on what an out-parameter points to (T *ref(return)
+//                     *out, struct LT(s, return) *out): borrows from the
+//                     result (an owned one: the memory the caller gets back)
+//   ref(p, return)    an in/out cursor (T *ref(p, return) *cur): comes in
+//                     borrowing owned parameter p, leaves borrowing the result
+//
 // Status-correlated effects (see the README):
 //   ok_if(K) / ok_unless(K)   before a function: it succeeds when its result
 //                             is (is not) K; a pointer result succeeds when
@@ -32,8 +42,8 @@
 //   call.
 #ifdef __LENDLE__
   #define own        [[clang::annotate_type("lendle.own")]]
-  #define ref(a)     [[clang::annotate_type("lendle.ref", #a)]]
-  #define mut(a)     [[clang::annotate_type("lendle.mut", #a)]]
+  #define ref(...)   [[clang::annotate_type("lendle.ref", #__VA_ARGS__)]]
+  #define mut(...)   [[clang::annotate_type("lendle.mut", #__VA_ARGS__)]]
   #define uninit     [[clang::annotate_type("lendle.uninit")]]
   #define drop       [[clang::annotate_type("lendle.drop")]]
   #define clear      [[clang::annotate_type("lendle.clear")]]
@@ -44,8 +54,8 @@
   #define unchecked  _Pragma("lendle unchecked") // deprecated: use unsafe
 #else
   #define own
-  #define ref(a)
-  #define mut(a)
+  #define ref(...)
+  #define mut(...)
   #define uninit
   #define drop
   #define clear

@@ -48,6 +48,7 @@ struct ann {
   bool is_ptr, is_array, fn_ptr, pointee_const;
   uint8_t kind, inner_kind;
   lendle_id lt;  // lifetime name; see the LT_ constants
+  lendle_id lt2; // ref(x, return): the lifetime it leaves with, LT_NONE if none
   lendle_id rec; // struct, -1 if none
   struct lendle_list args;
   bool is_uninit; // T *uninit: what it reaches is initialized through it
@@ -62,7 +63,14 @@ enum {
   LT_FAILED = -2, // elision failed ("?")
   // elided input lifetimes: LT_ELIDED - (param * 4096 + arg + 1); all print "_"
   LT_ELIDED = -3,
+  // a parameter's lifetime named after it (ref(bk), bk a borrow whose own
+  // lifetime is elided): LT_PNAME - (string id of the name); prints 'bk
+  LT_PNAME = -0x20000000,
+  // what an owned parameter owns, for the call (ref(bk), bk own):
+  // LT_OWNP - (string id of the name); prints 'bk
+  LT_OWNP = -0x30000000,
 };
+static inline bool lt_ownp(lendle_id l) { return l <= LT_OWNP && l > LT_OWNP - 0x0fffffff; }
 
 enum { RA_NONE, RA_SAME, RA_COPY };
 
@@ -133,6 +141,22 @@ struct lifetimes(r) sig {
   // (T *ref(a) *out: a), LT_NONE if it doesn't point to one
   lendle_id *mut(r) ilt;
   struct LT(idlist, r) *mut(r) pargs; // resolved struct lifetime arguments
+  // Borrows tied to a parameter by name (ref(bk), docs/core.md): by
+  // parameter, the parameter its own borrow (tie), the pointer it points
+  // to (itie) or a struct lifetime argument (atie) borrows from, else -1
+  int32_t *mut(r) tie;
+  int32_t *mut(r) itie;
+  int32_t *mut(r) atie;
+  // ...and to the result (ref(return), an owned result): by parameter,
+  // what it points to borrows from the result (retout); ref(x, return),
+  // in and out (inout: the caller's pointer is always replaced)
+  bool *mut(r) retout;
+  bool *mut(r) inout;
+  bool ret_tied, ret_tie_mut; // some parameter borrows from the owned result (mutably)
+  // a tie the contract can't have (enum tie_err), for check_decl: the slot
+  // (a parameter, or np for the result) and the parameter it names
+  uint8_t tie_err;
+  int32_t tie_slot, tie_param;
   struct ann ret;
   lendle_id rlt;
   lendle_id rilt; // a pointer result that points to a borrow: that borrow's lifetime
@@ -161,6 +185,8 @@ struct lifetimes(r) sig {
 };
 
 enum { RET_OK, RET_NO_INPUT, RET_SEVERAL };
+enum tie_err { TE_NONE, TE_NOT_PTR, TE_OWN_OUT, TE_CYCLE, TE_RETURN_INPUT, TE_RETURN_RESULT,
+               TE_INOUT };
 // RM_FRESH: new memory whose owned fields hold nothing (malloc, alloc_like);
 // RM_ZEROED: new zeroed memory, owned fields NULL (calloc, zalloc_like);
 // RM_UNLESS_GIVEN: fresh when the call is given no owner (a 'void *own'
@@ -194,6 +220,7 @@ struct lifetimes(r) tuctx {
   const struct lendle_tu *ref(r) tu;
   struct LT(sig, r) *mut(r) sigs; // by lendle_sig id
   lendle_id s_static, s_region, s_under;    // string ids of "static", "region", "_"
+  lendle_id s_return;                       // ...and "return" (ref(return))
   bool debug, profile;
 };
 

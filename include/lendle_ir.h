@@ -63,6 +63,9 @@ struct lendle_type {
   uint8_t kind;       // enum lendle_pk of the outermost pointer
   uint8_t inner_kind; // second level (T *own *own)
   lendle_id lt;           // its lifetime name (string), -1 if none
+  // ref(x, return) on the pointer an out-parameter points to: the
+  // lifetime it leaves with (lt is the one it comes in with), -1 if none
+  lendle_id lt2;
   struct lendle_list args; // struct lifetime arguments (strings)
   lendle_id rec;          // the struct (value or pointee), -1 if none
   lendle_id pointee;      // the type one pointer/array level down, -1 if none
@@ -114,6 +117,12 @@ struct lendle_sig {
   uint8_t ok_rel;
   uint8_t alloc;    // enum lendle_alloc
   int64_t ok_k;
+  // Lifetimes named after a parameter (ref(bk)): by slot (each parameter,
+  // then the result at index params.n), the parameter names of the
+  // declaration that slot's annotations come from, -1 for a name that is
+  // also a declared lifetime (lifetimes(...) wins). NULL: none known (a
+  // function pointer type).
+  const struct lendle_list *ref(static) pnames;
 };
 
 struct lendle_param {
@@ -323,13 +332,14 @@ enum lendle_diag_kind {
   // declarations
   LENDLE_D_NeedAnn, LENDLE_D_UndeclaredLt, LENDLE_D_ElideFail, LENDLE_D_ElideNoInput,
   LENDLE_D_ElideSeveral, LENDLE_D_ReturnOwnNeedsOwn, LENDLE_D_FieldLtArgs, LENDLE_D_RedeclMismatch,
-  LENDLE_D_StatusNoPred, LENDLE_D_StatusNoEffect, LENDLE_D_AllocNoParam,
+  LENDLE_D_StatusNoPred, LENDLE_D_StatusNoEffect, LENDLE_D_AllocNoParam, LENDLE_D_TieBad,
   // limits
   LENDLE_D_GaveUp,
   // fail closed: what lendle can't name is an error, never silence
   LENDLE_D_Untracked, LENDLE_D_UntrackedStore, LENDLE_D_UntrackedEffect, LENDLE_D_UntrackedType,
   LENDLE_D_AnnArg, LENDLE_D_UntrackedFnConv, LENDLE_D_RepointedParam, LENDLE_D_NestDepth,
-  LENDLE_D_VariadicOwner, LENDLE_D_UntrackedAtomic,
+  LENDLE_D_VariadicOwner, LENDLE_D_UntrackedAtomic, LENDLE_D_ResultNotStored,
+  LENDLE_D_OutNotResult,
   // notes
   LENDLE_N_MovedHere, LENDLE_N_FreedHere, LENDLE_N_BorrowHere, LENDLE_N_UsedLater, LENDLE_N_DeclaredHere,
   LENDLE_N_AllocHere, LENDLE_N_RegionOpened, LENDLE_N_Info,

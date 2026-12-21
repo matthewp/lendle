@@ -197,6 +197,7 @@ static const DiagSpec kDiags[] = {
     {DiagnosticsEngine::Error, "'%0' has on_ok or on_err parameters but doesn't return a pointer: say what success is with ok_if(K) or ok_unless(K)"},
     {DiagnosticsEngine::Error, "on_ok/on_err on parameter '%0' of '%1' changes nothing: it applies to own, uninit, drop and clear parameters and T *own *uninit out-parameters"},
     {DiagnosticsEngine::Error, "'%0' is %1 but has no pointer parameter to take"},
+    {DiagnosticsEngine::Error, "in '%0': %1 [annotation-arg]"},
     {DiagnosticsEngine::Error, "lendle gave up on '%0': its dataflow did not settle within the iteration limit, so it is not fully checked"},
     {DiagnosticsEngine::Error, "lendle can't track the owned pointer read through %0, so it can't %1 it: name the owner as a plain place (x, x.f, p->f, *p, a[i]) or use unsafe [untracked-place]"},
     {DiagnosticsEngine::Error, "lendle can't track the owner this assigns to (reached through %0), so it can't tell what it overwrites: name it as a plain place (x, x.f, p->f, *p, a[i]) or use unsafe [untracked-place]"},
@@ -208,6 +209,8 @@ static const DiagSpec kDiags[] = {
     {DiagnosticsEngine::Error, "'%0' holds owned fields nested more than %1 structs deep by value, past what lendle tracks: flatten it, or hold the inner struct by pointer [nesting-depth]"},
     {DiagnosticsEngine::Error, "lendle can't tell whether '%1' takes the owner passed in its '...' (%0; only libc and printf- or scanf-style functions are known to lend them): pass it as a named parameter or use unsafe [untracked-effect]"},
     {DiagnosticsEngine::Error, "lendle can't follow what this atomic builtin does to the pointer it reaches ('%0'; it has no signature lendle can check): use a plain load or store, or unsafe [untracked-effect]"},
+    {DiagnosticsEngine::Error, "the result of '%0' is what %1 borrows from (ref(return)), so it must be assigned to a variable or a field, or returned: lendle can't follow it anywhere else [untracked-place]"},
+    {DiagnosticsEngine::Error, "'%0' borrows from '%1', which this return doesn't return: what a ref(return) out-parameter points to must be inside the result"},
     {DiagnosticsEngine::Note, "moved here"},
     {DiagnosticsEngine::Note, "freed here"},
     {DiagnosticsEngine::Note, "borrow of '%0' created here"},
@@ -267,7 +270,8 @@ struct TUBuilder {
   // per canonical declaration: what is merged from all its redeclarations
   // (computed once, so a function declared n times costs O(n), p06)
   llvm::DenseMap<const FunctionDecl *, const FunctionDecl *> bestCache;
-  llvm::DenseMap<std::pair<const FunctionDecl *, int>, QualType> slotCache;
+  llvm::DenseMap<std::pair<const FunctionDecl *, int>, const FunctionDecl *> slotCache;
+  std::deque<std::vector<lendle_list>> nameLists;
   llvm::DenseMap<const FunctionDecl *, lendle_list> ltsCache;
   lendle_list fnLifetimes(const FunctionDecl *FD) {
     const FunctionDecl *key = FD->getCanonicalDecl();
@@ -475,6 +479,7 @@ struct TUBuilder {
     t.kind = (uint8_t)a.kind;
     t.inner_kind = (uint8_t)a.innerKind;
     t.lt = a.lt.empty() ? -1 : str(a.lt);
+    t.lt2 = a.lt2.empty() ? -1 : str(a.lt2);
     t.args = strList(a.args);
     t.rec = -1;
     t.pointee = -1;
@@ -619,15 +624,22 @@ struct TUBuilder {
   // from bestDecl. So a header that says `T *uninit p` binds a definition
   // that says `T *p`.
   QualType slotType(const FunctionDecl *FD, int i) {
+    const FunctionDecl *R = slotDecl(FD, i);
+    if (i < 0)
+      return writtenResult(R);
+    return (unsigned)i < R->getNumParams() ? R->getParamDecl(i)->getType() : QualType();
+  }
+  // The declaration slot i's annotations come from.
+  const FunctionDecl *slotDecl(const FunctionDecl *FD, int i) {
     auto key = std::make_pair(FD->getCanonicalDecl(), i);
     auto it = slotCache.find(key);
     if (it != slotCache.end())
       return it->second;
-    QualType t = slotTypeUncached(FD, i);
-    slotCache[key] = t;
-    return t;
+    const FunctionDecl *R = slotDeclUncached(FD, i);
+    slotCache[key] = R;
+    return R;
   }
-  QualType slotTypeUncached(const FunctionDecl *FD, int i) {
+  const FunctionDecl *slotDeclUncached(const FunctionDecl *FD, int i) {
     auto at = [&](const FunctionDecl *R) -> QualType {
       if (i < 0)
         return writtenResult(R);
@@ -635,7 +647,7 @@ struct TUBuilder {
     };
     const FunctionDecl *Def = FD->getDefinition();
     if (Def && annotatedDeep(at(Def)))
-      return at(Def);
+      return Def;
     const FunctionDecl *pick = nullptr;
     for (const FunctionDecl *R : FD->redecls()) {
       if (!annotatedDeep(at(R)))
@@ -649,7 +661,24 @@ struct TUBuilder {
           (ps == rs && SM.isBeforeInTranslationUnit(R->getLocation(), pick->getLocation())))
         pick = R;
     }
-    return at(pick ? pick : bestDecl(FD));
+    return pick ? pick : bestDecl(FD);
+  }
+  // The parameter names a lifetime in slot i may name (ref(bk)): those of
+  // the declaration the slot comes from, -1 for one that is also a
+  // declared lifetime (lifetimes(...) wins).
+  lendle_list slotNames(const FunctionDecl *FD, int i) {
+    const FunctionDecl *R = slotDecl(FD, i);
+    lendle_list lts = fnLifetimes(FD);
+    std::vector<lendle_id> v;
+    for (unsigned k = 0; k < R->getNumParams(); k++) {
+      std::string nm = R->getParamDecl(k)->getNameAsString();
+      lendle_id id = nm.empty() ? -1 : str(nm);
+      for (uint32_t j = 0; j < lts.n && id >= 0; j++)
+        if (lts.v[j] == id)
+          id = -1;
+      v.push_back(id);
+    }
+    return list(std::move(v));
   }
 
   // ok_if / ok_unless and the allocator attributes written on R itself.
@@ -784,6 +813,10 @@ struct TUBuilder {
     for (unsigned i = 0; i < best->getNumParams(); i++)
       ps.push_back(typeId(slotType(FD, (int)i)));
     s.params = list(std::move(ps));
+    nameLists.emplace_back();
+    for (unsigned i = 0; i <= best->getNumParams(); i++)
+      nameLists.back().push_back(slotNames(FD, i < best->getNumParams() ? (int)i : -1));
+    s.pnames = nameLists.back().data();
     lendle_id id = (lendle_id)sigs.size();
     sigs.push_back(s);
     sigIds[FD] = id;

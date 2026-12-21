@@ -21,6 +21,7 @@ struct Ann {
   bool fnPtr = false;       // pointer to function (never needs annotations)
   PK kind = PK::None;       // ownership of the outermost pointer
   std::string lt;           // its lifetime name: "a", "_", "static", "region"
+  std::string lt2;          // ref(x, return): the lifetime it leaves with
   bool pointeeConst = false;
   PK innerKind = PK::None;  // second level, for T *own *own and friends
   bool isUninit = false;    // T *uninit p: a mutable borrow of storage to initialize

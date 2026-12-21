@@ -106,7 +106,7 @@ static QualType peel(QualType T, std::vector<const AnnotateTypeAttr *> *out) {
 static void applyPtrAttrs(const std::vector<const AnnotateTypeAttr *> &attrs,
                           PK &kind, std::string &lt, bool *isUninit = nullptr,
                           bool *isDrop = nullptr, bool *isClear = nullptr,
-                          int *when = nullptr) {
+                          int *when = nullptr, std::string *lt2 = nullptr) {
   for (auto *A : attrs) {
     llvm::StringRef n = A->getAnnotation();
     if (n == "lendle.on_ok" || n == "lendle.on_err") {
@@ -128,6 +128,16 @@ static void applyPtrAttrs(const std::vector<const AnnotateTypeAttr *> &attrs,
       lt = A->args_size() ? stringArg(*A->args_begin()) : "_";
       if (lt.empty())
         lt = "_";
+      // ref(x, return): the lifetime it comes in with, and the one it
+      // leaves with (more than two stay one name, which is undeclared)
+      auto parts = splitList(lt);
+      if (parts.size() == 2) {
+        lt = parts[0];
+        if (lt2)
+          *lt2 = parts[1];
+        else
+          lt = parts[0] + ", " + parts[1];
+      }
     }
   }
 }
@@ -181,7 +191,7 @@ Ann readAnn(QualType T) {
   }
   if (auto *PT = dyn_cast<PointerType>(T.getTypePtr())) {
     r.isPtr = true;
-    applyPtrAttrs(attrs, r.kind, r.lt, &r.isUninit, &r.isDrop, &r.isClear, &r.when);
+    applyPtrAttrs(attrs, r.kind, r.lt, &r.isUninit, &r.isDrop, &r.isClear, &r.when, &r.lt2);
     QualType pe = PT->getPointeeType();
     r.pointeeConst = pe.getCanonicalType().isConstQualified();
     r.fnPtr = pe->isFunctionType();
@@ -190,8 +200,8 @@ Ann readAnn(QualType T) {
     applyArgs(pattrs, r.args);
     if (!inner.isNull()) {
       if (isa<PointerType>(inner.getTypePtr())) {
-        std::string dummy;
-        applyPtrAttrs(pattrs, r.innerKind, dummy);
+        std::string dummy, dummy2;
+        applyPtrAttrs(pattrs, r.innerKind, dummy, nullptr, nullptr, nullptr, nullptr, &dummy2);
       }
       r.rec = inner->getAsRecordDecl();
       elideArgs(r);
