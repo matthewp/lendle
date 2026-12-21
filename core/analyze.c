@@ -80,6 +80,7 @@ struct place {
   // but the constant 0, steps, offsets, or copies to or from one that is):
   // what it points to is many elements (find_array_ptrs)
   bool arr;
+  uint8_t pk0; // its first projection (PK_ROOT for a variable): p_proj(p, 0) in O(1)
 };
 
 struct loan {
@@ -256,7 +257,11 @@ struct lifetimes(r) fa {
   // scratch
   struct LT(ivec, r) scope_loan, scope_var; // loans in scope, by loan
   uint32_t *mut(r) loan_stamp;
+  int32_t *mut(r) loan_var; // by loan: the variable in_scope found it in
   uint32_t nstamp, stamp;
+  int32_t *mut(r) sort_l; // scratch for in_scope's sort
+  int32_t *mut(r) sort_v;
+  uint32_t nsort;
   uint32_t *mut(r) block_stamp;
   uint32_t bstamp;
   uint32_t *mut(r) var_stamp;
@@ -459,6 +464,7 @@ lifetimes(r) static int32_t place_child(struct LT(fa, r) *F, int32_t p, uint8_t 
   c.pk = pk;
   c.has_deref = F->places[p].has_deref || pk == PK_DEREF;
   c.has_child = false;
+  c.pk0 = F->places[p].depth == 0 ? pk : F->places[p].pk0;
   F->places[p].has_child = true;
   if (pk == PK_FIELD)
     c.type = F->tu->fields[field].type;
@@ -502,6 +508,8 @@ lifetimes(r) static int32_t p_prefix(const struct LT(fa, r) *F, int32_t p, uint3
 
 // Kind of projection k (0-based) of p.
 lifetimes(r) static uint8_t p_proj(const struct LT(fa, r) *F, int32_t p, uint32_t k) {
+  if (k == 0)
+    return F->places[p].pk0;
   return F->places[p_prefix(F, p, k + 1)].pk;
 }
 
@@ -2444,6 +2452,7 @@ lifetimes(r) static void scope_add(struct LT(fa, r) *F, const struct iset *s,
     if (F->loan_stamp[l] == F->stamp)
       continue;
     F->loan_stamp[l] = F->stamp;
+    F->loan_var[l] = v;
     ivec_push(F->A, &F->scope_loan, l);
     ivec_push(F->A, &F->scope_var, v);
   }
@@ -2458,6 +2467,7 @@ lifetimes(r) static uint32_t in_scope(struct LT(fa, r) *F,
   if (F->nstamp < F->nloans) {
     uint32_t n = F->nloans * 2;
     F->loan_stamp = arena_zalloc(F->A, n * sizeof(uint32_t));
+    F->loan_var = arena_zalloc(F->A, n * sizeof(int32_t));
     F->nstamp = n;
     F->stamp = 0;
   }
@@ -2474,10 +2484,54 @@ lifetimes(r) static uint32_t in_scope(struct LT(fa, r) *F,
     }
   }
   scope_add(F, F->held, -1);
-  // sort by loan (insertion sort: these lists are short)
+  // sort by loan, stably (insertion sort for the usual short lists; a
+  // merge sort for long ones: a struct with thousands of borrowed fields)
   uint32_t n = F->scope_loan.n;
   int32_t *L = F->scope_loan.v;
   int32_t *V = F->scope_var.v;
+  if (n > 32 && F->nloans / 8 <= n) {
+    // most loans are in scope: read them off in order
+    uint32_t k = 0;
+    for (uint32_t l = 0; l < F->nloans; l++)
+      if (F->loan_stamp[l] == F->stamp) {
+        L[k] = (int32_t)l;
+        V[k++] = F->loan_var[l];
+      }
+    if (F->T->profile)
+      prof_add(P_SCOPE, prof_now() - t0);
+    return n;
+  }
+  if (n > 32) {
+    if (F->nsort < n) {
+      F->nsort = n * 2;
+      F->sort_l = arena_alloc(F->A, F->nsort * sizeof(int32_t));
+      F->sort_v = arena_alloc(F->A, F->nsort * sizeof(int32_t));
+    }
+    // (each pass merges runs of w from L into the scratch, then copies back)
+    int32_t *b = F->sort_l, *bv = F->sort_v;
+    for (uint32_t w = 1; w < n; w *= 2) {
+      for (uint32_t lo = 0; lo < n; lo += 2 * w) {
+        uint32_t mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n;
+        uint32_t i = lo, j = mid, k = lo;
+        while (i < mid || j < hi) {
+          if (j >= hi || (i < mid && L[i] <= L[j])) {
+            b[k] = L[i];
+            bv[k++] = V[i++];
+          } else {
+            b[k] = L[j];
+            bv[k++] = V[j++];
+          }
+        }
+      }
+      for (uint32_t i = 0; i < n; i++) {
+        L[i] = b[i];
+        V[i] = bv[i];
+      }
+    }
+    if (F->T->profile)
+      prof_add(P_SCOPE, prof_now() - t0);
+    return n;
+  }
   for (uint32_t i = 1; i < n; i++) {
     int32_t l = L[i], v = V[i];
     uint32_t j = i;
@@ -2634,17 +2688,25 @@ lifetimes(r) static int32_t slot_prefix(const struct LT(fa, r) *F, int32_t p) {
 // hold a value.
 lifetimes(r) static void own_use(struct LT(fa, r) *F, const struct LT(state, r) *S,
                                  int32_t p, lendle_loc loc, bool self, bool free_arg) {
-  uint32_t n = p_depth(F, p);
-  for (uint32_t k = 0; k <= n; k++) {
-    if (k == n && !self)
-      break;
-    int32_t pk = p_prefix(F, p, k);
-    struct ann a = place_ann(F, pk);
+  // the prefix nearest the root that is freed, moved or uninitialized
+  // (walked from P up, so each prefix costs O(1) to reach)
+  int32_t pk = -1;
+  struct owninfo o = {0};
+  for (int32_t q = self ? p : (p_depth(F, p) ? F->places[p].parent : -1); q >= 0;
+       q = F->places[q].depth ? F->places[q].parent : -1) {
+    struct ann a = place_ann(F, q);
     // (an array of owners is not itself a pointer; its elements are
     // untracked)
-    if (!ann_own(&a) || a.is_array || F->places[pk].loose)
+    if (!ann_own(&a) || a.is_array || F->places[q].loose)
       continue;
-    struct owninfo o = lookup_own(F, S, pk);
+    struct owninfo oq = lookup_own(F, S, q);
+    if (oq.bits & (FREED | MOVED | UNINIT)) {
+      pk = q;
+      o = oq;
+    }
+  }
+  if (pk >= 0) {
+    uint32_t k = p_depth(F, pk), n = p_depth(F, p);
     if (o.bits & FREED) {
       if (k == n && free_arg) {
         if (err(F, loc, LENDLE_D_DoubleFree, 1, place_name(F, pk), NULL))
@@ -7896,7 +7958,7 @@ lifetimes(r) void analyze_fn(const struct arena *A, const struct LT(tuctx, r) *T
   F.places = arena_alloc(A, F.cplaces * sizeof(struct place));
   for (uint32_t v = 0; v < fn->nvars; v++) {
     struct place p = {-1, (int32_t)v, -1, fn->vars[v].type, -1, 0, PK_ROOT, false, false, false,
-                      false, false};
+                      false, false, PK_ROOT};
     F.places[v] = p;
   }
   F.nplaces = fn->nvars;
