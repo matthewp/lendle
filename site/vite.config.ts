@@ -6,4 +6,6 @@ import { defineConfig } from "vite";
 // program in src/.
 export default defineConfig({
 	plugins: [cgull(), cloudflare()],
+	// The local preview is shown through a cloudflared quick tunnel.
+	preview: { allowedHosts: [".trycloudflare.com"] },
 });
