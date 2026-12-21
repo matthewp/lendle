@@ -1337,6 +1337,223 @@ fn ctx_ref(d: &Ctx, x: &String) {}"""
         if rparam:
             c.rust = (RC, f"fn f({rparam}) {{ ctx_mut(d, &mut d.x); }}", f"fn f({rparam}) {{ ctx_ref(d, &d.x); }}")
 
+# ---------------------------------------------------------------------------
+# Raw pointers (docs/core.md, "Raw pointers"): a T *raw pointer has no
+# ownership and no loan. Making one, copying it and comparing it are
+# checked code; dereferencing it, or making a borrow or an owner of it,
+# needs unsafe. Rust's *const T / *mut T.
+
+RAWD = """struct rp { int n; };
+struct rh { struct rp *raw r; int k; };
+struct rw { struct rh h; };
+struct ro { struct rp *own o; int k; };
+struct rq { struct ro *raw r; };
+struct rp *raw rp_raw(void);
+struct rp *own rp_new(void);
+void rp_take(struct rp *own p);
+void rp_use(const struct rp *p);
+void rp_set(struct rp *p);
+void rp_keep(struct rp *raw p);
+void vlog(const char *fmt, ...);
+"""
+RRUST = "struct Rp { n: i32 } struct Rh { r: *mut Rp } struct Ro { o: Box<Rp> }"
+
+
+def raw_cells():
+    # where the raw pointer lives: each dereference needs unsafe
+    where = {
+        # ctx: (params, setup, the raw pointer's expression, Rust twin (params, expr) or None)
+        "local": ("void", ["struct rp *raw r = rp_raw();"], "r", ("", "let r: *mut Rp = std::ptr::null_mut();", "r")),
+        "param": ("struct rp *raw r", [], "r", ("r: *mut Rp", "", "r")),
+        "field": ("struct rh *h", [], "h->r", ("h: &mut Rh", "", "h.r")),
+        "nested": ("struct rw *w", [], "w->h.r", None),
+        "heap": ("void", ["struct rh *own q = malloc(sizeof *q);", "if (!q)", "  return;", "q->r = rp_raw();"],
+                 "q->r", None),
+        "result": ("void", [], "rp_raw()", None),
+        "out": ("struct rp *raw *out", [], "(*out)", ("out: &mut *mut Rp", "", "(*out)")),
+        "element": ("void", ["struct rp *raw t[2] = {rp_raw(), rp_raw()};"], "t[1]", None),
+        "global": ("void", [], "g_raw", None),
+        "inferred": ("struct rh *h", ["struct rp *q = h->r;"], "q", None),
+    }
+    for ctx, (params, setup, P, rust) in where.items():
+        fin = ["free(q);"] if ctx == "heap" else []
+        decls = RAWD + ("static struct rp *raw g_raw;\n" if ctx == "global" else "")
+        c = cell("raw_deref", ctx, decls, setup + [f"{P}->n = 1; //!"] + fin,
+                 setup + [f"unsafe {P}->n = 1;"] + fin, "[raw-deref]", bad_params=params)
+        if rust:
+            rp, rs, re = rust
+            c.rust = (RRUST, f"fn f({rp}) {{ {rs} (*{re}).n = 1; }}",
+                      f"fn f({rp}) {{ {rs} unsafe {{ (*{re}).n = 1; }} }}")
+    # how it is dereferenced
+    spell = {
+        "arrow": "r->n = 1;",
+        "star": "(*r).n = 1;",
+        "index": "r[0].n = 1;",
+        "addr": "int *ip = &r->n; (void)ip;",
+        "read": "int x = r->n; (void)x;",
+        "offset": "(r + 1)->n = 1;",
+        "cast": "((struct rp *)r)->n = 1;",
+        "cond": "(k ? r : rp_raw())->n = 1;",
+        "comma": "(rp_use(NULL), r)->n = 1;",
+        "struct_copy": "struct rp c = *r; (void)c;",
+    }
+    for ctx, stmt in spell.items():
+        c = cell("raw_deref_spelling", ctx, RAWD, [stmt + " //!"], ["unsafe " + stmt], "[raw-deref]",
+                 bad_params="struct rp *raw r, int k")
+        if ctx == "star":
+            c.rust = (RRUST, "fn f(r: *mut Rp) { (*r).n = 1; }", "fn f(r: *mut Rp) { unsafe { (*r).n = 1; } }")
+        if ctx == "addr":
+            c.rust = (RRUST, "fn f(r: *mut Rp) { let ip = &mut (*r).n; }",
+                      "fn f(r: *mut Rp) { let ip = unsafe { &mut (*r).n }; }")
+        if ctx == "offset":
+            c.rust = (RRUST, "fn f(r: *mut Rp) { (*r.wrapping_add(1)).n = 1; }",
+                      "fn f(r: *mut Rp) { unsafe { (*r.wrapping_add(1)).n = 1; } }")
+    # making an owner or a borrow of one needs unsafe too
+    conv = {
+        # ctx: (bad lines, ok lines, params, ret)
+        "own_local": (["struct rp *own o = r; //!", "rp_take(o);"],
+                      ["unsafe struct rp *own o = r;", "rp_take(o);"], "struct rp *raw r", "void"),
+        "borrow_local": (["const struct rp *ref(_) b = r; //!", "rp_use(b);"],
+                         ["unsafe const struct rp *ref(_) b = r;", "rp_use(b);"], "struct rp *raw r", "void"),
+        "own_field": (["struct ro v;", "v.o = r; //!", "rp_take(v.o);"],
+                      ["struct ro v;", "unsafe v.o = r;", "rp_take(v.o);"], "struct rp *raw r", "void"),
+        "init_list": (["struct ro v = {r, 0}; //!", "rp_take(v.o);"],
+                      ["unsafe struct ro v = {r, 0};", "rp_take(v.o);"], "struct rp *raw r", "void"),
+        "own_arg": (["rp_take(r); //!"], ["unsafe rp_take(r);"], "struct rp *raw r", "void"),
+        "borrow_arg": (["rp_use(h->r); //!"], ["unsafe rp_use(h->r);"], "struct rh *h", "void"),
+        "mut_arg": (["rp_set(r); //!"], ["unsafe rp_set(r);"], "struct rp *raw r", "void"),
+        "free": (["free(r); //!"], ["unsafe free(r);"], "struct rp *raw r", "void"),
+        "libc": (["memset(r, 0, sizeof *r); //!"], ["unsafe memset(r, 0, sizeof *r);"], "struct rp *raw r", "void"),
+        "variadic": (['vlog("%p", r); //!'], ['unsafe vlog("%p", r);'], "struct rp *raw r", "void"),
+        "cast": (["struct rp *own o = (struct rp *own)r; //!", "rp_take(o);"],
+                 ["unsafe struct rp *own o = (struct rp *own)r;", "rp_take(o);"], "struct rp *raw r", "void"),
+        "return_borrow": (["return h->r; //!"], ["unsafe return h->r;"], "const struct rh *h", "const struct rp *"),
+        "return_own": (["return r; //!"], ["unsafe return r;"], "struct rp *raw r", "struct rp *own"),
+        "out_borrow": (["*out = h->r; //!"], ["unsafe *out = h->r;"],
+                       "struct rh *h, struct rp **out", "void"),
+    }
+    for ctx, (bad, ok, params, ret) in conv.items():
+        c = cell("raw_convert", ctx, RAWD, bad, ok, "needs unsafe", bad_params=params, ret=ret)
+        if ctx == "own_local":
+            c.rust = (RRUST, "fn f(r: *mut Rp) { let o: Box<Rp> = Box::from_raw(r); }",
+                      "fn f(r: *mut Rp) { let o: Box<Rp> = unsafe { Box::from_raw(r) }; }")
+        if ctx == "borrow_local":
+            c.rust = (RRUST, "fn f(r: *const Rp) { let b: &Rp = &*r; }",
+                      "fn f(r: *const Rp) { let b: &Rp = unsafe { &*r }; }")
+        if ctx == "own_arg":
+            c.rust = (RRUST + " fn take(b: Box<Rp>) {}", "fn f(r: *mut Rp) { take(Box::from_raw(r)); }",
+                      "fn f(r: *mut Rp) { take(unsafe { Box::from_raw(r) }); }")
+        if ctx == "return_borrow":
+            c.rust = (RRUST, "fn f(h: &Rh) -> &Rp { &*h.r }", "fn f(h: &Rh) -> &Rp { unsafe { &*h.r } }")
+    # making a raw pointer lends nothing: the source can change while it is
+    # held (a borrow there is an error)
+    src = {
+        # ctx: (params, setup, source lvalue, its write, fin)
+        "local": ("void", ["struct rp x = {1};"], "x", "x.n = 2;", []),
+        "field": ("void", ["struct ro v;", "v.o = rp_new();"], "v.o", "v.o->n = 2;", ["rp_take(v.o);"]),
+        "heap": ("void", ["struct rp *own q = rp_new();"], "q", "q->n = 2;", ["rp_take(q);"]),
+        "param": ("struct rp *p", [], "p", "p->n = 2;", []),
+        "element": ("void", ["struct rp t[2] = {{1}, {2}};"], "&t[1]", "t[1].n = 3;", []),
+    }
+    for ctx, (params, setup, L, write, fin) in src.items():
+        ref = L if L.startswith("&") or ctx in ("field", "heap", "param") else "&" + L
+        c = cell("raw_no_loan", ctx, RAWD,
+                 setup + [f"const struct rp *b = {ref};", write + " //!", "rp_use(b);"] + fin,
+                 setup + [f"struct rp *raw r = {ref};", write, "rp_keep(r);"] + fin,
+                 "because it is borrowed", bad_params=params)
+        if ctx == "heap":
+            c.rust = (RRUST, "fn f() { let mut q = Box::new(Rp { n: 1 }); let b = &*q; q.n = 2; let x = b.n; }",
+                      "fn f() { let mut q = Box::new(Rp { n: 1 }); let r = &*q as *const Rp; q.n = 2; let x = r; }")
+        if ctx == "local":
+            c.rust = (RRUST, "fn f() { let mut x = Rp { n: 1 }; let b = &x; x.n = 2; let _ = b.n; }",
+                      "fn f() { let mut x = Rp { n: 1 }; let r = &x as *const Rp; x.n = 2; let _ = r; }")
+    c = cell("raw_no_loan", "free_owner", RAWD,
+             ["struct rp *own o = rp_new();", "const struct rp *b = o;", "rp_take(o); //!", "rp_use(b);"],
+             ["struct rp *own o = rp_new();", "struct rp *raw r = o;", "rp_take(o);", "rp_keep(r);"],
+             "because it is borrowed")
+    c.rust = (RRUST, "fn f() { let o = Box::new(Rp { n: 1 }); let b = &*o; drop(o); let _ = b.n; }",
+              "fn f() { let o = Box::new(Rp { n: 1 }); let r = &*o as *const Rp; drop(o); let _ = r; }")
+    # ...and moves nothing: an owner copied into one is still owned (and
+    # leaks if nothing frees it)
+    dest = {
+        "local": (["struct rp *raw r = o;", "rp_keep(r);"], "void", "void"),
+        "field": (["struct rh h = {NULL, 0};", "h.r = o;", "rp_keep(h.r);"], "void", "void"),
+        "init_list": (["struct rh h = {o, 0};", "rp_keep(h.r);"], "void", "void"),
+        "arg": (["rp_keep(o);"], "void", "void"),
+        "out": (["*out = o;"], "struct rp *raw *out", "void"),
+        "caller_field": (["h->r = o;"], "struct rh *h", "void"),
+    }
+    for ctx, (lines, params, ret) in dest.items():
+        cell("raw_no_move", ctx, RAWD, ["struct rp *own o = rp_new();"] + lines + ["} //!"],
+             ["struct rp *own o = rp_new();"] + lines + ["rp_take(o);"], "leaks", bad_params=params, ret=ret)
+    cell("raw_no_move", "return", RAWD,
+         ["struct rp *own o = rp_new();", "return o; //!"],
+         ["struct rp *own o = rp_new();", "struct rp *raw r = o;", "rp_take(o);", "return r;"],
+         "leaks", ret="struct rp *raw")
+    # a raw field has no duties: the same code with an owned field has
+    cell("raw_no_duty", "drop", RAWD, ["(void)o;", "} //!"], ["(void)h;"],
+         "is a drop parameter", bad_params="struct ro *drop o", ok_params="struct rh *drop h")
+    cell("raw_no_duty", "clear", RAWD, ["(void)o;", "} //!"], ["(void)h;"],
+         "is a clear parameter", bad_params="struct ro *clear o", ok_params="struct rh *clear h")
+    cell("raw_no_duty", "uninit", RAWD, ["o->k = 0;", "} //!"], ["h->k = 0;"],
+         "is an uninit parameter", bad_params="struct ro *uninit o", ok_params="struct rh *uninit h")
+    cell("raw_no_duty", "free_holder", RAWD,
+         ["struct ro *own q = malloc(sizeof *q);", "if (!q)", "  return;", "q->o = rp_new();", "free(q); //!"],
+         ["struct rh *own q = malloc(sizeof *q);", "if (!q)", "  return;", "q->r = rp_raw();", "free(q);"],
+         "leaks")
+    cell("raw_no_duty", "scope_end", RAWD, ["struct rp *own o = rp_new();", "(void)o;", "} //!"],
+         ["struct rp *raw r = rp_raw();", "(void)r;"], "leaks")
+    # inside unsafe, the code says what happens: an owner stored through a
+    # raw pointer is moved there; one taken out is this function's
+    c = cell("raw_unsafe_state", "move_in", RAWD,
+             ["unsafe q->r->o = o;", "rp_use(o); //!"], ["unsafe q->r->o = o;"],
+             "use of moved value", bad_params="struct rq *q, struct rp *own o")
+    c.rust = (RRUST, "fn f(r: *mut Ro, o: Box<Rp>) { unsafe { (*r).o = o; } let x = o.n; }",
+              "fn f(r: *mut Ro, o: Box<Rp>) { unsafe { (*r).o = o; } }")
+    cell("raw_unsafe_state", "take_out", RAWD,
+         ["unsafe struct rp *own o = q->r->o;", "rp_use(o);", "} //!"],
+         ["unsafe struct rp *own o = q->r->o;", "rp_take(o);"], "leaks", bad_params="struct rq *q")
+    # (a borrow made of one is checked as a borrow from there on)
+    cell("raw_unsafe_state", "borrow_after", RAWD,
+         ["unsafe struct rp *mut(_) b = r;", "b->n = 1;", "rp_take(b); //!"],
+         ["unsafe struct rp *mut(_) b = r;", "b->n = 1;"],
+         "cannot store a borrowed pointer in owned", bad_params="struct rp *raw r")
+    # the unsafe statement: one statement, wherever it stands
+    pos = {
+        "statement": (["r->n = 1; //!"], ["unsafe r->n = 1;"]),
+        "declaration": (["int x = r->n; //!", "(void)x;"], ["unsafe int x = r->n;", "(void)x;"]),
+        "if": (["if (k)", "  r->n = 1; //!"], ["if (k)", "  unsafe r->n = 1;"]),
+        "else": (["if (!k)", "  return;", "else", "  r->n = 1; //!"],
+                 ["if (!k)", "  return;", "else", "  unsafe r->n = 1;"]),
+        "while": (["while (k-- > 0)", "  r->n = k; //!"], ["while (k-- > 0)", "  unsafe r->n = k;"]),
+        "for": (["for (int i = 0; i < k; i++)", "  r->n = i; //!"],
+                ["for (int i = 0; i < k; i++)", "  unsafe r->n = i;"]),
+        "only_one": (["unsafe r->n = 1;", "r->n = 2; //!"], ["unsafe r->n = 1;", "unsafe r->n = 2;"]),
+        "block": (["unsafe {", "  r->n = 1;", "}", "r->n = 2; //!"], ["unsafe {", "  r->n = 1;", "  r->n = 2;", "}"]),
+    }
+    for ctx, (bad, ok) in pos.items():
+        c = cell("raw_unsafe_stmt", ctx, RAWD, bad, ok, "[raw-deref]", bad_params="struct rp *raw r, int k")
+        if ctx == "only_one":
+            c.rust = (RRUST, "fn f(r: *mut Rp) { unsafe { (*r).n = 1; } (*r).n = 2; }",
+                      "fn f(r: *mut Rp) { unsafe { (*r).n = 1; } unsafe { (*r).n = 2; } }")
+    # the contract
+    cell("raw_contract", "fnptr_param", RAWD, ["void (*fp)(struct rp *raw) = rp_set; //!", "(void)fp;"],
+         ["void (*fp)(struct rp *) = rp_keep;", "(void)fp;"], "doesn't match the function pointer type")
+    cell("raw_contract", "fnptr_own", RAWD, ["void (*fp)(struct rp *own) = rp_keep; //!", "(void)fp;"],
+         ["void (*fp)(struct rp *raw) = rp_keep;", "(void)fp;"], "doesn't match the function pointer type")
+    cell("raw_contract", "fnptr_result", RAWD, ["struct rp *own (*fp)(void) = rp_raw; //!", "(void)fp;"],
+         ["struct rp *raw (*fp)(void) = rp_raw;", "(void)fp;"], "doesn't match the function pointer type")
+    # (a raw parameter is no input to borrow a result from)
+    c = cell("raw_contract", "elision",
+             RAWD + "struct rp *raw_elide(struct rp *raw p); // expect-error: cannot infer what the pointer returned\n"
+             "struct rp *raw raw_keep(struct rp *raw p);\n",
+             ["(void)raw_elide(p);"], ["(void)raw_keep(p);"], "cannot infer what the pointer returned",
+             bad_params="struct rp *raw p")
+    c.rust = (RRUST, "fn f(r: *const Rp) -> &Rp { unsafe { &*r } }", "fn f(r: *const Rp) -> *const Rp { r }")
+    cell("raw_contract", "mixed",
+         RAWD + "void raw_mixed(struct rp *raw own p); // expect-error: [annotation-arg]\n",
+         ["raw_mixed(NULL);"], ["rp_keep(NULL);"], "[annotation-arg]")
+
 
 def build():
     own_cells()
@@ -1365,6 +1582,7 @@ def build():
     duty_holder_cells()
     callee_route_cells()
     tie_cells()
+    raw_cells()
     apply_known()
 
 

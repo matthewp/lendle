@@ -6914,7 +6914,9 @@ lifetimes(r) static void lifetime_ends(struct LT(fa, r) *F, struct LT(state, r) 
                                        int32_t v, lendle_loc loc, bool triggered) {
   const struct lendle_var *vars = F->vars;
   bool saved = F->reporting;
-  if (F->reporting && diag_unchecked(F->D, vars[v].loc))
+  // (declared in unsafe code and ending there; a variable an unsafe
+  // statement declares lives on in checked code: `unsafe T *own o = r;`)
+  if (F->reporting && diag_unchecked(F->D, vars[v].loc) && (!loc || diag_unchecked(F->D, loc)))
     F->reporting = false;
   struct ann a = var_ann(F, v);
   if (ann_own(&a) && !a.is_array) {
@@ -8370,11 +8372,8 @@ lifetimes(r) static void expr_text(const struct LT(fa, r) *F, struct LT(sbuf, r)
     sb_add(F->A, b, n->var >= 0 ? var_name(F, n->var) : "?");
     return;
   case LENDLE_N_ICAST:
-  case LENDLE_N_FULL:
-    expr_text(F, b, n->a, depth + 1);
-    return;
   case LENDLE_N_ECAST:
-    sb_add(F->A, b, "(...)");
+  case LENDLE_N_FULL:
     expr_text(F, b, n->a, depth + 1);
     return;
   case LENDLE_N_MEMBER:
