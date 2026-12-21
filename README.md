@@ -1,6 +1,8 @@
-# Lendle: a borrow checker for C (prototype)
+# Lendle: a borrow checker for C
 
 *Lendle* (say "LEN-dul") is the project; `lendle` is the binary.
+Website and guide: https://lendle.cgull.org. Downloads:
+[releases](https://github.com/matthewp/lendle/releases).
 
 `lendle` checks C code against Rust-style ownership and borrowing rules:
 owned pointers that move, shared (`ref`) and exclusive (`mut`) borrows with
