@@ -116,10 +116,40 @@ A place is a root (local, parameter, global) followed by projections
 | local | `x` | |
 | parameter pointee | `*p`, `p->f` | its state comes from the contract (`entry_state`) |
 | struct field | `s.f`, `s.a.b` | nesting up to `FIELD_DEPTH` (64) |
-| array element | `a[i]`, `s.v[i]` | one place for every element. Of a one-element array (`typedef struct sb sb_t[1]`), it is tracked like a field, and an argument by decay is that element (h65). Of an array of more than one owner (or of structs holding owners), it has no state (`loose`: it may hold an owner or not), so correct code is accepted (f19) and mistakes go unseen (k05). Stores through it are checked like stores into the field (b10) |
+| array element | `a[i]`, `s.v[i]` | one place for every element. Of a one-element array (`typedef struct sb sb_t[1]`), it is tracked like a field, and an argument by decay is that element (h65). Of an array of more than one owner (or of structs holding owners), it has no state (`loose`: it may hold an owner or not), so correct code is accepted (f19) and mistakes go unseen (k05). Stores through it are checked like stores into the field (b10). A pointer element of a larger array has one alias entry for all elements, which a store only adds to (see "Pointers kept in fields and elements") |
 | global | `g`, `g.f` | owned globals take moves (f14); `ref(static)`/`ref(region)` globals check what they get |
 | out-parameter | `*out` | `T *own *uninit out`, `T *ref(a) *out` |
 | region-held | `x.name` with a `ref(region)` field | holds loans of the region it came from |
+
+### Pointers kept in fields and elements
+
+A pointer held in a place is an alias of what it points to, whatever
+the place: a local borrow `p = &v`, a field `w.h = &v`, an element
+`t[0] = &v`. The state's alias map (`S->alias`) is keyed by place (a
+variable's place id is the variable's), and `aliases()` resolves a path
+through the first pointer on it that has an entry: `w.h->s` is `v.s`.
+`canon` follows the chain, so ownership state lives on one place
+however it is reached, and every primitive (moves, frees, effects,
+stores into caller-visible memory, region checks) works through it
+without knowing:
+
+| Event | What happens to the entries |
+|---|---|
+| a pointer stored into a field or element (`store`, `init_list`) | `alias_store`: the entry of the place it names after `canon`, if that place is one storage location (`precise_key`: each pointer on its path owned, or a parameter the body hasn't re-pointed); else every entry of that shape is forgotten (`alias_forget_like`) |
+| an element of an array of more than one (`summary_place`) | the entry only grows (a weak update) |
+| a struct copied (`w2 = w`) | its entries are copied (`alias_copy`) |
+| contents changed: overwritten, moved, freed, lent mutably, `memset`, an out-parameter (`erase_sub`, `lend_mut`, `out_store`) | the entries at and below are forgotten (`alias_forget_below`, `alias_forget_at`) |
+| a store through a global or storage with no place | every entry of that shape is forgotten |
+| a join where one side has no entry for a field | it may point anywhere (`ALIAS_UNKNOWN`) |
+
+An entry is exact (one known place) or not. Through an exact one, a
+move or free is carried to the original, whose own rules then apply.
+Through an inexact one (`{&a, &b}`, `c ? &a : &b`), the move stays on
+the path as written, which must be put back before the pointer changes
+(`moved_through`), as for a local borrow; a `drop` effect moves each
+possible original. A field with no entry may point anywhere. Union
+members aren't followed. `ALIAS_NULL` marks a field or element known
+to point nowhere (NULL, or an initializer that leaves it out).
 
 `lval_ann` gives a place's annotation when the place's shape matches the
 node's. That makes body nodes that came from a plain definition read the
@@ -180,7 +210,7 @@ ownership state is kept on the place an exact alias chain names
 | Tag | When | Instead |
 |---|---|---|
 | `[untracked-place]` | an owner is freed, moved or overwritten through storage a call returned, one of two places (`c ? &a : &b`), `va_arg` or another expression lendle doesn't follow | name the owner as a plain place |
-| `[untracked-effect]` | an `uninit` / `drop` / `clear` effect on what such an argument points to | pass a plain place |
+| `[untracked-effect]` | an `uninit` / `drop` / `clear` effect on what such an argument points to; an owner passed in the `...` of a function not known to only lend it (libc and printf- or scanf-style `format` functions lend) | pass a plain place, or the owner as a named parameter |
 | `[untracked-type]` | a pointer type spelled in a way the front end doesn't read | write the type out |
 | `[annotation-arg]` | an `ok_if` / `ok_unless` argument that isn't an integer constant or NULL | write a constant |
 | `[untracked-fnptr]` | a function pointer value whose function can't be told (a call's result whose type can't be read, a `void *` made into an annotated function pointer type) | convert the function by name |
@@ -219,7 +249,11 @@ an alias, `**`, `&v.s`, a table of pointers, a struct holding a pointer,
 storage a call returned), **type spelling** (typedef, an annotation on a
 typedef, `__auto_type`, `typeof`, a const owner) and **value source**
 (assignment as a test and as a value, statement expression, `?:`, comma,
-cast, realloc). Rows cover function pointer contracts in every
+cast, realloc). **Held pointers** (`held_*`) cross the ways a pointer
+is kept in a field or element (field initializer or assignment, nested
+member, one-element table, table in a field, struct copy, through an
+alias of the holder, heap holder) with the ownership primitives used
+through either name, a borrow, a status, an escape and a region. Rows cover function pointer contracts in every
 conversion spelling, a body re-pointing its parameter, scope-exit
 cleanup, status spelling (in the body and at the caller), the arena rule
 and arrays of owners.
@@ -227,7 +261,7 @@ and arrays of owners.
 Cells known to be wrong carry a reason (`gap=` on the cell,
 `KNOWN_GAPS`, `fp=`, `KNOWN_FPS`). They become `known-gap` / `known-fp`
 markers, so one that starts working fails the run until its marker is
-flipped. Of 292 cells (39 with a Rust twin), 15 are known gaps today,
+flipped. Of 372 cells (44 with a Rust twin), 15 are known gaps today,
 from two limits the README already lists:
 
 * **globals** (6 cells: use after free/move, double free, overwrite,
@@ -237,9 +271,9 @@ from two limits the README already lists:
   more than one owner, or given to a call): elements aren't tracked one
   by one (k05, k07).
 
-And 8 cells carry known false positives: a pointer kept in a table or a
-struct field isn't followed as an alias (`reach_table`, `reach_holder`),
-so the owner it reaches looks still owned at the end of the scope.
+No cell carries a known false positive. (The 8 that did, a pointer
+kept in a table or a struct field, are fixed by following such pointers
+as aliases: "Pointers kept in fields and elements" above.)
 
 A new feature should come with cells for every context it applies to. A
 hole then shows up as a failing cell, not as a report from a user.

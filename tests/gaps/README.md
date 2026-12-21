@@ -195,14 +195,21 @@ Fixed:
 * performance: `p06` (6000 redeclarations: over 120 s, now 1.5 s; runs
   under a 20 s cap, `// time-limit:`).
 
-Still open (markers kept, reasons in the files):
+Fixed after the round (2026-12-21):
 
-* `h60` (h): a pointer kept in a table (or a struct field) isn't followed
-  as an alias, so a drop through it is caught only at the end of the
-  scope. The matrix's `reach_table` / `reach_holder` cells show the same
-  limit as false positives on correct code.
-* `h67`: an owner passed in `...` is lent as far as the caller knows. The
-  callee's `va_arg` of it is refused, but the caller-side gap and leak
-  remain.
+* `h60` (h): pointers kept in fields and elements are followed as
+  aliases (`docs/core.md`, "Pointers kept in fields and elements"), so
+  the drop through the table is seen where the moved field is used
+  (both possible originals count as moved). The same rule fixed the
+  matrix's 8 `reach_table` / `reach_holder` false positives, and `b03`
+  now reports its double free where it happens rather than an
+  obligation at the end of each branch.
+* `h67`: the caller side fails closed too: an owner passed in the `...`
+  of a function not known to only lend it (libc and printf- or
+  scanf-style `format` functions lend) is `[untracked-effect]`, and
+  nothing follows on.
+
+Still open (marker kept, reason in the file):
+
 * `h64` (d): after a refused free, the follow-on assignment reports a
   leak (a known false positive of the refusal).

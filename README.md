@@ -665,27 +665,27 @@ demos/tokenize/tokenize.c:132:16: note: this region is open on one path but not 
   reports it; the test fails once it stops). The runner prints how many of
   each are left. `python3 tests/run_tests.py gaps` runs just these.
 
-* **The matrix** (`tools/matrix.py`, also `make matrix`): 292 generated
+* **The matrix** (`tools/matrix.py`, also `make matrix`): 372 generated
   cells, one per primitive or annotation per context (local, field,
   nested field, heap, parameter, owned parameter, out-parameter, global,
   array element, `c ? &a : &b`; definition vs prototype; each way C tests
   a status; each way C spells a place, reaches it, spells its type or
-  produces its value), each a bad function that must report the expected
-  error and an ok function that must be clean. 39 have Rust twins, which
-  `make matrix` compiles with `rustc` to check the verdict is Rust's.
-  Known wrong cells (15 known gaps: globals and array elements; 8 cells
-  with known false positives: a pointer kept in a table or struct field)
-  carry a reason and flip like the gap markers. See `docs/core.md`.
+  produces its value; each way a pointer is kept in a field or element
+  and used through either name), each a bad function that must report
+  the expected error and an ok function that must be clean. 44 have Rust
+  twins, which `make matrix` compiles with `rustc` to check the verdict
+  is Rust's. Known wrong cells (15 known gaps: globals and array
+  elements) carry a reason and flip like the gap markers. See
+  `docs/core.md`.
 
 Every lendle run in the tests is capped at 1500 MB of address space
 (`TEST_MEM_MB`) and 120 seconds, so a runaway analysis fails its test
 instead of taking the machine down.
 
-Current result: **567 passed, 0 failed** (6 demos with 30 bug variants, 46
+Current result: **650 passed, 0 failed** (6 demos with 30 bug variants, 49
 unit-test files, 2 of them also built without lendle, 7 self-check files
-plus the unsafe-block budget, 150 gap cases (153 runs) with 32 known gaps
-and 8 known false positives left, and 292 matrix cells with 15 known gaps
-and 8 with known false positives).
+plus the unsafe-block budget, 150 gap cases (153 runs) with 30 known-gap
+and 7 known-fp markers left, and 372 matrix cells with 15 known gaps).
 The runner also fails a test whose lendle run runs out of memory, crashes
 or times out.
 
@@ -1596,6 +1596,65 @@ planted bugs caught, its tests 90/90. The curl slice: 0 diagnostics, 15
 unsafe sites, 15/16 caught. `make bench` is within noise of 5c75a76, and
 an ASan build is clean over the tests.
 
+### Pointers kept in fields and elements (round 4 follow-up)
+
+A pointer stored in a struct field or an array element is followed like
+a local borrow (`docs/core.md`, "Pointers kept in fields and
+elements"). After `w.h = &v` (or `struct hold w = {&v}`, `t[0] = &v`, a
+copy of such a struct), `w.h->s` *is* `v.s`: a free, move, drop or
+`on_ok` take through either name is seen through the other, the
+original's own rules apply (no "moved out of a borrowed struct" on the
+holder, no false leak of `v.s`), and a local's address or region memory
+stored through a holder of the caller's struct is caught. The rule is in
+the alias machinery, so every primitive gets it at once:
+
+* The alias map is keyed by **place**, not variable. A key is the place
+  the store names after following exact aliases (`pw->h = &u` with `pw =
+  &w` is `w.h`), and only a place that is one storage location: every
+  pointer on its path owned, or a parameter the body hasn't pointed
+  elsewhere. A store through any other pointer forgets every entry of
+  that shape (the same field, or any element).
+* An element of an array of more than one stands for all of them: its
+  entry only grows (`{&a, &b}` is "a or b"). A drop through it moves both
+  (`h60` (h) is now caught where the moved field is used); a free through
+  "a or b" stays on the path as written with the obligation to put it
+  back, as for a local borrow that may point to either.
+* What may change a pointer makes it unknown again: a callee given the
+  holder or the field, `memset`/`memcpy`, an out-parameter, a store
+  through a global or an unnamed pointer, a struct copy into an
+  imprecise place. A field not known on one side of a join is unknown
+  after it. Union members aren't followed.
+* Loans stored through such an alias into what a variable holds leave out
+  that variable's own loans (an array of pointers keeps its elements'
+  loans in one set with what is stored through them; without this the
+  self-check's `join_into` made `into` borrow itself).
+
+Also in this round:
+
+* **`h67` caller side**: an owner passed in the `...` of a function that
+  isn't known to only lend it is `[untracked-effect]`. libc and functions
+  with a printf- or scanf-style `format` attribute lend (a scanf-style one
+  now writes through its arguments, like libc's scanf); the caller's
+  variable is unknown afterwards, so nothing follows on.
+* **Reborrows through a shared field**: `&t->pa[i]` with `pa` a `ref(a)`
+  field lives as long as `pa`, not as long as `t` (Rust: a shared
+  reference is Copy). The self-check's `&F->sigs[i]` workaround is gone.
+* **`[untracked-type]`** has no C test because no C spelling reaches it:
+  every kind of type sugar clang 20 produces for C is peeled
+  (`tests/unit/type_sugar.c` shows the newer ones are read).
+
+The matrix grew from 292 to 372 cells (39 to 44 Rust twins, all agreeing
+with rustc): `held_*` crosses nine ways of keeping a pointer (field
+initializer or assignment, nested member, a one-element table, a table
+in a field, a struct copy, through an alias of the holder, a heap holder)
+with use after free, double free, use after move, overwrite, leak, drop,
+borrow, status, escape and region; plus `variadic_owner` and
+`reborrow_shared`. The 8 known false positives are gone; the 15 known gaps
+(globals, elements of arrays of owners) remain. Trials: no new
+diagnostics on cgull (0, 7 unsafe sites, 14/15 + 2/2 planted bugs) or the
+curl slice (0, 15 unsafe sites, 15/16); over curl's unannotated `lib/`
+the error count went from 37332 to 37330.
+
 ## What is not checked (honest limitations)
 
 * **Intraprocedural only.** Callees are trusted to honour their
@@ -1671,7 +1730,8 @@ an ASan build is clean over the tests.
   direction. A function that doesn't settle within it gets "lendle gave up
   on 'f'" rather than a silent partial check; nothing in the tests or
   benchmarks comes near it (`p03`, 1100 rotating variables, settles).
-* No unions, `setjmp`/`longjmp`, threads, or C++.
+* No unions (pointers in union members aren't followed as aliases),
+  `setjmp`/`longjmp`, threads, or C++.
 * **Known gaps from the Rust review** (`tests/gaps`, still `known-gap`):
   * `h05` (d): an unannotated function pointer returning a pointer with no
     pointer parameter is trusted (a declaration would get an elision
@@ -1714,12 +1774,13 @@ an ASan build is clean over the tests.
     out-parameter before setting it isn't caught, `on_ok`/`on_err` refine
     the loans only for `*uninit` ones, and converting a function to a
     function pointer doesn't compare pointee lifetimes.
-  * From round 4: a pointer kept in a table or a struct field isn't
-    followed as an alias (`h60` (h)), so a drop through it is seen only
-    at the scope end, and correct code through it looks like a leak (the
-    matrix's `reach_table` / `reach_holder` cells, known false
-    positives). An owner passed in `...` is only lent as far as the
-    caller knows (`h67`).
+  * Pointers kept in fields and elements (round 4 follow-up) are
+    followed only through places that name one storage location, and
+    constant indexes aren't told apart: `t[0]` and `t[1]` of a table of
+    two pointers share one entry ("either"), so a free through `t[0]`
+    is put back through it rather than seen on the original. A write
+    through a type-punned view of the holder (`((struct other *)&w)->x`)
+    isn't seen as changing `w.h`.
   * A nested call in the *condition* of a `?:` argument (`f(view(b),
     bump(b) ? 1 : 0)`) isn't seen as a later argument of `f`.
   * Writes through a pointer read out of an unannotated slot use every
