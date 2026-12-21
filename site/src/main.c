@@ -20,9 +20,8 @@ static const char text_man[] = {
 // Bump when public/site.css changes, so browsers fetch the new one.
 #define STYLE_VERSION "2"
 
-// What the running head and foot say about the version: there are no
-// releases yet.
-#define EDITION "Lendle prototype"
+// What the running head and foot say about the version: the latest release.
+#define EDITION "Lendle 0.1.0"
 #define DATE "December 2026"
 
 #define DESCRIPTION                                                          \
@@ -76,7 +75,7 @@ static void page_end(cg_res *res, const char *foot_r) {
 
 static void home(cg_req *req, cg_res *res) {
 	page_start(res, "home", "Lendle: a borrow checker for C", DESCRIPTION, "LENDLE",
-	           "Borrow checking for C", "PROTOTYPE");
+	           "Borrow checking for C", "VERSION 0.1.0");
 	render_text(res, text_home);
 	page_end(res, "LENDLE");
 }

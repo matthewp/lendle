@@ -238,7 +238,7 @@ Error while processing words.c.
 </pre>
 
 <h2>BUGS</h2>
-<p>A prototype. Checking is one function at a time: callees are trusted
+<p>Checking is one function at a time: callees are trusted
 to keep the promises in their declarations. Ownership is tracked for the
 outermost pointer of each place, so <code>char *own *own</code>
 isn&rsquo;t tracked per element, and the elements of an array are one

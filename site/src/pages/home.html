@@ -219,10 +219,13 @@ pointer, it says so with an error rather than quietly skipping the
 check.</p>
 
 <h2>STATUS</h2>
-<p>Pre-release: a working prototype, with no releases yet. The source
-is <a href="https://github.com/matthewp/lendle">on GitHub</a>. It has known limits: the elements of an array are
-treated as one place, globals aren&rsquo;t tracked, and some structures,
-such as doubly linked lists, need <code>unsafe</code>. They&rsquo;re
+<p>Version 0.1.0, the first release. Binaries for Linux, macOS and
+FreeBSD are on the <a href="https://github.com/matthewp/lendle/releases">releases
+page</a>, and the source is <a href="https://github.com/matthewp/lendle">on
+GitHub</a>. It is early: annotations may still change between versions.
+It has known limits: the elements of an array are treated as one place,
+globals aren&rsquo;t tracked, and what a raw pointer, such as a doubly
+linked list&rsquo;s back link, points to isn&rsquo;t checked. They&rsquo;re
 listed in <a href="/guide#limitations">the guide</a>.</p>
 
 <h2>SEE ALSO</h2>
