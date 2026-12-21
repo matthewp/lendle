@@ -52,7 +52,7 @@ static const char *const types[] = {
 static const char *const annotations[] = {
 	"own", "ref", "mut", "uninit", "drop", "clear", "on_ok", "on_err", "ok_if", "ok_unless",
 	"alloc_like", "zalloc_like", "realloc_like", "dealloc_like", "lifetimes", "LT",
-	"region_mark", "region_release", "unsafe", NULL,
+	"region_mark", "region_release", "unsafe", "raw", NULL,
 };
 
 static bool in(const char *const *words, const char *s, size_t n) {
