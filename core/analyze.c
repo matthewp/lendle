@@ -295,6 +295,18 @@ struct lifetimes(r) fa {
   // borrowed parameters whose pointee reaches a 'region field (Rust's
   // implied bounds: p: &'a T<'r> gives 'r: 'a)
   struct LT(ivec, r) r_out;
+
+  // what a callee can write (call_forget_reached): by variable, whether the
+  // address of something in it is taken anywhere in the function; by
+  // record, a stamp when the callee can write its fields, or (slot) a
+  // pointer to it kept anywhere it can write (index nrecords: a pointer to
+  // something else); by type, visited
+  uint8_t *mut(r) escaped;
+  uint32_t *mut(r) wr_rec;
+  uint32_t *mut(r) wr_slot;
+  uint32_t *mut(r) wr_seen;
+  uint32_t wstamp;
+  bool wr_top;
 };
 
 // ---------------------------------------------------------------------------
@@ -3106,6 +3118,96 @@ lifetimes(r) static void alias_forget_at(struct LT(fa, r) *F, struct LT(state, r
     alias_forget_like(F, S, F->places[c].pk, F->places[c].field);
 }
 
+// Memory of type T, which a callee can reach (and write, if `wr`): mark
+// what it can write (wr_rec, wr_slot), or wr_top for anything (a void *).
+lifetimes(r) static void reach_type(struct LT(fa, r) *F, lendle_id t, bool wr, uint32_t depth) {
+  if (t < 0 || F->wr_top || depth > 8)
+    return;
+  uint32_t *seen = &F->wr_seen[2 * (uint32_t)t + (wr ? 1 : 0)];
+  if (*seen == F->wstamp)
+    return;
+  *seen = F->wstamp;
+  const struct lendle_type *ty = &F->tu->types[t];
+  if (ty->is_array) {
+    reach_type(F, ty->pointee, wr, depth + 1);
+    return;
+  }
+  if (ty->is_ptr) {
+    if (ty->fn_ptr || ty->pointee < 0)
+      return;
+    const struct lendle_type *pt = &F->tu->types[ty->pointee];
+    if (wr)
+      F->wr_slot[pt->rec >= 0 && !pt->is_ptr && !pt->is_array ? (uint32_t)pt->rec : F->tu->nrecords] =
+          F->wstamp;
+    if (pt->is_void) {
+      F->wr_top = true;
+      return;
+    }
+    reach_type(F, ty->pointee, !ty->pointee_const && ty->kind != LENDLE_PK_REF, depth + 1);
+    return;
+  }
+  if (ty->rec < 0)
+    return;
+  if (wr)
+    F->wr_rec[ty->rec] = F->wstamp;
+  const struct lendle_record *rd = &F->tu->records[ty->rec];
+  for (uint32_t i = 0; i < rd->fields.n; i++)
+    reach_type(F, F->tu->fields[rd->fields.v[i]].type, wr, depth + 1);
+}
+
+// Whether a callee marked by reach_type can write pointer place K.
+lifetimes(r) static bool reach_writes(const struct LT(fa, r) *F, int32_t k) {
+  if (F->wr_top)
+    return true;
+  lendle_id t = F->places[k].type;
+  if (t >= 0 && F->tu->types[t].is_ptr && F->tu->types[t].pointee >= 0) {
+    const struct lendle_type *pt = &F->tu->types[F->tu->types[t].pointee];
+    uint32_t slot = pt->rec >= 0 && !pt->is_ptr && !pt->is_array ? (uint32_t)pt->rec : F->tu->nrecords;
+    if (F->wr_slot[slot] == F->wstamp)
+      return true;
+  }
+  int32_t q = k;
+  while (F->places[q].depth > 0 && F->places[q].pk == PK_INDEX)
+    q = F->places[q].parent;
+  if (F->places[q].depth > 0 && F->places[q].pk == PK_FIELD && F->places[q].field >= 0) {
+    lendle_id rec = F->tu->fields[F->places[q].field].rec;
+    if (rec >= 0 && F->wr_rec[rec] == F->wstamp)
+      return true;
+  }
+  return false;
+}
+
+// A call (not to the C library) may have written any field or element
+// pointer it can reach through its arguments, by any route: a struct
+// that points to the holder, a pointer to a pointer, a table of
+// pointers, a void * (h74). The entries of those places the callee could
+// reach (in memory behind a pointer, or in a variable whose address is
+// taken) and write (by the arguments' types) are gone.
+lifetimes(r) static void call_forget_reached(struct LT(fa, r) *F, struct LT(state, r) *S,
+                                             const struct lendle_node *n) {
+  if (!alias_deep(F, S) || (n->sig >= 0 && F->tu->sigs[n->sig].system))
+    return;
+  F->wstamp++;
+  F->wr_top = false;
+  const struct lendle_sig *ts = n->sig >= 0 ? &F->tu->sigs[n->sig] : NULL;
+  for (uint32_t i = 0; i < n->list.n / 2; i++) {
+    int32_t arg = n->list.v[2 * i];
+    lendle_id t = ts && i < ts->params.n ? ts->params.v[i] : F->nodes[arg].type;
+    reach_type(F, t, false, 0);
+    // (a void * parameter given a typed pointer: the argument's type says
+    // more, but the callee may cast it to anything)
+  }
+  uint32_t k = 0;
+  for (uint32_t i = 0; i < S->alias.n; i++) {
+    int32_t q = S->alias.v[i].var;
+    if (q >= (int32_t)F->fn->nvars && (p_has_deref(F, q) || F->escaped[p_root(F, q)]) &&
+        reach_writes(F, q))
+      continue;
+    S->alias.v[k++] = S->alias.v[i];
+  }
+  S->alias.n = k;
+}
+
 // Pointer place P, a field or an element (as written), was given value v
 // (ts: what it points to, if known; NULL with `unknown`).
 lifetimes(r) static void alias_store(struct LT(fa, r) *F, struct LT(state, r) *S, int32_t p,
@@ -4062,6 +4164,68 @@ lifetimes(r) static const struct iset *ref(r) drop_self_loans(struct LT(fa, r) *
 }
 
 // Store a value into place P (already checked).
+// A loan that reaches the caller: a parameter's, or of memory behind one.
+lifetimes(r) static bool caller_loan(const struct LT(fa, r) *F, int32_t l) {
+  struct loan L = F->loans[l];
+  return L.param >= 0 || (L.place >= 0 && is_param(F, p_root(F, L.place)) && p_has_deref(F, L.place));
+}
+
+// A borrow (loans OUTER, and V's inner ones) stored at P, through a
+// pointer whose target isn't known exactly, so that check_store_escape
+// couldn't follow it to the caller's struct: a list cursor, a call's
+// result kept in a local, `c ? x : &tmp`, a holder in a table, or a
+// `void *` parameter cast to a struct (a callback's context). If that
+// pointer may point into memory the caller can see (it holds a
+// parameter's loan), what is stored must not be this function's: a
+// local's address, or memory of a region opened here (k10; fail closed:
+// the store is checked as if it were made through the parameter, minus
+// the lifetime the inexact path loses).
+lifetimes(r) static void check_store_inexact(struct LT(fa, r) *F, const struct LT(state, r) *S,
+                                             int32_t p, const struct ann *a,
+                                             const struct iset *ref(r) outer,
+                                             const struct LT(absval, r) *v, lendle_loc loc) {
+  if (!F->reporting || !p_has_deref(F, p))
+    return;
+  // as check_store_escape: a borrow field or element, or *y = x with y a
+  // plain T ** (then only the address of a local is refused)
+  bool plain = !ann_borrow(a);
+  if (plain && !(a->kind == LENDLE_PK_NONE && p_depth(F, p) == 1))
+    return;
+  const struct iset *ls = iset_union(F->A, outer, v->inner);
+  if (!iset_size(ls))
+    return;
+  uint32_t n = p_depth(F, p), k = 0;
+  while (k < n && p_proj(F, p, k) != PK_DEREF)
+    k++;
+  int32_t root = p_root(F, p);
+  bool visible = false;
+  if (k == 0 && is_param(F, root)) {
+    // through the parameter itself: checked as such, unless it is a
+    // void * (no field lifetimes to hold the store to)
+    lendle_id t = F->vars[root].type;
+    const struct lendle_type *ty = t >= 0 ? &F->tu->types[t] : NULL;
+    if (!ty || !ty->is_ptr || ty->pointee < 0 || !F->tu->types[ty->pointee].is_void)
+      return;
+    visible = true;
+  } else {
+    if (alias_one(aliases(F, S, p)) >= 0 || visible_place(F, S, p))
+      return; // known exactly: checked where it leads
+    const struct iset *hl = vm_get(k == 0 ? &S->outer : &S->inner, root);
+    for (uint32_t i = 0; i < iset_size(hl) && !visible; i++)
+      visible = caller_loan(F, hl->v[i]);
+  }
+  if (!visible)
+    return;
+  const struct iset *mine = NULL;
+  for (uint32_t i = 0; i < iset_size(ls); i++) {
+    struct loan L = F->loans[ls->v[i]];
+    if (L.param < 0 && !(L.place >= 0 && is_param(F, p_root(F, L.place))) &&
+        !(plain && (L.region >= 0 || L.place < 0 || p_has_deref(F, L.place))))
+      mine = iset_add(F->A, mine, ls->v[i]);
+  }
+  check_escape(F, mine, NULL, 0, loc, ESC_STORE);
+}
+
 lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
                                int32_t p, const struct ann *a,
                                const struct LT(absval, r) *v, int32_t site, lendle_loc loc) {
@@ -4125,6 +4289,8 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
       check_store_escape(F, t, &ta, outer, v, loc);
     }
   }
+  if (a->is_ptr && !ann_own(a) && !a->fn_ptr)
+    check_store_inexact(F, S, p, a, outer, v, loc);
   if (ann_borrow(a))
     check_lt_dest(F, a->lt, iset_union(F->A, outer, v->inner), loc, visible_place(F, S, p), v, a);
   // *p = x, a struct whose 'region fields hold memory of a region opened
@@ -5525,6 +5691,8 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
               (lendle_loc)n->list.v[2 * i + 1]);
   }
 
+  call_forget_reached(F, S, n);
+
   // result
   res.callee = sig->name;
   struct ann r = sig->ret;
@@ -6747,6 +6915,21 @@ lifetimes(r) static void find_array_ptrs(struct LT(fa, r) *F) {
     elem_flags(F, (int32_t)i);
 }
 
+// The variables something in which has its address taken (&w, &w.h,
+// an array decaying): a callee may reach them through some other pointer.
+lifetimes(r) static void find_escaped(struct LT(fa, r) *F) {
+  const struct lendle_node *nodes = F->nodes;
+  for (uint32_t e = 0; e < F->fn->nnodes; e++) {
+    const struct lendle_node *n = &nodes[e];
+    if (n->a < 0 || !((n->kind == LENDLE_N_UNARY && n->op == LENDLE_U_ADDR) ||
+                      (n->kind == LENDLE_N_ICAST && n->op == LENDLE_C_DECAY)))
+      continue;
+    int32_t p = place_of(F, NULL, n->a);
+    if (p >= 0)
+      F->escaped[p_root(F, p)] = 1;
+  }
+}
+
 // Node E assigns, steps or adds to a parameter variable with an exit
 // obligation.
 lifetimes(r) static void repoint_check(struct LT(fa, r) *F, int32_t e) {
@@ -7612,10 +7795,15 @@ lifetimes(r) void analyze_fn(const struct arena *A, const struct LT(tuctx, r) *T
     F.site_node[F.self_site] = -1;
   }
   F.ret_out = arena_zalloc(A, (fn->nblocks + 1) * sizeof(int32_t));
+  F.escaped = arena_zalloc(A, fn->nvars + 1);
+  F.wr_rec = arena_zalloc(A, (T->tu->nrecords + 1) * sizeof(uint32_t));
+  F.wr_slot = arena_zalloc(A, (T->tu->nrecords + 1) * sizeof(uint32_t));
+  F.wr_seen = arena_zalloc(A, (2 * T->tu->ntypes + 1) * sizeof(uint32_t));
 
   find_status_vars(&F);
   find_repointed(&F);
   find_array_ptrs(&F);
+  find_escaped(&F);
   double t0 = prof_now();
   compute_use_def(&F);
   compute_call_parents(&F);
