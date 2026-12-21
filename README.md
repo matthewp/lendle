@@ -727,7 +727,7 @@ Every lendle run in the tests is capped at 1500 MB of address space
 (`TEST_MEM_MB`) and 120 seconds, so a runaway analysis fails its test
 instead of taking the machine down.
 
-Current result: **800 passed, 0 failed** (6 demos with 30 bug variants, 53
+Current result: **802 passed, 0 failed** (6 demos with 30 bug variants, 53
 unit-test files, 2 of them also built without lendle, 7 self-check files
 plus the unsafe-block budget, 176 gap cases (179 runs) with 32 known-gap
 and 9 known-fp markers left, and 494 matrix cells with 14 known gaps).
@@ -1830,7 +1830,7 @@ parameter's are (`docs/core.md`, "Raw pointers").
 The ownership model for a doubly linked list: the forward chain owns
 (`head`, `next`), the back links (`prev`, `tail`), iterators and handles
 are raw. Tests: `tests/unit/raw.c`, gap cases `r27`-`r30`, and 70
-matrix cells (`raw_*`, 18 with Rust twins). make test 800 passed; ASan
+matrix cells (`raw_*`, 18 with Rust twins). make test 802 passed; ASan
 and UBSan clean; bench flat.
 
 ## What is not checked (honest limitations)
