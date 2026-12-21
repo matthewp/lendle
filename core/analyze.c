@@ -4352,6 +4352,29 @@ lifetimes(r) static void check_store_inexact(struct LT(fa, r) *F, const struct L
   check_escape(F, mine, NULL, 0, loc, ESC_STORE);
 }
 
+// The lifetime field place P's declared lifetime LT stands for, through
+// the struct types that contain it (w->v.p, v a struct LT(view, a) in a
+// struct LT(wrap, static)): the type arguments of the struct reached.
+lifetimes(r) static lendle_id mapped_field_lt(struct LT(fa, r) *F, int32_t p, lendle_id lt) {
+  for (int32_t q = p; q >= 0 && F->places[q].depth > 0; q = F->places[q].parent) {
+    if (F->places[q].pk == PK_INDEX)
+      continue;
+    if (F->places[q].pk != PK_FIELD || F->places[q].field < 0)
+      return lt;
+    struct lendle_list declared = F->tu->records[F->tu->fields[F->places[q].field].rec].lts;
+    uint32_t k = 0;
+    while (k < declared.n && declared.v[k] != lt)
+      k++;
+    if (k == declared.n)
+      return lt;
+    struct ann inst = place_ann(F, F->places[q].parent);
+    if (k >= inst.args.n)
+      return lt;
+    lt = inst.args.v[k];
+  }
+  return lt;
+}
+
 lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
                                int32_t p, const struct ann *a,
                                const struct LT(absval, r) *v, int32_t site, lendle_loc loc) {
@@ -4421,8 +4444,16 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
   }
   if (a->is_ptr && !ann_own(a) && !a->fn_ptr)
     check_store_inexact(F, S, p, a, outer, v, loc);
-  if (ann_borrow(a))
-    check_lt_dest(F, a->lt, iset_union(F->A, outer, v->inner), loc, visible_place(F, S, p), v, a);
+  if (ann_borrow(a)) {
+    bool vis = visible_place(F, S, p);
+    check_lt_dest(F, a->lt, iset_union(F->A, outer, v->inner), loc, vis, v, a);
+    // a field of a struct whose type gives its lifetime as 'static or
+    // 'region (struct LT(hold, static) *x = mystery(); x->h = &u): checked
+    // as such (where the caller can see it, check_store_escape does)
+    lendle_id ml = vis ? a->lt : mapped_field_lt(F, p, a->lt);
+    if (ml != a->lt && (ml == F->T->s_static || ml == F->T->s_region))
+      check_lt_dest(F, ml, iset_union(F->A, outer, v->inner), loc, vis, v, a);
+  }
   // *p = x, a struct whose 'region fields hold memory of a region opened
   // here, or an owner of one (t->boss = p, *out = p: h44)
   else if (F->reporting && (!a->is_ptr || ann_own(a)) && !a->is_array && reaches_region(F, a) &&
