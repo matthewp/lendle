@@ -140,6 +140,7 @@ struct lifetimes(r) sig {
   uint8_t format; // enum lendle_format
   uint8_t builtin;
   bool ret_inferred; // the result is an unannotated pointer, read as a borrow
+  bool ret_arg0;     // libc's memcpy, strcpy, ...: the result is the first argument
   uint8_t ret_fail;  // ...whose lifetime couldn't be inferred: RET_NO_INPUT, RET_SEVERAL
   // Status-correlated effects: success is `result ok_rel ok_k` (a pointer
   // result: != NULL); `status` if some parameter's effect depends on it

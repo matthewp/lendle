@@ -243,6 +243,7 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
   s->builtin = B_NONE;
   s->elision_failed = false;
   s->ret_inferred = false;
+  s->ret_arg0 = false;
   s->ret_fail = RET_OK;
   s->take = -1;
   s->out_i = s->out_src = -1;
@@ -267,6 +268,12 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
   bool user_libc = b->annotated && !b->system && b->system_first;
   if ((!b->annotated && b->system) || user_libc) {
     lendle_id n = b->name;
+    // they return their first argument: the same pointer, so the same
+    // owner or borrow (f24)
+    s->ret_arg0 = name_is(tu, n, "memcpy") || name_is(tu, n, "memmove") ||
+                  name_is(tu, n, "memset") || name_is(tu, n, "strcpy") ||
+                  name_is(tu, n, "strncpy") || name_is(tu, n, "strcat") ||
+                  name_is(tu, n, "strncat");
     if (name_is(tu, n, "malloc") || name_is(tu, n, "aligned_alloc"))
       s->builtin = B_ALLOC;
     else if (name_is(tu, n, "calloc"))

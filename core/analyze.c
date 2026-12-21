@@ -4268,6 +4268,10 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
                                int32_t p, const struct ann *a,
                                const struct LT(absval, r) *v, int32_t site, lendle_loc loc) {
   int32_t root = p_root(F, p);
+  // p = p (p = strcat(strcpy(p, a), b)): nothing changes hands
+  if (ann_own(a) && !a->is_array && v->has_place && !v->derived && v->arm_a < 0 &&
+      v->place == p)
+    return;
   same_forget(F, S, p);
   // a write through it, or a new value: what it points to isn't known to
   // be zero any more
@@ -5839,6 +5843,9 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
     err(F, n->loc, LENDLE_D_OwnTempDiscarded, 1, callee_name(F, sig->name, ""), NULL);
   if (site)
     res.status = iset_one(A, site);
+  // memcpy(p, s, n) is p (f24): the argument's value, as if written alone
+  if (direct && sig->ret_arg0 && na >= 1 && av[0].ann.is_ptr && !(n->flags & LENDLE_F_DISCARDED))
+    return av[0];
   return res;
 }
 
