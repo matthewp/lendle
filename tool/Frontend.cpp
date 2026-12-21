@@ -543,8 +543,11 @@ struct TUBuilder {
 
   static bool annotatedAt(QualType T) {
     Ann a = readAnn(T);
-    return a.kind != PK::None || !a.args.empty() || a.isUninit || a.isDrop || a.isClear ||
-           a.when;
+    // (a struct with lifetime parameters named plainly isn't annotated: its
+    // '_'s are elision, so a header's LT(ent, a) binds a definition that
+    // says ent)
+    return a.kind != PK::None || (!a.args.empty() && !a.argsElided) || a.isUninit || a.isDrop ||
+           a.isClear || a.when;
   }
 
   // T or the pointer it points to carries an annotation (T *own *out has
@@ -759,6 +762,16 @@ struct TUBuilder {
     s.mark = hasDeclAnnotation(FD, "lendle.region_mark");
     s.release = hasDeclAnnotation(FD, "lendle.region_release");
     s.system = inSystem(best->getLocation());
+    // an unannotated redeclaration of a libc function (a project header
+    // may redeclare strcpy to mark it deprecated) changes nothing: it is
+    // still the system function, whichever declaration comes first
+    // (such a header may come before the system headers)
+    if (!s.annotated && !s.system)
+      for (const FunctionDecl *R : FD->redecls())
+        if (inSystem(R->getLocation())) {
+          s.system = true;
+          break;
+        }
     s.unsafe_file = inUnsafeFile(best->getLocation());
     s.unsafe_fn = markedUnsafe(FD);
     s.is_main = FD->isMain();

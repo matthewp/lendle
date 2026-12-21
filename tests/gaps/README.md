@@ -117,6 +117,33 @@ Not here: `r02` (a field known NULL after an init function, which needs
 facts from the code rather than tests) and the context-object pattern
 `f(data, data->x)`; both are next steps in the top-level README.
 
+## The third trial
+
+The third real-world trial (2026-12-21, on a large C codebase's data
+structures) found 30 false positives in the annotated tree that were
+lendle's fault. Its cases, each clean now, with a still-rejected twin
+where the rule was relaxed:
+
+* `r20` an unannotated redeclaration of `strcpy`/`strcat` before
+  `<string.h>` (a project header) is still libc; `malloc_usable_size`
+  borrows its argument shared (a cursor that writes after it is still
+  an error);
+* `r21` a local set from a place behind a shared borrow (`&es[i]`,
+  `&es->x`, `*pp` of `T *ref(_) *pp`) is shared (writing through it is
+  still an error);
+* `r22` read-only cursors (a trim function's) are shared borrows; a shared cursor
+  live across a write, and two writers, are still errors;
+* `r23` (with `r23_elided_struct_args.h`) a plain definition with a
+  struct-with-lifetimes parameter doesn't override the header's
+  `LT(ent, a)`.
+
+Not here, because they are missing features rather than wrong rules
+(top-level README, "What is not checked"): a cursor passed with its
+owner and an out-cursor into the returned owner, raw pointer
+fields (doubly linked lists), ownership chosen at run time (per-type
+callbacks), never-NULL allocators, and a call that frees a node it was
+lent (`list_del`).
+
 ## Round 3 and the restructure
 
 The third review (2026-12-20, report `lendle-rust-gaps-3.md`) added 32

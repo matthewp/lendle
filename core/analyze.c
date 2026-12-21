@@ -7780,6 +7780,42 @@ lifetimes(r) static bool owned_source(const struct LT(fa, r) *F, int32_t e) {
 
 // An expression whose value is a shared borrow: a ref variable, field or
 // call result, a string literal, or arithmetic on one of those.
+// Place node e lies in memory reached through a shared pointer: p[i],
+// *p, p->f, (p->a).b with p a shared source.
+lifetimes(r) static bool behind_shared(const struct LT(fa, r) *F, int32_t e) {
+  while (e >= 0) {
+    const struct lendle_node *n = &F->nodes[e];
+    if (n->kind == LENDLE_N_FULL || (n->kind == LENDLE_N_ICAST && n->op == LENDLE_C_NOOP)) {
+      e = n->a;
+      continue;
+    }
+    if (n->kind == LENDLE_N_MEMBER) {
+      if (n->op)
+        return shared_source(F, n->a);
+      e = n->a;
+      continue;
+    }
+    if (n->kind == LENDLE_N_INDEX || (n->kind == LENDLE_N_UNARY && n->op == LENDLE_U_DEREF))
+      return shared_source(F, n->a);
+    return false;
+  }
+  return false;
+}
+
+// The pointer read by *e or e[i] is itself a shared borrow: e is a
+// parameter whose contract says its pointee is `ref` (`T *ref(a) *pp`
+// in a header, the definition plain).
+lifetimes(r) static bool shared_slot(const struct LT(fa, r) *F, int32_t e) {
+  while (e >= 0 && (F->nodes[e].kind == LENDLE_N_ICAST || F->nodes[e].kind == LENDLE_N_FULL))
+    e = F->nodes[e].a;
+  if (e < 0 || F->nodes[e].kind != LENDLE_N_VAR || F->nodes[e].var < 0)
+    return false;
+  const struct lendle_var *v = &F->vars[F->nodes[e].var];
+  if (v->param >= 0 && (uint32_t)v->param < F->self->np && v->local)
+    return F->self->params[v->param].inner_kind == LENDLE_PK_REF;
+  return false;
+}
+
 lifetimes(r) static bool shared_source(const struct LT(fa, r) *F, int32_t e) {
   while (e >= 0) {
     const struct lendle_node *n = &F->nodes[e];
@@ -7791,6 +7827,18 @@ lifetimes(r) static bool shared_source(const struct LT(fa, r) *F, int32_t e) {
       continue;
     case LENDLE_N_STRING:
       return true;
+    case LENDLE_N_UNARY:
+      // &p[i], &p->f, &*p, &p->a.b: an address inside what a shared
+      // pointer points to is a shared borrow, as p + i is
+      if (n->op == LENDLE_U_ADDR)
+        return behind_shared(F, n->a);
+      if (n->op == LENDLE_U_DEREF && shared_slot(F, n->a))
+        return true;
+      goto by_type;
+    case LENDLE_N_INDEX:
+      if (shared_slot(F, n->a))
+        return true;
+      goto by_type;
     case LENDLE_N_COND:
       return shared_source(F, n->a) || shared_source(F, n->b);
     case LENDLE_N_BINARY:
@@ -7816,7 +7864,8 @@ lifetimes(r) static bool shared_source(const struct LT(fa, r) *F, int32_t e) {
           return true;
       return false;
     }
-    default: {
+    default:
+    by_type: {
       struct ann a = node_ann(F, e);
       return a.is_ptr && !a.is_array && a.kind == LENDLE_PK_REF;
     }
@@ -7832,6 +7881,8 @@ lifetimes(r) static bool shared_source(const struct LT(fa, r) *F, int32_t e) {
 // whose loans come from its initializer and later assignments like every
 // local's: shared if it points to const or is given a shared borrow,
 // mutable otherwise.
+lifetimes(r) static void infer_readonly(struct LT(fa, r) *F, bool *inferred);
+
 lifetimes(r) static void infer_vars(struct LT(fa, r) *F) {
   const struct lendle_fn *fn = F->fn;
   const struct lendle_var *vars = F->vars;
@@ -7926,6 +7977,144 @@ lifetimes(r) static void infer_vars(struct LT(fa, r) *F) {
       }
     }
   }
+  infer_readonly(F, inferred);
+}
+
+// Every variable read in the expression tree of e (calls excluded: their
+// arguments are uses of their own) is marked in mu.
+lifetimes(r) static bool mark_vars(const struct LT(fa, r) *F, int32_t e, bool *mu) {
+  bool news = false;
+  if (e < 0)
+    return news;
+  struct LT(ivec, r) stk = {NULL, 0, 0};
+  ivec_push(F->A, &stk, e);
+  while (stk.n) {
+    int32_t x = stk.v[--stk.n];
+    const struct lendle_node *n = &F->nodes[x];
+    if (n->kind == LENDLE_N_VAR && n->var >= 0 && !mu[n->var]) {
+      mu[n->var] = true;
+      news = true;
+    }
+    if (n->kind == LENDLE_N_CALL)
+      continue;
+    push_children(F, &stk, x);
+  }
+  return news;
+}
+
+// A pointer local declared to point to non-const data, given nothing
+// shared, is a mutable borrow by its type; but if nothing is ever written
+// through it, it is only read through and a shared borrow says what it
+// does (Rust's `let p = &buf[..]`): `char *sp = s; while (*sp == ' ') sp++;`
+// (byte-buffer and string cursors are often `unsigned char *` throughout).
+// A use that may write through it, or lend it on mutably, keeps it
+// mutable: an assignment or ++/-- through it, an argument for a parameter
+// that isn't a shared borrow (variadic ones too), a store into memory,
+// &p, an own or mutable return, a copy into a local that is itself used
+// so. Everything else (reads through it, comparisons, arithmetic, NULL
+// tests) is a read.
+lifetimes(r) static void infer_readonly(struct LT(fa, r) *F, bool *inferred) {
+  const struct lendle_fn *fn = F->fn;
+  const struct lendle_node *nodes = F->nodes;
+  uint32_t nv = fn->nvars;
+  bool any = false;
+  for (uint32_t v = 0; v < nv; v++)
+    any |= inferred[v];
+  if (!any)
+    return;
+  bool *mu = arena_zalloc(F->A, nv + 1);
+  // copies: src[i] flows into dst[i]'s variable (a local pointer)
+  struct LT(ivec, r) cdst = {NULL, 0, 0}, csrc = {NULL, 0, 0};
+  for (uint32_t i = 0; i < fn->nnodes; i++) {
+    const struct lendle_node *n = &nodes[i];
+    switch (n->kind) {
+    case LENDLE_N_DECL:
+      for (uint32_t k = 0; k + 1 < n->list.n; k += 2) {
+        int32_t v = n->list.v[k], e = n->list.v[k + 1];
+        if (v < 0 || e < 0)
+          continue;
+        if (F->vann[v].is_ptr && !F->vann[v].is_array) {
+          ivec_push(F->A, &cdst, v);
+          ivec_push(F->A, &csrc, e);
+        }
+      }
+      break;
+    case LENDLE_N_BINARY:
+      if (n->op != LENDLE_B_ASSIGN && n->op != LENDLE_B_COMPOUND)
+        break;
+      if (n->op == LENDLE_B_ASSIGN && nodes[n->a].kind == LENDLE_N_VAR && nodes[n->a].var >= 0 &&
+          F->vars[nodes[n->a].var].local) {
+        int32_t w = nodes[n->a].var;
+        if (F->vann[w].is_ptr && !F->vann[w].is_array) {
+          ivec_push(F->A, &cdst, w);
+          ivec_push(F->A, &csrc, n->b);
+        }
+        break;
+      }
+      if (nodes[n->a].kind == LENDLE_N_VAR)
+        break; // p += n, or an integer
+      mark_vars(F, n->a, mu); // a write through what the left side reaches
+      mark_vars(F, n->b, mu); // a pointer stored in memory
+      break;
+    case LENDLE_N_UNARY:
+      if (n->op == LENDLE_U_INCDEC && nodes[n->a].kind != LENDLE_N_VAR)
+        mark_vars(F, n->a, mu);
+      else if (n->op == LENDLE_U_ADDR && nodes[n->a].kind == LENDLE_N_VAR)
+        mark_vars(F, n->a, mu); // &p (a call's T *ref(a) * argument: below)
+      break;
+    case LENDLE_N_CALL: {
+      const struct LT(sig, r) *sg = n->sig >= 0 ? &F->sigs[n->sig] : NULL;
+      for (uint32_t k = 0; 2 * k < n->list.n; k++) {
+        int32_t e = n->list.v[2 * k];
+        if (e < 0)
+          continue;
+        const struct ann *pa = sg && k < sg->np ? &sg->params[k] : NULL;
+        if (pa && !pa->is_ptr && !pa->fn_ptr)
+          continue;
+        if (pa && pa->is_ptr && !pa->fn_ptr &&
+            (pa->kind == LENDLE_PK_REF || (pa->kind == LENDLE_PK_NONE && pa->pointee_const)))
+          continue;
+        mark_vars(F, e, mu);
+      }
+      break;
+    }
+    case LENDLE_N_RETURN:
+      if (n->a >= 0 && !(F->self->ret.is_ptr && F->self->ret.kind == LENDLE_PK_REF))
+        mark_vars(F, n->a, mu);
+      break;
+    case LENDLE_N_INITLIST:
+    case LENDLE_N_COMPLIT:
+    case LENDLE_N_OTHER:
+      mark_vars(F, (int32_t)i, mu);
+      break;
+    default:
+      break;
+    }
+  }
+  // a copy into a local that isn't an inferred one: one that may be
+  // written through (a mutable or owned local, a parameter) makes the
+  // source mutable; then follow copies into used locals to a fixpoint
+  for (uint32_t c = 0; c < cdst.n; c++) {
+    int32_t w = cdst.v[c];
+    if (!inferred[w] && !(F->vann[w].is_ptr && F->vann[w].kind == LENDLE_PK_REF))
+      mark_vars(F, csrc.v[c], mu);
+  }
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (uint32_t c = 0; c < cdst.n; c++) {
+      int32_t w = cdst.v[c];
+      if (!inferred[w] || !mu[w])
+        continue;
+      if (mark_vars(F, csrc.v[c], mu))
+        changed = true;
+    }
+  }
+  for (uint32_t v = 0; v < nv; v++)
+    if (inferred[v] && !mu[v] && !F->vars[v].addr_taken) {
+      F->vann[v].kind = LENDLE_PK_REF;
+      inferred[v] = false;
+    }
 }
 
 // call_parent/call_arg: for each call, the call whose argument it is part of

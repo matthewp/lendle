@@ -128,7 +128,10 @@ Checking is on for every file, and an unannotated pointer means this:
   *b = sb_new();` when `sb_new` returns `own`). Otherwise it is a borrow
   whose loans come from what it is given, as for every local: shared if it
   points to `const` or is given a shared borrow (a `ref` variable, field or
-  result, or a string literal), mutable otherwise. Taking ownership from
+  result, a string literal, or a place behind one: `&p[i]`, `&p->f`, `*pp`
+  of a `T *ref(a) *pp`), and shared too if nothing writes through it or
+  its copies, passes it to a mutable parameter, stores or returns it (a
+  read-only cursor, Rust's `&*s`); mutable otherwise. Taking ownership from
   another variable or a field (`char *own s = sb->data;`) still says `own`:
   `char *p = buf;` borrows `buf`, it doesn't move it.
 * **Results.** The result borrows from its one pointer parameter, like
@@ -160,7 +163,9 @@ first declaration that writes it. So `char *ref(static) getenv(const char
 *name);` after `<stdlib.h>` makes `getenv` return a `'static` borrow. A
 function declared plainly first and with annotations later gets the
 annotations. A header prototype can carry the annotations for a plain
-definition, and the body is checked against them (`h47`). A declaration
+definition, and the body is checked against them (`h47`); a plain `struct
+ent *` parameter's elided lifetime arguments don't count as annotating it
+(`r23`). A declaration
 that writes a slot or an attribute differently from the contract is an
 error.
 
@@ -174,7 +179,9 @@ error.
   out) still keeps what was stored in the block, `getline` with a `T *own *`
   first parameter still fills it. `strchr`'s shared result, `strtol`'s
   and `strtok_r`'s out-parameters, `scanf`'s outputs and `memset`'s zeroing give way to the user's
-  signature. An unannotated redeclaration changes nothing.
+  signature. An unannotated redeclaration changes nothing, even one that
+  comes before the system header (a project header may deprecate `strcpy`
+  that way, `r20`).
 * **Headers.** A prototype in another file (a header) whose annotations
   differ from its annotated definition's is an error: other files see only
   the header, and are checked against it, lifetimes of what a `T **`
@@ -655,8 +662,8 @@ demos/tokenize/tokenize.c:132:16: note: this region is open on one path but not 
   "Self-check" below).
 
 * **Gap cases** (`tests/gaps/*.c`): the 141 cases of five reviews against
-  Rust's rules, the 13 of the cgull trial and 11 of the curl trial
-  (`tests/gaps/README.md`), the
+  Rust's rules, the 13 of the cgull trial, 11 of the curl trial and 4 of
+  a third trial (`tests/gaps/README.md`), the
   perf cases among them (a perf case may set its own time cap with
   `// time-limit: N`). Besides `expect-error:`, these use two
   markers that flip: `// known-gap: <text>` (Rust rejects this, lendle
@@ -684,9 +691,9 @@ Every lendle run in the tests is capped at 1500 MB of address space
 (`TEST_MEM_MB`) and 120 seconds, so a runaway analysis fails its test
 instead of taking the machine down.
 
-Current result: **682 passed, 0 failed** (6 demos with 30 bug variants, 51
+Current result: **686 passed, 0 failed** (6 demos with 30 bug variants, 51
 unit-test files, 2 of them also built without lendle, 7 self-check files
-plus the unsafe-block budget, 165 gap cases (168 runs) with 32 known-gap
+plus the unsafe-block budget, 169 gap cases (172 runs) with 32 known-gap
 and 9 known-fp markers left, and 387 matrix cells with 14 known gaps).
 The runner also fails a test whose lendle run runs out of memory, crashes
 or times out.
@@ -1714,6 +1721,33 @@ rustc). Trials: no new diagnostics on cgull (0, 7 unsafe sites, 14/15 +
 2/2 planted bugs) or the curl slice (0, 15 unsafe sites, 15/16); over
 curl's unannotated `lib/` the error count went from 37330 to 37324.
 
+### A third trial
+
+The third real-world trial (2026-12-21) ran lendle over the data
+structures of a large C codebase, annotated on a local branch only.
+
+The fixes (30 false positives in the annotated tree, cases `r20`-`r23`):
+
+* **Read-only locals are shared borrows** (`r22`): an unannotated `T *`
+  local that nothing writes through, passes to a mutable parameter,
+  stores or returns (nor any copy of it) is `ref`, as Rust would write
+  `&*s`. A trim function's three cursors into one string and a buffer reader's
+  cursors were "mutable more than once". A write, a mutable call or a
+  store through any copy still makes it mutable, and a shared cursor
+  live across a write to its source is still an error.
+* **A place behind a shared borrow is shared** (`r21`): `&p[i]`,
+  `&p->f`, and `*pp` / `pp[i]` of a `T *ref(a) *pp`.
+* **Elided struct lifetime arguments aren't an annotation** (`r23`): a
+  plain definition `void f(struct ent *e)` no longer overrides the
+  header's `LT(ent, a)`.
+* **An unannotated redeclaration of a libc function is still libc**
+  (`r20`), even before the system header (a project header that
+  deprecates `strcpy`); `malloc_usable_size` only reads its argument.
+
+Re-trials unchanged: cgull 0 diagnostics, 7 unsafe sites, 14/15 + 2/2;
+the curl slice 0, 15/16; curl's unannotated `lib/` 10 errors fewer (all
+`sa->sa_family` and `data` reads through read-only locals), none new.
+
 ## What is not checked (honest limitations)
 
 * **Intraprocedural only.** Callees are trusted to honour their
@@ -1855,6 +1889,22 @@ curl's unannotated `lib/` the error count went from 37330 to 37324.
   * Writes through a pointer read out of an unannotated slot use every
     loan the slot's variable holds, so a table of pointers into two
     buffers counts as borrowing both (a possible false positive).
+* From the third trial, in order of payoff:
+  * A cursor into an owner passed along with the owner, and an
+    out-cursor into the owner the call returns (`bk =
+    bk_insert(bk, ..., p, ..., &p)`): needs a borrow tied to an `own`
+    parameter or to the result (`ref(bk)`, `ref(return)`); 8 `unsafe`
+    sites in the buffer code.
+  * Raw pointer fields for intrusive and doubly linked structures: there is no `raw`/`*const T` annotation, so the
+    files are trusted whole.
+  * Ownership chosen at run time (a hash table's copy and free
+    callbacks, a list's `free` field): an annotation can only say always or never.
+  * Allocators that never return NULL (a wrapper that aborts on OOM): no
+    `returns_nonnull`, so dead `if (p == NULL) return NULL;` paths are
+    checked.
+  * A function that frees a node it was given only as a borrow
+    (`list_del(l, n)`): no annotation says a borrowed argument is
+    dangling after the call.
 * Lifetime names on *local* variable annotations are ignored. Locals are
   inferred; only their kind (`own`/`ref`/`mut`) matters.
 * **Defaults are syntactic.** A `T *` parameter is a *mutable* borrow even

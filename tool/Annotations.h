@@ -31,6 +31,7 @@ struct Ann {
   // Lifetime arguments of a struct, either the struct value itself or the
   // struct pointed to: struct LT(iter, a) it;  struct LT(iter, a) *mut(b) p;
   std::vector<std::string> args;
+  bool argsElided = false; // args are the '_'s of a struct named without LT(...)
   const clang::RecordDecl *rec = nullptr; // that struct (value or pointee)
 
   bool isBorrow() const { return isPtr && (kind == PK::Ref || kind == PK::Mut); }

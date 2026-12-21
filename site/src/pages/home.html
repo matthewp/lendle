@@ -225,7 +225,7 @@ arena), each with bug variants the checker must flag: 30 in all.</dd>
 <code>objdump -d</code> as the annotated file, with gcc and with
 clang.</dd>
 </dl>
-<p>At last count: 682 tests, 0 failing.</p>
+<p>At last count: 686 tests, 0 failing.</p>
 
 <h2>STATUS</h2>
 <p>A prototype, with no releases yet. It checks one function at a time
@@ -236,6 +236,8 @@ case.</p>
 
 <h2>NEWS</h2>
 <dl class=news>
+<dt><time datetime=2026-12-21>2026-12-21</time></dt>
+<dd>Read-only locals are now shared borrows.</dd>
 <dt><time datetime=2026-12-21>2026-12-21</time></dt>
 <dd>Heap arrays of owners are checked like Rust slices, a field taken out
 must be put back wherever its holder goes, and calls forget the aliases

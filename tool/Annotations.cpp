@@ -155,8 +155,10 @@ QualType pointeeOf(QualType T) {
 // fresh lifetimes in a signature, inferred in a function body, and an
 // error in a struct field.
 static void elideArgs(Ann &r) {
-  if (r.rec && r.args.empty())
+  if (r.rec && r.args.empty()) {
     r.args.assign(declLifetimes(r.rec).size(), "_");
+    r.argsElided = !r.args.empty();
+  }
 }
 
 Ann readAnn(QualType T) {

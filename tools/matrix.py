@@ -786,9 +786,10 @@ def held_cells():
                     "let _ = r.len(); drop(std::mem::take(&mut v.s));")
         cell("held_borrow", ctx, HOLD,
              # (an unannotated element given &v by assignment holds a
-             # shared borrow, so there is no second error then)
+             # shared borrow, and so does a table only read through, so
+             # there is no second error then)
              setup + [f"const char *r = {L};",
-                      "free(v.s); //!" + ("" if ctx == "slot_assign" else " // expect-error: mutably borrowed"),
+                      "free(v.s); //!" + ("" if ctx in ("slot_assign", "slot") else " // expect-error: mutably borrowed"),
                       "use(r);"],
              setup + [f"const char *r = {L};", "use(r);", "free(v.s);"], "because it is borrowed", rust=rust)
         cell("held_status", ctx, HOLD,

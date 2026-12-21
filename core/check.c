@@ -275,6 +275,10 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
     else if (name_is(tu, n, "memset") || name_is(tu, n, "strcpy") || name_is(tu, n, "strncpy") ||
              name_is(tu, n, "strcat") || name_is(tu, n, "strncat"))
       s->ret_arg0 = RA_SAME;
+    // they only look at the allocation's size, not its contents: a shared
+    // borrow for the call (buffer code asks with cursors into it live)
+    if ((name_is(tu, n, "malloc_usable_size") || name_is(tu, n, "malloc_size")) && s->np > 0)
+      s->params[0].pointee_const = true;
     if (name_is(tu, n, "malloc") || name_is(tu, n, "aligned_alloc"))
       s->builtin = B_ALLOC;
     else if (name_is(tu, n, "calloc"))
@@ -575,18 +579,27 @@ lifetimes(r) static bool ann_differs(const struct LT(tuctx, r) *T, lendle_id x, 
   return ann_borrow(&a) && a.lt != b.lt;
 }
 
+// Lifetime arguments other than '_' (a struct with lifetime parameters
+// named plainly gets '_' for each: elision, not an annotation).
+lifetimes(r) static bool args_written(const struct LT(tuctx, r) *T, const struct ann *a) {
+  for (uint32_t i = 0; i < a->args.n; i++)
+    if (a->args.v[i] != T->s_under)
+      return true;
+  return false;
+}
+
 // A type has an annotation written on it (or on the pointer it points to).
 lifetimes(r) static bool ann_written(const struct LT(tuctx, r) *T, lendle_id x) {
   if (x < 0)
     return false;
   struct ann a = ann_of(T, x);
-  if (a.kind != LENDLE_PK_NONE || a.inner_kind != LENDLE_PK_NONE || a.args.n || a.is_uninit ||
-      a.is_drop || a.is_clear || a.when)
+  if (a.kind != LENDLE_PK_NONE || a.inner_kind != LENDLE_PK_NONE || args_written(T, &a) ||
+      a.is_uninit || a.is_drop || a.is_clear || a.when)
     return true;
   lendle_id px = T->tu->types[x].pointee;
   if (a.is_ptr && px >= 0) {
     struct ann ia = ann_of(T, px);
-    return ia.kind != LENDLE_PK_NONE || ia.args.n;
+    return ia.kind != LENDLE_PK_NONE || args_written(T, &ia);
   }
   return false;
 }
