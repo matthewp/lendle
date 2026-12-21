@@ -80,6 +80,11 @@ static inline bool ann_borrow(const struct ann *a) {
 static inline bool ann_own(const struct ann *a) {
   return a->is_ptr && a->kind == LENDLE_PK_OWN;
 }
+// A raw pointer (T *raw p): no ownership, no loan (docs/core.md, "Raw
+// pointers").
+static inline bool ann_raw(const struct ann *a) {
+  return a->is_ptr && a->kind == LENDLE_PK_RAW && !a->fn_ptr;
+}
 
 // ---------------------------------------------------------------------------
 // Function signatures, resolved: builtins and lifetime elision applied.

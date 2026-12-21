@@ -30,7 +30,9 @@ typedef int32_t lendle_id;  // index into a table, -1 for none
 typedef uint32_t lendle_loc; // location id, 0 for none
 
 // Pointer kind of one pointer level.
-enum lendle_pk { LENDLE_PK_NONE, LENDLE_PK_OWN, LENDLE_PK_REF, LENDLE_PK_MUT };
+// LENDLE_PK_RAW: a raw pointer (`T *raw p`): no ownership, no loan; only
+// unsafe code may dereference it or make a borrow or an owner of it.
+enum lendle_pk { LENDLE_PK_NONE, LENDLE_PK_OWN, LENDLE_PK_REF, LENDLE_PK_MUT, LENDLE_PK_RAW };
 
 // Status-correlated effects: a relation between a value and a constant
 // (`ret == K`, the true edge of `if (rc != 0)`, ...).
@@ -56,6 +58,7 @@ struct lendle_type {
   bool pointee_const; // const pointee
   bool is_void;       // void itself (what a void * points to)
   bool unknown;       // a pointer spelled in a way lendle can't read (an error where declared)
+  bool raw_mixed;     // raw with another kind, an effect or a lifetime (an error where declared)
   bool is_uninit;     // uninit pointer: the owned fields it reaches aren't set yet
   bool is_drop;       // drop pointer: the callee releases the owned fields it reaches
   bool is_clear;      // clear pointer: ...and leaves them null (the struct stays usable)
@@ -339,7 +342,7 @@ enum lendle_diag_kind {
   LENDLE_D_Untracked, LENDLE_D_UntrackedStore, LENDLE_D_UntrackedEffect, LENDLE_D_UntrackedType,
   LENDLE_D_AnnArg, LENDLE_D_UntrackedFnConv, LENDLE_D_RepointedParam, LENDLE_D_NestDepth,
   LENDLE_D_VariadicOwner, LENDLE_D_UntrackedAtomic, LENDLE_D_ResultNotStored,
-  LENDLE_D_OutNotResult,
+  LENDLE_D_OutNotResult, LENDLE_D_RawDeref, LENDLE_D_RawConvert, LENDLE_D_RawMixed,
   // notes
   LENDLE_N_MovedHere, LENDLE_N_FreedHere, LENDLE_N_BorrowHere, LENDLE_N_UsedLater, LENDLE_N_DeclaredHere,
   LENDLE_N_AllocHere, LENDLE_N_RegionOpened, LENDLE_N_Info,

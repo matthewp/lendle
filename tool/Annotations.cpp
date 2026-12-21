@@ -106,7 +106,18 @@ static QualType peel(QualType T, std::vector<const AnnotateTypeAttr *> *out) {
 static void applyPtrAttrs(const std::vector<const AnnotateTypeAttr *> &attrs,
                           PK &kind, std::string &lt, bool *isUninit = nullptr,
                           bool *isDrop = nullptr, bool *isClear = nullptr,
-                          int *when = nullptr, std::string *lt2 = nullptr) {
+                          int *when = nullptr, std::string *lt2 = nullptr,
+                          bool *mixed = nullptr) {
+  bool isRaw = false, other = false;
+  for (auto *A : attrs) {
+    llvm::StringRef an = A->getAnnotation();
+    if (an == "lendle.raw")
+      isRaw = true;
+    else if (an.starts_with("lendle.") && an != "lendle.args")
+      other = true;
+  }
+  if (mixed && isRaw && other)
+    *mixed = true;
   for (auto *A : attrs) {
     llvm::StringRef n = A->getAnnotation();
     if (n == "lendle.on_ok" || n == "lendle.on_err") {
@@ -121,6 +132,8 @@ static void applyPtrAttrs(const std::vector<const AnnotateTypeAttr *> &attrs,
       bool *flag = n == "lendle.uninit" ? isUninit : n == "lendle.drop" ? isDrop : isClear;
       if (flag)
         *flag = true;
+    } else if (n == "lendle.raw") {
+      kind = PK::Raw;
     } else if (n == "lendle.own") {
       kind = PK::Own;
     } else if (n == "lendle.ref" || n == "lendle.mut") {
@@ -191,7 +204,8 @@ Ann readAnn(QualType T) {
   }
   if (auto *PT = dyn_cast<PointerType>(T.getTypePtr())) {
     r.isPtr = true;
-    applyPtrAttrs(attrs, r.kind, r.lt, &r.isUninit, &r.isDrop, &r.isClear, &r.when, &r.lt2);
+    applyPtrAttrs(attrs, r.kind, r.lt, &r.isUninit, &r.isDrop, &r.isClear, &r.when, &r.lt2,
+                  &r.mixed);
     QualType pe = PT->getPointeeType();
     r.pointeeConst = pe.getCanonicalType().isConstQualified();
     r.fnPtr = pe->isFunctionType();

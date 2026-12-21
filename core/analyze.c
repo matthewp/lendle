@@ -81,6 +81,10 @@ struct place {
   // what it points to is many elements (find_array_ptrs)
   bool arr;
   uint8_t pk0; // its first projection (PK_ROOT for a variable): p_proj(p, 0) in O(1)
+  // reached through a raw pointer (docs/core.md, "Raw pointers"): only
+  // unsafe code names it, and nothing about it is tracked (no ownership
+  // state, no duties, no loans or aliases kept for what is stored there)
+  bool rawd;
 };
 
 struct loan {
@@ -172,6 +176,7 @@ struct lifetimes(r) absval {
   // borrow's result loan, which becomes a borrow of where the result is
   // stored (res_bind), else -1
   int32_t rloan;
+  bool rawp; // a raw pointer (T *raw): made a borrow or an owner only in unsafe code
 };
 
 // Outcomes of a status (enum lendle_rel tests, see outcome()).
@@ -461,6 +466,8 @@ lifetimes(r) static void elem_flags(struct LT(fa, r) *F, int32_t id) {
   F->places[id].loose = loose;
 }
 
+lifetimes(r) static struct ann place_ann(const struct LT(fa, r) *F, int32_t p);
+
 lifetimes(r) static int32_t place_child(struct LT(fa, r) *F, int32_t p, uint8_t pk,
                                         int32_t field) {
   if ((F->nplaces + 1) * 2 > F->phcap)
@@ -491,6 +498,11 @@ lifetimes(r) static int32_t place_child(struct LT(fa, r) *F, int32_t p, uint8_t 
     c.type = t >= 0 ? F->tu->types[t].pointee : -1;
   }
   c.arr = false;
+  c.rawd = F->places[p].rawd;
+  if (pk == PK_DEREF && !c.rawd) {
+    struct ann pa = place_ann(F, p);
+    c.rawd = ann_raw(&pa);
+  }
   F->places[id] = c;
   elem_flags(F, id);
   F->phash[k] = id;
@@ -1201,6 +1213,10 @@ lifetimes(r) static struct owninfo lookup_own(struct LT(fa, r) *F,
 lifetimes(r) static struct owninfo lookup_own1(struct LT(fa, r) *F,
                                                const struct LT(state, r) *S, int32_t p) {
   struct owninfo o = {0, 0, 0};
+  if (F->places[p].rawd) {
+    o.bits = INIT; // (through a raw pointer: whatever unsafe code says)
+    return o;
+  }
   int32_t ord = place_ord(F, p);
   bool found;
   uint32_t i = own_find(&S->owned, ord, &found);
@@ -1231,6 +1247,8 @@ lifetimes(r) static struct owninfo lookup_own1(struct LT(fa, r) *F,
 
 lifetimes(r) static void set_own1(struct LT(fa, r) *F, struct LT(state, r) *S,
                                   int32_t p, uint8_t bits, lendle_loc where) {
+  if (F->places[p].rawd)
+    return; // (through a raw pointer: not tracked)
   if (F->places[p].loose) {
     // One place for many owners (docs/core.md, "Elements of many"): a
     // weak update. A release (a move or free of some element) adds to
@@ -3505,6 +3523,8 @@ lifetimes(r) static void check_moved_through(struct LT(fa, r) *F, const struct L
 
 lifetimes(r) static void do_move(struct LT(fa, r) *F, struct LT(state, r) *S,
                                  int32_t p, lendle_loc loc, bool freeing) {
+  if (F->places[p].rawd)
+    return; // (out of memory reached through a raw pointer: unsafe code's business)
   if (through_ref(F, p, p_depth(F, p))) {
     err(F, loc, LENDLE_D_MoveOutOfRef, 1, place_name(F, p), NULL);
     return;
@@ -3665,7 +3685,8 @@ lifetimes(r) static uint8_t flow_own(struct LT(fa, r) *F, struct LT(state, r) *S
     return UNKNOWN;
   }
   if (v->k == V_RAW) {
-    if (F->reporting)
+    // (a raw pointer made an owner: check_raw said so, unless in unsafe code)
+    if (F->reporting && !v->rawp)
       err(F, loc, v->callee == CALLEE_NONE ? LENDLE_D_OwnFromUnannotated : LENDLE_D_OwnFromRaw, 1,
           callee_name(F, v->callee, "?"), NULL);
     return INIT;
@@ -4445,6 +4466,36 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
                                int32_t p, const struct ann *a,
                                const struct LT(absval, r) *v, int32_t site, lendle_loc loc) {
   int32_t root = p_root(F, p);
+  // Memory reached through a raw pointer (unsafe code): not tracked. An
+  // owner stored there leaves this function's hands; a borrow stored
+  // there is kept by nothing lendle sees (docs/core.md, "Raw pointers").
+  if (F->places[p].rawd) {
+    if (ann_own(a) && !a->is_array) {
+      struct dest d = {DEST_PLACE, p};
+      flow_own(F, S, v, d, loc);
+    } else if (struct_owns(F, a))
+      move_struct(F, S, v, -1, a->rec, loc);
+    return;
+  }
+  // A raw pointer stored: no loan, no move, no alias (an owner copied
+  // into one stays owned where it was).
+  if (ann_raw(a) && !a->is_array) {
+    same_forget(F, S, p);
+    if (p_depth(F, p) == 0) {
+      lset(F, &S->outer, root, NULL);
+      lset(F, &S->inner, root, NULL);
+      vm_erase(&S->stl, root);
+      vm_erase(&S->marks, root);
+      vm_erase(&S->status, root);
+      vm_erase(&S->okv, root);
+      vm_erase(&S->alias, root);
+      vm_erase(&S->same, root);
+    } else
+      alias_forget_at(F, S, p);
+    if (v->own_temp)
+      err(F, loc, LENDLE_D_OwnTempDiscarded, 1, callee_name(F, v->callee, ""), NULL);
+    return;
+  }
   // p = p (p = strcat(strcpy(p, a), b)): nothing changes hands
   if (ann_own(a) && !a->is_array && v->has_place && !v->derived && v->arm_a < 0 &&
       v->place == p)
@@ -4667,6 +4718,10 @@ lifetimes(r) static struct LT(absval, r) read_place(struct LT(fa, r) *F,
       v.outer = iset_union(F->A, v.outer, b.outer);
     if (!a.is_ptr && a.rec < 0 && !a.is_array)
       v.outer = NULL;
+    if (ann_raw(&a) && !a.is_array) {
+      v.outer = v.inner = NULL; // (a raw pointer carries no loan)
+      v.rawp = true;
+    }
     return v;
   }
   bool free_arg = n->free_sig >= 0 && (F->sigs[n->free_sig].builtin == B_FREE ||
@@ -4738,10 +4793,11 @@ lifetimes(r) static struct LT(absval, r) read_place(struct LT(fa, r) *F,
         p_proj(F, p, 0) == PK_DEREF && is_borrow_var(F, root))
       v.outer = iset_union(F->A, v.outer, vm_get(&S->outer, root));
   }
-  if (!a.is_ptr && a.rec < 0 && !a.is_array) {
-    v.outer = NULL; // plain scalars carry no loans
+  if ((!a.is_ptr && a.rec < 0 && !a.is_array) || (ann_raw(&a) && !a.is_array)) {
+    v.outer = NULL; // plain scalars (and raw pointers) carry no loans
     v.inner = NULL;
   }
+  v.rawp = ann_raw(&a) && !a.is_array;
   return v;
 }
 
@@ -4923,7 +4979,8 @@ lifetimes(r) static void init_list(struct LT(fa, r) *F, struct LT(state, r) *S,
         check_lt_dest(F, a.lt, iset_union(F->A, ls, x.inner), loc, false, &x, &a);
         lunion(F, &S->inner, root, ls);
       }
-      lunion(F, &S->inner, root, x.inner);
+      if (!ann_raw(&a))
+        lunion(F, &S->inner, root, x.inner);
     }
     if (track) {
       int32_t c = canon(F, S, ep);
@@ -4952,7 +5009,11 @@ lifetimes(r) static void init_list(struct LT(fa, r) *F, struct LT(state, r) *S,
     struct LT(absval, r) x = val(F, init);
     if (nodes[init].kind == LENDLE_N_IMPLICIT)
       x.k = V_NULL;
-    if (ann_own(&fa)) {
+    if (ann_raw(&fa) && !fa.is_array) {
+      // a raw pointer: no loan, no move
+      if (x.own_temp)
+        err(F, loc, LENDLE_D_OwnTempDiscarded, 1, callee_name(F, x.callee, ""), NULL);
+    } else if (ann_own(&fa)) {
       struct dest d = {DEST_PLACE, fp};
       set_own(F, S, fp, flow_own(F, S, &x, d, loc), 0);
     } else if (ann_borrow(&fa)) {
@@ -5725,6 +5786,13 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
           continue;
         }
       }
+      // a raw parameter: nothing is lent or moved (the callee keeps no
+      // loan and takes nothing; docs/core.md, "Raw pointers")
+      if (ann_raw(&pa)) {
+        if (v.own_temp && F->reporting)
+          err(F, aloc, LENDLE_D_OwnTempDiscarded, 1, callee_name(F, v.callee, ""), NULL);
+        continue;
+      }
       if (pa.is_ptr && pa.kind == LENDLE_PK_OWN) {
         struct dest d = {DEST_PARAM, sig->name};
         // read_sink(p, p): lent to this call by an earlier argument, so it
@@ -6191,6 +6259,11 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
     res.k = V_SCALAR;
   }
 
+  // a raw result carries no loan
+  if (direct && ann_raw(&r)) {
+    res.outer = res.inner = NULL;
+    res.rawp = true;
+  }
   // what the result reaches may be memory of the callee's 'region: the
   // current region here (pr mk(void) { pr x = {cg_sprintf("a")}; ... })
   if (direct && reaches_region(F, &r))
@@ -6394,6 +6467,13 @@ lifetimes(r) static void return_stmt(struct LT(fa, r) *F, struct LT(state, r) *S
     // struct LT(lexer, a) *own: what the object holds must live for 'a
     if (self->rargs.n)
       check_return_loans(F, v.inner, self->rargs.v, self->rargs.n, n->loc, true);
+    return;
+  }
+  if (ann_raw(&r)) {
+    // a raw result: no loan to check, nothing moves out (an owner returned
+    // as raw stays this function's, and leaks if nothing else frees it)
+    if (v.own_temp)
+      err(F, n->loc, LENDLE_D_OwnTempDiscarded, 1, callee_name(F, v.callee, ""), NULL);
     return;
   }
   if (ann_borrow(&r)) {
@@ -8201,6 +8281,264 @@ lifetimes(r) static bool shared_source(const struct LT(fa, r) *F, int32_t e) {
   return false;
 }
 
+// ---------------------------------------------------------------------------
+// Raw pointers (docs/core.md, "Raw pointers"): which expressions are raw,
+// by their annotations (a raw variable, field, parameter or result, or a
+// cast to raw), and the checks that only unsafe code dereferences one or
+// makes a borrow or an owner of one.
+
+// The annotation of lvalue e as declared: a variable's (defaults and
+// inference applied), a field's, else its type's.
+lifetimes(r) static struct ann decl_ann(const struct LT(fa, r) *F, int32_t e) {
+  const struct lendle_node *n = &F->nodes[e];
+  if (n->kind == LENDLE_N_VAR && n->var >= 0)
+    return var_ann(F, n->var);
+  if (n->kind == LENDLE_N_MEMBER && n->field >= 0)
+    return type_ann(F, F->tu->fields[n->field].type);
+  return type_ann(F, n->type);
+}
+
+lifetimes(r) static bool raw_lval(const struct LT(fa, r) *F, int32_t e) {
+  if (e < 0)
+    return false;
+  struct ann a = decl_ann(F, e);
+  return ann_raw(&a) && !a.is_array;
+}
+
+// The value of e is a raw pointer.
+lifetimes(r) static bool raw_source(const struct LT(fa, r) *F, int32_t e) {
+  const struct lendle_node *nodes = F->nodes;
+  for (int d = 0; e >= 0 && d < 256; d++) {
+    const struct lendle_node *n = &nodes[e];
+    switch (n->kind) {
+    case LENDLE_N_ICAST:
+    case LENDLE_N_ECAST:
+      if (n->op == LENDLE_C_LTOR)
+        return raw_lval(F, n->a);
+      if (n->kind == LENDLE_N_ECAST) {
+        // (T *raw)p is raw; (T *own)r is an owner (a conversion, checked
+        // at the cast)
+        struct ann ca = type_ann(F, n->type);
+        if (ann_raw(&ca))
+          return true;
+        if (ca.is_ptr && ca.kind != LENDLE_PK_NONE)
+          return false;
+      }
+      if (n->op != LENDLE_C_NOOP && n->op != LENDLE_C_BITCAST)
+        return false;
+      e = n->a;
+      continue;
+    case LENDLE_N_FULL:
+      e = n->a;
+      continue;
+    case LENDLE_N_COND:
+      return raw_source(F, n->a) || raw_source(F, n->b);
+    case LENDLE_N_BINARY:
+      if (n->op == LENDLE_B_ADDITIVE && (n->flags & LENDLE_F_PTR)) {
+        e = (nodes[n->a].flags & LENDLE_F_PTR) ? n->a : n->b;
+        continue;
+      }
+      if (n->op == LENDLE_B_COMMA) {
+        e = n->b;
+        continue;
+      }
+      if (n->op == LENDLE_B_ASSIGN || n->op == LENDLE_B_COMPOUND)
+        return raw_lval(F, n->a);
+      return false;
+    case LENDLE_N_UNARY:
+      return n->op == LENDLE_U_INCDEC && (n->flags & LENDLE_F_PTR) && raw_lval(F, n->a);
+    case LENDLE_N_CALL:
+      return n->sig >= 0 && ann_raw(&F->sigs[n->sig].ret);
+    default:
+      return false;
+    }
+  }
+  return false;
+}
+
+// e as written, for messages: n->prev, *pp, list->tail->next, f().
+lifetimes(r) static void expr_text(const struct LT(fa, r) *F, struct LT(sbuf, r) *b, int32_t e,
+                                   int depth) {
+  const struct lendle_node *nodes = F->nodes;
+  if (e < 0 || depth > 16) {
+    sb_add(F->A, b, "...");
+    return;
+  }
+  const struct lendle_node *n = &nodes[e];
+  switch (n->kind) {
+  case LENDLE_N_VAR:
+    sb_add(F->A, b, n->var >= 0 ? var_name(F, n->var) : "?");
+    return;
+  case LENDLE_N_ICAST:
+  case LENDLE_N_FULL:
+    expr_text(F, b, n->a, depth + 1);
+    return;
+  case LENDLE_N_ECAST:
+    sb_add(F->A, b, "(...)");
+    expr_text(F, b, n->a, depth + 1);
+    return;
+  case LENDLE_N_MEMBER:
+    expr_text(F, b, n->a, depth + 1);
+    sb_add(F->A, b, n->op ? "->" : ".");
+    sb_add(F->A, b, n->field >= 0 ? F->tu->strs[F->tu->fields[n->field].name] : "?");
+    return;
+  case LENDLE_N_UNARY:
+    sb_add(F->A, b, n->op == LENDLE_U_DEREF ? "*" : n->op == LENDLE_U_ADDR ? "&" : "");
+    expr_text(F, b, n->a, depth + 1);
+    if (n->op == LENDLE_U_INCDEC)
+      sb_add(F->A, b, "++");
+    return;
+  case LENDLE_N_INDEX:
+    expr_text(F, b, n->a, depth + 1);
+    sb_add(F->A, b, "[]");
+    return;
+  case LENDLE_N_BINARY:
+    if (n->op == LENDLE_B_ADDITIVE) {
+      expr_text(F, b, n->a, depth + 1);
+      sb_add(F->A, b, " + ...");
+      return;
+    }
+    if (n->op == LENDLE_B_COMMA || n->op == LENDLE_B_ASSIGN) {
+      expr_text(F, b, n->op == LENDLE_B_COMMA ? n->b : n->a, depth + 1);
+      return;
+    }
+    break;
+  case LENDLE_N_COND:
+    sb_add(F->A, b, "... ? ");
+    expr_text(F, b, n->a, depth + 1);
+    sb_add(F->A, b, " : ");
+    expr_text(F, b, n->b, depth + 1);
+    return;
+  case LENDLE_N_CALL:
+    sb_add(F->A, b, n->sig >= 0 ? F->tu->strs[F->sigs[n->sig].name] : "(*f)");
+    sb_add(F->A, b, "(...)");
+    return;
+  default:
+    break;
+  }
+  sb_add(F->A, b, "...");
+}
+
+lifetimes(r) static void raw_convert(struct LT(fa, r) *F, const struct ann *to, int32_t value,
+                                     lendle_loc loc) {
+  if (!to->is_ptr || to->fn_ptr || to->is_array || ann_raw(to) || !raw_source(F, value))
+    return;
+  struct LT(sbuf, r) b = {NULL, 0, 0};
+  expr_text(F, &b, value, 0);
+  diag_error(F->D, loc, LENDLE_D_RawConvert, 2, b.s, ann_own(to) ? "an owner" : "a borrow");
+}
+
+// The fields of struct rec given by initializer list il (C order, as
+// init_list reads them).
+lifetimes(r) static void raw_init(struct LT(fa, r) *F, const struct ann *a, int32_t il,
+                                  lendle_loc loc, int depth) {
+  const struct lendle_node *nodes = F->nodes;
+  struct lendle_list inits = nodes[il].list;
+  if (depth > 64)
+    return;
+  if (a->is_array) {
+    struct ann ea = *a;
+    ea.is_array = false;
+    for (uint32_t i = 0; i < inits.n; i++) {
+      if (nodes[inits.v[i]].kind == LENDLE_N_INITLIST)
+        raw_init(F, &ea, inits.v[i], loc, depth + 1);
+      else
+        raw_convert(F, &ea, inits.v[i], nodes[inits.v[i]].loc ? nodes[inits.v[i]].loc : loc);
+    }
+    return;
+  }
+  if (a->is_ptr || a->rec < 0)
+    return;
+  const struct lendle_record *rec = &F->tu->records[a->rec];
+  if (!rec->has_def || rec->is_union)
+    return;
+  for (uint32_t k = 0, i = 0; k < rec->fields.n && i < inits.n; k++) {
+    int32_t init = inits.v[i++];
+    struct ann fa = type_ann(F, F->tu->fields[rec->fields.v[k]].type);
+    lendle_loc l = nodes[init].loc ? nodes[init].loc : loc;
+    if (nodes[init].kind == LENDLE_N_INITLIST)
+      raw_init(F, &fa, init, l, depth + 1);
+    else
+      raw_convert(F, &fa, init, l);
+  }
+}
+
+// Every dereference of a raw pointer, and every borrow or owner made of
+// one, is an error outside unsafe code ([raw-deref]; unsafe blocks and
+// statements quiet it by location). Read off the annotations, so dead
+// code is held to it too, as in Rust.
+lifetimes(r) static void check_raw(struct LT(fa, r) *F) {
+  const struct lendle_fn *fn = F->fn;
+  const struct lendle_node *nodes = F->nodes;
+  for (uint32_t i = 0; i < fn->nnodes; i++) {
+    const struct lendle_node *n = &nodes[i];
+    int32_t base = -1;
+    if ((n->kind == LENDLE_N_MEMBER && n->op) || n->kind == LENDLE_N_INDEX ||
+        (n->kind == LENDLE_N_UNARY && n->op == LENDLE_U_DEREF))
+      base = n->a;
+    if (base >= 0 && raw_source(F, base)) {
+      struct LT(sbuf, r) b = {NULL, 0, 0};
+      expr_text(F, &b, base, 0);
+      diag_error(F->D, n->loc, LENDLE_D_RawDeref, 1, b.s, NULL);
+    }
+    switch (n->kind) {
+    case LENDLE_N_DECL:
+      for (uint32_t k = 0; k + 1 < n->list.n; k += 2) {
+        int32_t v = n->list.v[k], init = n->list.v[k + 1];
+        if (init < 0)
+          continue;
+        struct ann a = var_ann(F, v);
+        lendle_loc l = nodes[init].loc ? nodes[init].loc : n->loc;
+        if (nodes[init].kind == LENDLE_N_INITLIST)
+          raw_init(F, &a, init, l, 0);
+        else
+          raw_convert(F, &a, init, l);
+      }
+      break;
+    case LENDLE_N_COMPLIT:
+      if (n->a >= 0 && nodes[n->a].kind == LENDLE_N_INITLIST) {
+        struct ann a = type_ann(F, n->type);
+        raw_init(F, &a, n->a, n->loc, 0);
+      }
+      break;
+    case LENDLE_N_BINARY:
+      if (n->op == LENDLE_B_ASSIGN) {
+        struct ann a = decl_ann(F, n->a);
+        raw_convert(F, &a, n->b, n->loc);
+      }
+      break;
+    case LENDLE_N_ECAST: {
+      struct ann ca = type_ann(F, n->type);
+      if (ca.is_ptr && ca.kind != LENDLE_PK_NONE)
+        raw_convert(F, &ca, n->a, n->loc);
+      break;
+    }
+    case LENDLE_N_RETURN:
+      if (n->a >= 0)
+        raw_convert(F, &F->self->ret, n->a, nodes[n->a].loc ? nodes[n->a].loc : n->loc);
+      break;
+    case LENDLE_N_CALL: {
+      const struct LT(sig, r) *sg = n->sig >= 0 ? &F->sigs[n->sig] : NULL;
+      for (uint32_t k = 0; k < n->list.n / 2; k++) {
+        int32_t arg = n->list.v[2 * k];
+        lendle_loc l = (lendle_loc)n->list.v[2 * k + 1];
+        struct ann pa = {0};
+        pa.lt = LT_NONE;
+        pa.rec = -1;
+        if (sg && k < sg->np)
+          pa = sg->params[k];
+        else
+          pa.is_ptr = true; // (the `...`, or a call lendle has no signature for: lent)
+        raw_convert(F, &pa, arg, l ? l : n->loc);
+      }
+      break;
+    }
+    default:
+      break;
+    }
+  }
+}
+
 // Each variable's annotation with the defaults applied. An unannotated
 // pointer parameter takes the signature's (a borrow, see build_sig). An
 // unannotated pointer local is own if it is initialized or assigned from
@@ -8242,6 +8580,7 @@ lifetimes(r) static void infer_vars(struct LT(fa, r) *F) {
     }
   }
   bool *inferred = arena_zalloc(F->A, fn->nvars + 1);
+  bool *dflt = arena_zalloc(F->A, fn->nvars + 1);
   for (uint32_t v = 0; v < fn->nvars; v++) {
     struct ann a = ann_of(F->T, vars[v].type);
     lendle_id pi = vars[v].param;
@@ -8258,9 +8597,39 @@ lifetimes(r) static void infer_vars(struct LT(fa, r) *F) {
         a.kind = a.pointee_const ? LENDLE_PK_REF : LENDLE_PK_MUT;
         a.lt = F->T->s_under;
         inferred[v] = a.kind == LENDLE_PK_MUT;
+        dflt[v] = !a.is_array;
       }
     }
     F->vann[v] = a;
+  }
+  // A local given a raw pointer is raw (Rust's `let p = n.prev;`), which
+  // can make more locals raw: repeat until nothing changes.
+  for (bool more = true; more;) {
+    more = false;
+    for (uint32_t i = 0; i < fn->nnodes; i++) {
+      const struct lendle_node *n = &nodes[i];
+      int32_t v = -1, src = -1;
+      for (uint32_t k = 0; n->kind == LENDLE_N_DECL && k + 1 < n->list.n; k += 2) {
+        int32_t w = n->list.v[k], init = n->list.v[k + 1];
+        if (dflt[w] && F->vann[w].kind != LENDLE_PK_RAW && init >= 0 && raw_source(F, init)) {
+          v = w;
+          break;
+        }
+      }
+      if (n->kind == LENDLE_N_BINARY && n->op == LENDLE_B_ASSIGN &&
+          nodes[n->a].kind == LENDLE_N_VAR && nodes[n->a].var >= 0) {
+        int32_t w = nodes[n->a].var;
+        src = n->b;
+        if (dflt[w] && F->vann[w].kind != LENDLE_PK_RAW && raw_source(F, src))
+          v = w;
+      }
+      if (v < 0)
+        continue;
+      F->vann[v].kind = LENDLE_PK_RAW;
+      F->vann[v].lt = LT_NONE;
+      inferred[v] = false;
+      more = true;
+    }
   }
   // Mutable borrows given a shared one become shared; that can make more
   // locals shared, so repeat until nothing changes.
@@ -8565,12 +8934,16 @@ lifetimes(r) void analyze_fn(const struct arena *A, const struct LT(tuctx, r) *T
   F.def_cur = -1;
   F.vann = arena_alloc(A, (fn->nvars + 1) * sizeof(struct ann));
   infer_vars(&F);
+  check_raw(&F);
   // a pointer variable whose type lendle can't read (fail closed)
   for (uint32_t v = 0; v < fn->nvars; v++) {
     lendle_id t = fn->vars[v].type;
     if (t >= 0 && T->tu->types[t].unknown)
       diag_error(F.D, fn->vars[v].loc, LENDLE_D_UntrackedType, 2, T->tu->strs[fn->vars[v].name],
                  "a spelling it doesn't know");
+    if (t >= 0 && T->tu->types[t].raw_mixed && fn->vars[v].param < 0)
+      diag_error(F.D, fn->vars[v].loc, LENDLE_D_RawMixed, 2, T->tu->strs[fn->vars[v].name],
+                 "another annotation");
   }
 
   // root places: one per variable, with the variable's id
@@ -8578,7 +8951,7 @@ lifetimes(r) void analyze_fn(const struct arena *A, const struct LT(tuctx, r) *T
   F.places = arena_alloc(A, F.cplaces * sizeof(struct place));
   for (uint32_t v = 0; v < fn->nvars; v++) {
     struct place p = {-1, (int32_t)v, -1, fn->vars[v].type, -1, 0, PK_ROOT, false, false, false,
-                      false, false, PK_ROOT};
+                      false, false, PK_ROOT, false};
     F.places[v] = p;
   }
   F.nplaces = fn->nvars;

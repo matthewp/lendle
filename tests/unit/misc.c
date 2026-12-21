@@ -91,8 +91,8 @@ void struct_field_ok(void) {
 void escape(void) {
   char *own p = malloc(4);
   unsafe {
-    char *raw = p;     // unannotated pointer: allowed here
-    raw[0] = 1;
+    char *q = p;       // unannotated pointer: allowed here
+    q[0] = 1;
     free(p);
   }
 }

@@ -203,6 +203,9 @@ static struct effect lower_param(const struct ann *a, lendle_id ilt, bool checke
   if (!a->is_ptr || a->fn_ptr)
     return e;
   uint8_t happens = POST_NONE;
+  // raw: nothing is lent, moved, required or promised
+  if (a->kind == LENDLE_PK_RAW)
+    return e;
   if (a->kind == LENDLE_PK_OWN && !a->is_array) {
     // own: the parameter itself moves into the callee, whole
     e.self[0] = e.self[1] = POST_TAKEN;
@@ -998,6 +1001,9 @@ lifetimes(r) static void check_decl(const struct LT(tuctx, r) *T, struct diags *
     bool any_when = false, any_ptr = false;
     for (uint32_t i = 0; i < d->nparams; i++) {
       struct ann a = ann_of(T, d->params[i].type);
+      if (d->params[i].type >= 0 && tu->types[d->params[i].type].raw_mixed)
+        diag_error(D, d->params[i].loc, LENDLE_D_RawMixed, 2, tu->strs[d->params[i].name],
+                   "another annotation");
       if (a.is_ptr && !a.fn_ptr)
         any_ptr = true;
       if (a.when == LENDLE_WHEN_ALWAYS)
@@ -1038,6 +1044,9 @@ lifetimes(r) static void check_decl(const struct LT(tuctx, r) *T, struct diags *
       if (f->type >= 0 && tu->types[f->type].unknown)
         diag_error(D, f->loc, LENDLE_D_UntrackedType, 2, tu->strs[f->name],
                    "a spelling it doesn't know");
+      if (f->type >= 0 && tu->types[f->type].raw_mixed)
+        diag_error(D, f->loc, LENDLE_D_RawMixed, 2, tu->strs[f->name],
+                   "another annotation");
       if (needs_ann(&a))
         diag_error(D, f->loc, LENDLE_D_NeedAnn, 1, tu->strs[f->name], NULL);
       if (ann_borrow(&a) && a.lt == T->s_under)
@@ -1100,7 +1109,10 @@ static uint32_t own_depth(const struct lendle_tu *tu, lendle_id rec, uint16_t *m
 // what the caller still holds. Unannotated pointers on a trusted side
 // (system headers) aren't compared.
 lifetimes(r) static const char *ref(r) kind_word(uint8_t k) {
-  return k == LENDLE_PK_OWN ? "'own'" : k == LENDLE_PK_MUT ? "a mutable borrow" : "a shared borrow";
+  return k == LENDLE_PK_OWN   ? "'own'"
+         : k == LENDLE_PK_MUT ? "a mutable borrow"
+         : k == LENDLE_PK_RAW ? "a raw pointer"
+                              : "a shared borrow";
 }
 
 lifetimes(r) static void check_fnconv(const struct arena *ref(r) A,
@@ -1117,6 +1129,16 @@ lifetimes(r) static void check_fnconv(const struct arena *ref(r) A,
     if (!a.is_ptr || !b.is_ptr || a.fn_ptr || b.fn_ptr || a.kind == LENDLE_PK_NONE ||
         b.kind == LENDLE_PK_NONE)
       continue;
+    // a raw pointer is the weakest promise: a function taking one may be
+    // called with a borrow (it keeps no loan, and can't use it without
+    // unsafe), but not the other way round (it would use what the caller
+    // can't vouch for), and not for an owner (nobody would take it)
+    if (a.kind == LENDLE_PK_RAW || b.kind == LENDLE_PK_RAW) {
+      if (a.kind != b.kind && (a.kind != LENDLE_PK_RAW || b.kind == LENDLE_PK_OWN))
+        snprintf(msg, 200, "parameter %u is %s in the function but %s in the pointer type", i + 1,
+                 kind_word(a.kind), kind_word(b.kind));
+      continue;
+    }
     // a mutable borrow where the type lends shared lets it write what the
     // caller only shares; the other way round is harmless
     if ((a.kind == LENDLE_PK_OWN) != (b.kind == LENDLE_PK_OWN) ||
@@ -1148,10 +1170,13 @@ lifetimes(r) static void check_fnconv(const struct arena *ref(r) A,
     if (ann_borrow(&f->params[i]) && f->plt[i] == T->s_region && t->plt[i] != T->s_region)
       snprintf(msg, 200, "parameter %u needs region memory ('region) in the function but not in the pointer type", i + 1);
   struct ann a = f->ret, b = t->ret;
+  // (a raw result may be read as raw only; a borrow may be read as raw)
   if (!msg[0] && a.is_ptr && b.is_ptr && !a.fn_ptr && !b.fn_ptr && a.kind != LENDLE_PK_NONE &&
       b.kind != LENDLE_PK_NONE &&
-      ((a.kind == LENDLE_PK_OWN) != (b.kind == LENDLE_PK_OWN) ||
-       (a.kind == LENDLE_PK_REF && b.kind == LENDLE_PK_MUT)))
+      ((a.kind == LENDLE_PK_RAW || b.kind == LENDLE_PK_RAW)
+           ? a.kind != b.kind && (b.kind != LENDLE_PK_RAW || a.kind == LENDLE_PK_OWN)
+           : ((a.kind == LENDLE_PK_OWN) != (b.kind == LENDLE_PK_OWN) ||
+              (a.kind == LENDLE_PK_REF && b.kind == LENDLE_PK_MUT))))
     snprintf(msg, 200, "it returns %s but the pointer type returns %s", kind_word(a.kind),
              kind_word(b.kind));
   // another shape (a different number of parameters, a pointer where the

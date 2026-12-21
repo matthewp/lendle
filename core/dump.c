@@ -12,7 +12,7 @@ static const char *ref(static) const unop_names[] = {"other", "&", "*", "incdec"
 static const char *ref(static) const binop_names[] = {"other", "=", "op=", ",", "+-", "==", "!="};
 static const char *ref(static) const cast_names[] = {
     "other", "ltor", "decay", "null", "func", "noop", "lbitcast", "bitcast", "ptrtoint", "ptrtobool"};
-static const char *ref(static) const pk_names[] = {"", "own", "ref", "mut"};
+static const char *ref(static) const pk_names[] = {"", "own", "ref", "mut", "raw"};
 static const char *ref(static) const rel_names[] = {"?", "==", "!=", "<", "<=", ">", ">="};
 
 static const char *ref(static) str(const struct lendle_tu *tu, lendle_id s) {

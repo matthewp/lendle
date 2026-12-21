@@ -6,12 +6,20 @@
 //   #pragma lendle unsafe(file)   the whole file: not checked, trusted
 //   unsafe int f(...) { ... }      one function: body not checked, signature trusted
 //   unsafe { ... }                 one block: no diagnostics inside
+//   unsafe stmt;                   one statement of a block, the same (a
+//                                  declaration stays in scope after it)
 //
 // T *uninit p    an init function's parameter: it fills every owned field
 // T *drop p      a destructor's parameter: it frees every owned field
 // T *own *uninit an out-only owned out-parameter
 // T *clear p     a reset function's parameter: it frees every owned field
 //                and leaves it NULL (the struct stays usable, empty)
+//
+// T *raw p       a raw pointer: not an owner, not a borrow (no loan, no
+//                lifetime, no duties). Copying, comparing and storing it
+//                are checked code; dereferencing it, or making a borrow or
+//                an owner of it, needs unsafe (a block, or `unsafe` before
+//                one statement). For back links: prev, tail, parent.
 //
 // Borrows tied to a parameter or the result (docs/core.md):
 //   ref(p) / mut(p)   p a parameter's name: borrows from what p points to
@@ -47,6 +55,7 @@
   #define uninit     [[clang::annotate_type("lendle.uninit")]]
   #define drop       [[clang::annotate_type("lendle.drop")]]
   #define clear      [[clang::annotate_type("lendle.clear")]]
+  #define raw        [[clang::annotate_type("lendle.raw")]]
   #define on_ok      [[clang::annotate_type("lendle.on_ok")]]
   #define on_err     [[clang::annotate_type("lendle.on_err")]]
   #define lifetimes(...) [[clang::annotate("lendle.lt", #__VA_ARGS__)]]
@@ -59,6 +68,7 @@
   #define uninit
   #define drop
   #define clear
+  #define raw
   #define on_ok
   #define on_err
   #define lifetimes(...)

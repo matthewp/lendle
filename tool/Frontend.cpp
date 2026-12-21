@@ -29,6 +29,7 @@
 #include <deque>
 #include <map>
 #include <set>
+#include <functional>
 #include <tuple>
 #include <unordered_map>
 
@@ -211,6 +212,9 @@ static const DiagSpec kDiags[] = {
     {DiagnosticsEngine::Error, "lendle can't follow what this atomic builtin does to the pointer it reaches ('%0'; it has no signature lendle can check): use a plain load or store, or unsafe [untracked-effect]"},
     {DiagnosticsEngine::Error, "the result of '%0' is what %1 borrows from (ref(return)), so it must be assigned to a variable or a field, or returned: lendle can't follow it anywhere else [untracked-place]"},
     {DiagnosticsEngine::Error, "'%0' borrows from '%1', which this return doesn't return: what a ref(return) out-parameter points to must be inside the result"},
+    {DiagnosticsEngine::Error, "dereferencing raw pointer '%0' needs unsafe: lendle doesn't track what it points to; write 'unsafe' before the statement, or put it in an unsafe block [raw-deref]"},
+    {DiagnosticsEngine::Error, "making %1 of raw pointer '%0' needs unsafe: lendle doesn't track what it points to; write 'unsafe' before the statement, or keep it raw [raw-deref]"},
+    {DiagnosticsEngine::Error, "'raw' on '%0' can't go with %1: a raw pointer has no ownership, lifetime or effect [annotation-arg]"},
     {DiagnosticsEngine::Note, "moved here"},
     {DiagnosticsEngine::Note, "freed here"},
     {DiagnosticsEngine::Note, "borrow of '%0' created here"},
@@ -385,6 +389,22 @@ struct TUBuilder {
     return false;
   }
 
+  // `unsafe stmt;`: the unsafe macro right before this statement of a
+  // block (not a block itself: unsafeBlock), which it marks as one.
+  bool unsafeStmt(SourceLocation begin) {
+    begin = SM.getExpansionLoc(begin);
+    unsigned lo = SM.getFileOffset(begin);
+    for (SourceLocation U : PI.unsafeLocs) {
+      if (SM.getFileID(U) != SM.getFileID(begin) || SM.getFileOffset(U) >= lo)
+        continue;
+      if (unsafeWord(U) && skipBlank(U, lo) == lo) {
+        unsafeUsed.insert(U.getRawEncoding());
+        return true;
+      }
+    }
+    return false;
+  }
+
   // `unsafe T f(...)`: the closest unsafe macro before the function's name
   // (in any of its declarations), with nothing in between that ends a
   // declaration or opens a block.
@@ -472,6 +492,7 @@ struct TUBuilder {
     t.pointee_const = a.pointeeConst;
     t.is_void = T->isVoidType();
     t.unknown = a.unknown;
+    t.raw_mixed = a.mixed;
     t.is_uninit = a.isUninit;
     t.is_drop = a.isDrop;
     t.is_clear = a.isClear;
@@ -2127,6 +2148,37 @@ public:
       SourceLocation lb = SM.getExpansionLoc(CS->getLBracLoc());
       if (isChecked(lb) && T.unsafeBlock(lb))
         T.uncheckedRanges.push_back({lb, SM.getExpansionLoc(CS->getRBracLoc())});
+      // `unsafe x = n->prev->next;`: one statement (a declaration stays in
+      // scope after it, so a raw pointer can be made a borrow for the rest
+      // of the block)
+      // (also the body of an if, else or loop written without braces:
+      // `if (p) unsafe p->prev->next = n;`)
+      std::function<void(Stmt *, int)> mark = [&](Stmt *St, int depth) {
+        if (!St || isa<CompoundStmt>(St) || isa<NullStmt>(St) || depth > 64)
+          return;
+        if (T.unsafeStmt(St->getBeginLoc())) {
+          T.uncheckedRanges.push_back({SM.getExpansionLoc(St->getBeginLoc()),
+                                       SM.getExpansionRange(St->getEndLoc()).getEnd()});
+          return;
+        }
+        if (auto *IS = dyn_cast<IfStmt>(St)) {
+          mark(IS->getThen(), depth + 1);
+          mark(IS->getElse(), depth + 1);
+        } else if (auto *WS = dyn_cast<WhileStmt>(St)) {
+          mark(WS->getBody(), depth + 1);
+        } else if (auto *FS = dyn_cast<ForStmt>(St)) {
+          mark(FS->getBody(), depth + 1);
+        } else if (auto *DS = dyn_cast<DoStmt>(St)) {
+          mark(DS->getBody(), depth + 1);
+        } else if (auto *LS = dyn_cast<LabelStmt>(St)) {
+          mark(LS->getSubStmt(), depth + 1);
+        } else if (auto *SC = dyn_cast<SwitchCase>(St)) {
+          mark(SC->getSubStmt(), depth + 1);
+        }
+      };
+      if (isChecked(lb))
+        for (Stmt *St : CS->body())
+          mark(St, 0);
     };
     vis.onDecl = [&](Decl *Dl) {
       if (!isChecked(Dl->getLocation()))
@@ -2207,7 +2259,7 @@ public:
     // An unsafe that marks neither a block nor a function does nothing.
     unsigned unusedId = C.getDiagnostics().getCustomDiagID(
         DiagnosticsEngine::Warning,
-        "'unsafe' here applies to nothing: put it right before a block or a function");
+        "'unsafe' here applies to nothing: put it right before a block, a statement or a function");
     for (SourceLocation U : PI->unsafeLocs)
       if (isChecked(U) && !T.unsafeUsed.count(U.getRawEncoding()))
         C.getDiagnostics().Report(U, unusedId);
