@@ -213,3 +213,38 @@ Still open (marker kept, reason in the file):
 
 * `h64` (d): after a refused free, the follow-on assignment reports a
   leak (a known false positive of the refusal).
+
+## Round 5
+
+The fifth review (2026-12-21, report `lendle-rust-gaps-5.md`) added 15
+cases at 39e3134: holes `h72`-`h76`, bypass `b15`, known `k10`, `k11`,
+false positives `f22`-`f26` and perf `p07`, `p08`. Its finding: the alias
+round's precision had edges (elements through a pointer, a duty whose
+holder is owned or by value, callees reaching a holder another way), and
+a few spellings still had no contract. Each file's header says what
+became of it.
+
+Fixed:
+
+* elements of many: `f22` (push, swap-remove, destructor loop, clear on
+  a heap array of owners are clean), `h73` (b, c) (two holders in one
+  heap block; an indexed `uninit` parameter is `[repointed-param]`);
+* the put-back duty: `h72` (follows an owned or by-value holder: free,
+  return, leaving), `f23` (a take tested NULL took nothing);
+* stale aliases and stores: `h74` (a call forgets what it can reach),
+  `k10` (a borrow stored through an inexact pointer into memory that may
+  be the caller's can't be a local's), `k11` (alias steps compose);
+* fail closed: `h75` (`va_arg` borrows; `...` lends non-const pointers
+  mutably; by-value structs with owners there), `h76` (`__atomic_*` on
+  pointers), `b15` (function pointer types of another shape);
+* false positives: `f24` (memcpy and kin return their argument), `f25`
+  (copy a struct out of a shared borrow, then replace the owners);
+* performance: `p07` (depth 300: 22 s, now 1.3 s), `p08` (3200 fields:
+  33 s, now 5 s), both under 10 s caps.
+
+Still open (marker kept, reason in the file):
+
+* `h73` (a, d): a slot freed and another refilled through a pointer
+  used as an array; summaries are index-insensitive by design.
+* `f26` (known-fp): swapping two `mut(a)` fields through a borrowed
+  holder needs a "moved out" state for borrow fields (as `h57`).

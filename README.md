@@ -654,7 +654,7 @@ demos/tokenize/tokenize.c:132:16: note: this region is open on one path but not 
   function, and the number of `unsafe { }` blocks may not exceed 2 (see
   "Self-check" below).
 
-* **Gap cases** (`tests/gaps/*.c`): the 126 cases of four reviews against
+* **Gap cases** (`tests/gaps/*.c`): the 141 cases of five reviews against
   Rust's rules, the 13 of the cgull trial and 11 of the curl trial
   (`tests/gaps/README.md`), the
   perf cases among them (a perf case may set its own time cap with
@@ -665,27 +665,29 @@ demos/tokenize/tokenize.c:132:16: note: this region is open on one path but not 
   reports it; the test fails once it stops). The runner prints how many of
   each are left. `python3 tests/run_tests.py gaps` runs just these.
 
-* **The matrix** (`tools/matrix.py`, also `make matrix`): 372 generated
+* **The matrix** (`tools/matrix.py`, also `make matrix`): 387 generated
   cells, one per primitive or annotation per context (local, field,
   nested field, heap, parameter, owned parameter, out-parameter, global,
   array element, `c ? &a : &b`; definition vs prototype; each way C tests
   a status; each way C spells a place, reaches it, spells its type or
   produces its value; each way a pointer is kept in a field or element
-  and used through either name), each a bad function that must report
-  the expected error and an ok function that must be clean. 44 have Rust
-  twins, which `make matrix` compiles with `rustc` to check the verdict
-  is Rust's. Known wrong cells (15 known gaps: globals and array
-  elements) carry a reason and flip like the gap markers. See
+  and used through either name; elements through a pointer; where the
+  holder of a put-back duty lives; how a callee reaches a holder), each
+  a bad function that must report the expected error and an ok function
+  that must be clean. 49 have Rust twins, which `make matrix` compiles
+  with `rustc` to check the verdict is Rust's. Known wrong cells (14
+  known gaps: globals and array elements) carry a reason and flip like
+  the gap markers. See
   `docs/core.md`.
 
 Every lendle run in the tests is capped at 1500 MB of address space
 (`TEST_MEM_MB`) and 120 seconds, so a runaway analysis fails its test
 instead of taking the machine down.
 
-Current result: **650 passed, 0 failed** (6 demos with 30 bug variants, 49
+Current result: **682 passed, 0 failed** (6 demos with 30 bug variants, 51
 unit-test files, 2 of them also built without lendle, 7 self-check files
-plus the unsafe-block budget, 150 gap cases (153 runs) with 30 known-gap
-and 7 known-fp markers left, and 372 matrix cells with 15 known gaps).
+plus the unsafe-block budget, 165 gap cases (168 runs) with 32 known-gap
+and 9 known-fp markers left, and 387 matrix cells with 14 known gaps).
 The runner also fails a test whose lendle run runs out of memory, crashes
 or times out.
 
@@ -1620,7 +1622,8 @@ the alias machinery, so every primitive gets it at once:
   "a or b" stays on the path as written with the obligation to put it
   back, as for a local borrow that may point to either.
 * What may change a pointer makes it unknown again: a callee given the
-  holder or the field, `memset`/`memcpy`, an out-parameter, a store
+  holder or the field (or, since round 5, anything that reaches it),
+  `memset`/`memcpy`, an out-parameter, a store
   through a global or an unnamed pointer, a struct copy into an
   imprecise place. A field not known on one side of a join is unknown
   after it. Union members aren't followed.
@@ -1656,6 +1659,61 @@ curl slice (0, 15 unsafe sites, 15/16); over curl's unannotated `lib/`
 the error count went from 37332 to 37330. `make bench` is within noise
 of df266f5, and an ASan build is clean over the tests.
 
+### Round 5: elements, duties, callees, variadics
+
+The fifth review (2026-12-21, report `lendle-rust-gaps-5.md`, 15 cases
+at 39e3134) found that the alias round's precision had edges: elements
+reached through a pointer, a put-back duty whose holder was owned or
+passed by value, callees that reach a holder some other way, borrows
+through `...`, and a few spellings with no contract. All 15 are in
+`tests/gaps` now; 13 are fixed, `h73` is partly fixed and `f26` is open.
+
+* **Elements of many** (`h73`, `f22`): a pointer the function uses as an
+  array points to one summary place for all its elements (`p[]` in
+  messages), with weak, index-insensitive updates, as Rust treats a
+  slice: push, swap-remove, the destructor loop and clear are clean; the
+  put-back duty, moving out from behind a shared pointer and freeing a
+  block none of whose owners were released are still errors; an
+  `uninit`/`drop`/`clear` parameter that is indexed is
+  `[repointed-param]` (`docs/core.md`, "Elements of many"). `h73` (a) and
+  (d), a slot freed and another refilled, stay known gaps by design.
+* **The put-back duty follows the holder** (`h72`, `f23`): a take through
+  a borrowed pointer under an owned or by-value holder must be put back
+  before the holder is freed, returned or leaves; a take tested NULL
+  took nothing (a pop or drain is clean).
+* **Calls forget what they can reach** (`h74`): any call (not to libc)
+  forgets the field and element alias entries it could reach and write
+  through its arguments' types, by any route (a context struct, `**`, a
+  table, `void *`, a slot's address). **Inexact stores fail closed**
+  (`k10`): a borrow stored through a list cursor, a call's result, `c ?
+  x : &tmp`, a holder in a table or a `void *` context, into memory that
+  may be the caller's, can't be a local's address or region memory.
+* **Borrows through `...`** (`h75`): a `va_arg` pointer is borrowed for
+  the call only (it can't be kept, returned or stored where the caller
+  sees it); a checked variadic function's non-const pointer arguments are
+  lent mutably; a by-value struct with owners there is
+  `[untracked-effect]`.
+* **No contract, no silence**: `__atomic_*` builtins on a pointer
+  (`h76`) are `[untracked-effect]`; a function pointer type converted to
+  one of another shape (`b15`, the `void (*)(void)` carrier) is
+  `[untracked-fnptr]`.
+* **Smaller fixes**: alias steps compose (`k11`, `pw->h->s` through a
+  holder of either of two structs); memcpy, strcpy and kin return their
+  first argument (`f24`); a struct copied out of a shared borrow is a
+  bitwise copy whose owned fields must be given values (`f25`); a field's
+  lifetime is read through its holder's type (`struct LT(hold, static)
+  *x = mystery(); x->h = &local` is an error).
+* **Performance**: `p07` (a chain 300 deep) 22 s to 1.3 s; `p08` (3200
+  borrowed fields through an either-holder) 33 s to 5 s.
+
+Open: `f26` (swapping two `mut(a)` fields through a borrowed holder)
+needs a "moved out" state for borrow fields, the same missing state as
+`h57`. The matrix grew from 372 to 387 cells (`heap_element_*`,
+`duty_holder`, `callee_route`; 44 to 49 Rust twins, all agreeing with
+rustc). Trials: no new diagnostics on cgull (0, 7 unsafe sites, 14/15 +
+2/2 planted bugs) or the curl slice (0, 15 unsafe sites, 15/16); over
+curl's unannotated `lib/` the error count went from 37330 to 37324.
+
 ## What is not checked (honest limitations)
 
 * **Intraprocedural only.** Callees are trusted to honour their
@@ -1672,7 +1730,8 @@ of df266f5, and an ASan build is clean over the tests.
   `unsafe`, is the way out.
 * **One pointer level.** Ownership is tracked for the outermost pointer of
   each place. `char *own *own` (an array of owned strings) isn't tracked
-  per element.
+  per element: its elements are one summary place with a weak state
+  (`docs/core.md`, "Elements of many").
 * **Index-insensitive.** `a[i]` and `a[j]` are the same place, so borrowing
   one element borrows the whole array. The element of a one-element array
   (`typedef struct sb sb_t[1]`) is tracked like a field. The elements of
@@ -1691,7 +1750,11 @@ of df266f5, and an ASan build is clean over the tests.
   value` are checked against the struct's lifetimes in the caller, also
   through an exact local alias of the parameter (`w = param; w->p = x`,
   `pp = &param->p; *pp = x`), and `*out = borrow` (an unannotated
-  `*out`) can't point at locals. Paths through a second pointer
+  `*out`) can't point at locals. Through a pointer whose target isn't
+  known exactly but holds a parameter's loan (a list cursor, a call's
+  result, `void *ctx`), a local's address or region memory is refused,
+  but the field lifetime is lost, so another parameter's borrow with the
+  wrong lifetime isn't caught there. Paths through a second pointer
   (`param->a->b`) aren't checked, nor is the lifetime of what `*out`
   gets beyond that.
 * **Status-correlated effects** follow one status per call site through
@@ -1782,6 +1845,11 @@ of df266f5, and an ASan build is clean over the tests.
     is put back through it rather than seen on the original. A write
     through a type-punned view of the holder (`((struct other *)&w)->x`)
     isn't seen as changing `w.h`.
+  * Round 5: `h73` (a, d), one slot of a pointer used as an array
+    freed and another refilled (summaries are index-insensitive by
+    design), and `f26` (known-fp), swapping two `mut(a)` fields through
+    a borrowed holder (`t = b->front; b->front = b->back; b->back = t`),
+    which needs a "moved out" state for borrow fields (as `h57`).
   * A nested call in the *condition* of a `?:` argument (`f(view(b),
     bump(b) ? 1 : 0)`) isn't seen as a later argument of `f`.
   * Writes through a pointer read out of an unannotated slot use every

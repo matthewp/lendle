@@ -117,9 +117,45 @@ A place is a root (local, parameter, global) followed by projections
 | parameter pointee | `*p`, `p->f` | its state comes from the contract (`entry_state`) |
 | struct field | `s.f`, `s.a.b` | nesting up to `FIELD_DEPTH` (64) |
 | array element | `a[i]`, `s.v[i]` | one place for every element. Of a one-element array (`typedef struct sb sb_t[1]`), it is tracked like a field, and an argument by decay is that element (h65). Of an array of more than one owner (or of structs holding owners), it has no state (`loose`: it may hold an owner or not), so correct code is accepted (f19) and mistakes go unseen (k05). Stores through it are checked like stores into the field (b10). A pointer element of a larger array has one alias entry for all elements, which a store only adds to (see "Pointers kept in fields and elements") |
+| element through a pointer | `p[i]`, `v->items[i].s`, `*(p + i)` | a pointer the function uses as an array points to many elements: one summary place, see "Elements of many" |
 | global | `g`, `g.f` | owned globals take moves (f14); `ref(static)`/`ref(region)` globals check what they get |
 | out-parameter | `*out` | `T *own *uninit out`, `T *ref(a) *out` |
 | region-held | `x.name` with a `ref(region)` field | holds loans of the region it came from |
+
+### Elements of many
+
+A pointer the function uses as an array (indexed with anything but the
+constant 0, stepped, offset, or copied to or from such a pointer; the
+prepass `find_array_ptrs`, closed over copies) points to many elements,
+as an array of more than one does. Its pointee is one summary place
+(`many`) for every element, printed `p[]` (`v->items[].name`). A
+trailing one-element array field reached through a pointer (the struct
+hack) is the same. Owners in a summary (`loose`) have a weak,
+index-insensitive state, as Rust treats a slice's elements:
+
+* a release (move or free of some element) adds MOVED or FREED to what
+  they may be, and marks the summary `RELEASED` for good;
+* a store refills the element released last, whichever index it was:
+  push, swap-remove (`a[i] = a[--n]`) and the destructor loop are clean;
+* no use-after-free, double free or overwrite check on a summary (it
+  can't tell indexes apart: h73 (a) and (d) are known gaps by design);
+* still checked: a field taken through a borrowed base and never refilled
+  (the put-back duty), moving out from behind a shared pointer, and
+  freeing (or leaving) a block whose owners were never released on any
+  path (a leak);
+* an `uninit` / `drop` / `clear` parameter that is indexed or offset is
+  `[repointed-param]`: the contract is about the element it points to.
+
+### The put-back duty
+
+A take (move or free) of an owned place reached through a pointer that
+doesn't own what it points to (anywhere on the path, even behind an
+owner: `o->h->s` with `o` owned and `h` a borrow) must be put back before
+whatever holds that pointer changes or ends: the borrow variable is
+re-pointed or goes out of scope, the owned holder is freed or returned,
+a by-value holder parameter leaves (h72). An owned local remembers the
+place it was taken from (`n = l->head`), and a NULL test of it discharges
+the duty on the null branch: nothing was taken (f23, a pop or drain).
 
 ### Pointers kept in fields and elements
 
@@ -140,11 +176,14 @@ without knowing:
 | a struct copied (`w2 = w`) | its entries are copied (`alias_copy`) |
 | contents changed: overwritten, moved, freed, lent mutably, `memset`, an out-parameter (`erase_sub`, `lend_mut`, `out_store`) | the entries at and below are forgotten (`alias_forget_below`, `alias_forget_at`) |
 | a store through a global or storage with no place | every entry of that shape is forgotten |
+| a call (not to libc) | every entry it could reach and write is forgotten (`call_forget_reached`): entries behind a pointer, or in a variable whose address is taken anywhere in the function, whose holder struct (or a pointer slot to their target type) the arguments' types reach; a `void *` argument reaches everything (h74) |
 | a join where one side has no entry for a field | it may point anywhere (`ALIAS_UNKNOWN`) |
 
 An entry is exact (one known place) or not. Through an exact one, a
 move or free is carried to the original, whose own rules then apply.
-Through an inexact one (`{&a, &b}`, `c ? &a : &b`), the move stays on
+An exact step composes with what it leads to (`pw = &w`, `w.h` ->
+`{&u, &v}`: `pw->h->s` is `u.s` or `v.s`, k11). Through an inexact one
+(`{&a, &b}`, `c ? &a : &b`), the move stays on
 the path as written, which must be put back before the pointer changes
 (`moved_through`), as for a local borrow; a `drop` effect moves each
 possible original. A field with no entry may point anywhere. Union
@@ -157,7 +196,12 @@ contract's annotations (h47).
 
 ### Memory states
 
-Each owned place has a bit set: UNINIT, INIT, MOVED, FREED, NUL, UNKNOWN.
+Each owned place has a bit set: UNINIT, INIT, MOVED, FREED, NUL, UNKNOWN
+(and RELEASED on a summary, see "Elements of many"). A struct copied
+out of a shared borrow (`*dst = *src`, `memcpy` from one) is a bitwise
+copy: nothing moves out of the source, and the destination's owned
+fields are UNINIT (marked COPIED, for the message) until stores give
+them values of their own (f25, "copy, then replace the owners").
 On top of the bits:
 
 * `fresh`: new memory whose owned fields hold nothing yet (malloc,
@@ -177,7 +221,19 @@ four kinds:
 * place loans (`&x`);
 * parameter placeholders (the caller's lifetimes);
 * region loans (a region opened here);
-* the base region loan (the caller's current region).
+* the base region loan (the caller's current region);
+* the `va_arg` loan: a pointer read from `...` is borrowed for the call
+  only, under a lifetime that matches nothing, so it can't be kept in a
+  `'static` place, returned or stored where the caller can see it (h75).
+
+A field's lifetime is read through the types of the structs that contain
+it (`struct LT(hold, static) *x`: `x->h` needs `'static`). A borrow stored
+through a pointer whose target isn't known exactly (a list cursor, a
+call's result, `c ? x : &tmp`, a holder in a table, a `void *` parameter
+cast to a struct) but which holds a parameter's loan may land in the
+caller's memory: a local's address or region memory opened here is
+refused there (`check_store_inexact`, k10; fail closed, though the field
+lifetime is lost on such a path).
 
 A callee's implicit `'region` is the caller's current region. It counts
 for results, out-parameters, struct arguments it may fill (h42), and
@@ -210,11 +266,11 @@ ownership state is kept on the place an exact alias chain names
 | Tag | When | Instead |
 |---|---|---|
 | `[untracked-place]` | an owner is freed, moved or overwritten through storage a call returned, one of two places (`c ? &a : &b`), `va_arg` or another expression lendle doesn't follow | name the owner as a plain place |
-| `[untracked-effect]` | an `uninit` / `drop` / `clear` effect on what such an argument points to; an owner passed in the `...` of a function not known to only lend it (libc and printf- or scanf-style `format` functions lend) | pass a plain place, or the owner as a named parameter |
+| `[untracked-effect]` | an `uninit` / `drop` / `clear` effect on what such an argument points to; an owner, or a struct with owners by value, passed in the `...` of a function not known to only lend it (libc and printf- or scanf-style `format` functions lend; a pointer to non-const data there is lent mutably, h75); an `__atomic_*` builtin on a pointer or struct object (no signature to check, h76) | pass a plain place, or the owner as a named parameter; a plain load or store |
 | `[untracked-type]` | a pointer type spelled in a way the front end doesn't read | write the type out |
 | `[annotation-arg]` | an `ok_if` / `ok_unless` argument that isn't an integer constant or NULL | write a constant |
-| `[untracked-fnptr]` | a function pointer value whose function can't be told (a call's result whose type can't be read, a `void *` made into an annotated function pointer type) | convert the function by name |
-| `[repointed-param]` | a parameter with an exit obligation (`uninit`, `drop`, `clear`, an out-parameter) that the body assigns, steps or adds to | use another variable |
+| `[untracked-fnptr]` | a function pointer value whose function can't be told (a call's result whose type can't be read, a `void *` made into an annotated function pointer type, a function pointer type converted to one of another shape: `void (*)(void)` as a carrier, b15) | convert the function by name |
+| `[repointed-param]` | a parameter with an exit obligation (`uninit`, `drop`, `clear`, an out-parameter) that the body assigns, steps, adds to or indexes | use another variable |
 | `[nesting-depth]` | owned fields nested more than 64 structs deep by value | hold the inner struct by pointer |
 
 Two things stay untracked by design and are listed as limitations, not
@@ -256,18 +312,24 @@ alias of the holder, heap holder) with the ownership primitives used
 through either name, a borrow, a status, an escape and a region. Rows cover function pointer contracts in every
 conversion spelling, a body re-pointing its parameter, scope-exit
 cleanup, status spelling (in the body and at the caller), the arena rule
-and arrays of owners.
+and arrays of owners. Round 5 added **elements through a pointer**
+(`heap_element_*`: a heap block of owners or of structs with owners, a
+borrowed pointer used as an array), **holder location** for the put-back
+duty (`duty_holder`: freed, returned, by value, nested by value, and a
+pop whose take is tested NULL) and **callee route** to a holder
+(`callee_route`: a context struct, `**`, a table, a `void *` context, a
+slot's address).
 
 Cells known to be wrong carry a reason (`gap=` on the cell,
 `KNOWN_GAPS`, `fp=`, `KNOWN_FPS`). They become `known-gap` / `known-fp`
 markers, so one that starts working fails the run until its marker is
-flipped. Of 372 cells (44 with a Rust twin), 15 are known gaps today,
+flipped. Of 387 cells (49 with a Rust twin), 14 are known gaps today,
 from two limits the README already lists:
 
 * **globals** (6 cells: use after free/move, double free, overwrite,
   free or write while borrowed): globals aren't flow-tracked. Rust
   needs `unsafe` for a `static mut` anyway.
-* **array elements** (9 cells: mistakes with an element of an array of
+* **array elements** (8 cells: mistakes with an element of an array of
   more than one owner, or given to a call): elements aren't tracked one
   by one (k05, k07).
 
