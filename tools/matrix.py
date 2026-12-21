@@ -1197,6 +1197,146 @@ lifetimes(a, b) void poke_slot(struct LT(slotctx, a, b) *c, struct h *mut(a) x);
              setup + [call, "use(w.h->s);", "free(u.s);", "free(v.s);"],
              "is moved out of a borrowed struct and not replaced")
 
+# ---------------------------------------------------------------------------
+# Borrows tied to a parameter or the result (docs/core.md, "Borrows tied to
+# a parameter or the result"): a cursor ref(bk) into a buffer bk, given
+# back by a call that takes the buffer (own) and returns it, with the new
+# cursor ref(return) or ref(bk, return). The callers' cells put the buffer
+# in each place kind; the callees' cells put the tie in each position.
+TIE = """struct buf { char *own b; int n; };
+char *own bk_new(void);
+char *bk_first(char *ref(_) bk);
+char *bk_next(char *ref(_) bk, char *ref(bk) p);
+char *own bk_insert(char *own bk, char *ref(bk) p, char *ref(return) *uninit newp);
+char *own bk_replace(char *own bk, char *ref(bk, return) *p);
+char *own bk_take(char *own bk, char *ref(_) p);
+"""
+RUST_TAKE = "fn take(v: Vec<u8>) -> Vec<u8> { v }"
+
+
+def tie_cells():
+    owners = {
+        # ctx: (setup, the buffer's lvalue, lines that free it, lines after it moved for good, params)
+        "local": (["char *bk = bk_new();"], "bk", ["free(bk);"], [], "void"),
+        "field": (["struct buf v;", "v.b = bk_new();"], "v.b", ["free(v.b);"], [], "void"),
+        "heap": (["struct buf *own hb = malloc(sizeof *hb);", "if (!hb)", "  return;", "hb->b = bk_new();"],
+                 "hb->b", ["free(hb->b);", "free(hb);"], ["free(hb);"], "void"),
+        "param": ([], "pp->b", ["free(pp->b);", "pp->b = bk_new();"], ["pp->b = bk_new();"], "struct buf *pp"),
+    }
+    for ctx, (setup, L, kill, gone, params) in owners.items():
+        first = [f"char *p = bk_first({L});"]
+        # a second cursor into the buffer the call takes
+        c = cell("tie_stale_cursor", ctx, TIE,
+                 setup + first + [f"char *q = bk_next({L}, p);", f"{L} = bk_insert({L}, p, &p); //!",
+                                  "use(q);", "use(p);"] + kill,
+                 setup + first + [f"char *q = bk_next({L}, p);", "use(q);", f"{L} = bk_insert({L}, p, &p);",
+                                  "use(p);"] + kill,
+                 "because it is borrowed", bad_params=params)
+        if ctx == "local":
+            c.rust = (RUST_TAKE, "let v = vec![1u8]; let q = &v[0]; let v = take(v); let _ = *q;",
+                      "let v = vec![1u8]; let q = &v[0]; let _ = *q; let v = take(v); let p = &v[0]; let _ = *p;")
+        # the same with an in/out cursor
+        cell("tie_stale_inout", ctx, TIE,
+             setup + first + ["char *q = p;", f"{L} = bk_replace({L}, &p); //!", "use(q);", "use(p);"] + kill,
+             setup + first + ["char *q = p;", "use(q);", f"{L} = bk_replace({L}, &p);", "use(p);"] + kill,
+             "because it is borrowed", bad_params=params)
+        # the new cursor after the buffer is freed
+        c = cell("tie_after_free", ctx, TIE,
+                 setup + first + [f"{L} = bk_insert({L}, p, &p);", kill[0] + " //!", "use(p);"] + kill[1:],
+                 setup + first + [f"{L} = bk_insert({L}, p, &p);", "use(p);"] + kill,
+                 "because it is borrowed", bad_params=params)
+        if ctx == "local":
+            c.rust = (RUST_TAKE, "let v = take(vec![1u8]); let p = &v[0]; drop(v); let _ = *p;",
+                      "let v = take(vec![1u8]); let p = &v[0]; let _ = *p; drop(v);")
+        # a shared cursor live across a write to the buffer
+        c = cell("tie_write_owner", ctx, TIE,
+                 setup + first + [f"p = bk_next({L}, p);", f"{L}[0] = 1; //!", "use(p);"] + kill,
+                 setup + first + [f"p = bk_next({L}, p);", "use(p);", f"{L}[0] = 1;"] + kill,
+                 "because it is borrowed", bad_params=params)
+        if ctx == "local":
+            c.rust = ("", "let mut v = vec![1u8]; let p = &v[0]; v[0] = 2; let _ = *p;",
+                      "let mut v = vec![1u8]; let p = &v[0]; let _ = *p; v[0] = 2;")
+        # a cursor that isn't tied, passed with the buffer
+        cell("tie_untied", ctx, TIE,
+             setup + first + [f"{L} = bk_take({L}, p); //!"] + kill,
+             setup + first + [f"{L} = bk_insert({L}, p, &p);"] + kill,
+             "because it is borrowed", bad_params=params)
+        # the result a ref(return) cursor borrows from must have a place
+        cell("tie_result_unstored", ctx, TIE,
+             setup + first + [f"free(bk_insert({L}, p, &p)); //!"] + gone,
+             setup + first + [f"{L} = bk_insert({L}, p, &p);", "use(p);"] + kill,
+             "[untracked-place]", bad_params=params)
+
+    # the callee's side: each position a tie can take
+    D = TIE + V
+    cell("tie_callee", "param", D,
+         ["char *n = realloc(bk, 100); //!", "if (!n)", "  abort();", "use(p);", "return n;"],
+         ["use(p);", "char *n = realloc(bk, 100);", "if (!n)", "  abort();", "return n;"],
+         "cannot move out of 'bk' because it is borrowed",
+         bad_params="char *own bk, char *ref(bk) p", ret="char *own")
+    cell("tie_callee", "out", D,
+         ["*newp = bk + 1;", "char *n = realloc(bk, 100); //!", "if (!n)", "  abort();",
+          "return n; // expect-error: '*newp' borrows from 'bk', which this return doesn't return"],
+         ["char *n = realloc(bk, 100);", "if (!n)", "  abort();", "*newp = n + 1;", "return n;"],
+         "cannot move out of 'bk' because it is borrowed",
+         bad_params="char *own bk, char *ref(return) *uninit newp", ret="char *own")
+    cell("tie_callee", "inout", D,
+         ["char *n = realloc(bk, 100); //!", "if (!n)", "  abort();",
+          "return n; // expect-error: '*p' borrows from 'bk', which this return doesn't return"],
+         ["size_t off = (size_t)(*p - bk);", "*p = NULL;", "char *n = realloc(bk, 100);", "if (!n)",
+          "  abort();", "*p = n + off;", "return n;"],
+         "cannot move out of 'bk' because it is borrowed",
+         bad_params="char *own bk, char *ref(bk, return) *p", ret="char *own")
+    cell("tie_callee", "struct_out", D,
+         ["char *b = malloc(10), *c = malloc(10);", "if (!b || !c)", "  abort();", "t->p = c;", "free(c); //!",
+          "return b; // expect-error: '*t' borrows from 'c', which this return doesn't return"],
+         ["char *b = malloc(10), *c = malloc(10);", "if (!b || !c)", "  abort();", "t->p = b;", "free(c);",
+          "return b;"],
+         "cannot free 'c' because it is borrowed",
+         bad_params="struct LT(v, return) *uninit t", ret="char *own")
+    c = cell("tie_callee", "result", D, ["(void)bk;", "return q; //!"], ["(void)q;", "return bk + 1;"],
+             "returned borrow has lifetime",
+             bad_params="const char *bk, const char *ref(_) q", ret="const char *ref(bk)")
+    c.rust = ("", "fn f<'l, 'q>(_lp: &'l str, q: &'q str) -> &'l str { q }",
+              "fn f<'l, 'q>(bk: &'l str, _q: &'q str) -> &'l str { bk }")
+    cell("tie_callee", "write_owner", D, ["bk[0] = 1; //!", "use(p);"], ["use(p);", "bk[0] = 1;"],
+         "because it is borrowed", bad_params="char *bk, const char *ref(bk) p")
+    cell("tie_callee", "forward", D,
+         ["char *q = bk_next(bk, p);", "bk = bk_insert(bk, p, newp); //!", "use(q);", "return bk;"],
+         ["char *q = bk_next(bk, p);", "use(q);", "bk = bk_insert(bk, p, newp);", "return bk;"],
+         "because it is borrowed",
+         bad_params="char *own bk, char *ref(bk) p, char *ref(return) *uninit newp", ret="char *own")
+
+    # the context object: a struct and its field in one call stays an error
+    # unless the field is tied to the struct as a shared borrow
+    CD = """struct ctx { char *own x; int n; };
+void ctx_plain(struct ctx *d, const char *x);
+void ctx_mut(struct ctx *d, char *mut(d) x);
+void ctx_ref(struct ctx *d, const char *ref(d) x);
+"""
+    RC = """struct Ctx { x: String }
+fn ctx_plain(d: &mut Ctx, x: &String) {}
+fn ctx_mut(d: &mut Ctx, x: &mut String) {}
+fn ctx_ref(d: &Ctx, x: &String) {}"""
+    places = {
+        "param": ([], "d", "d->x", [], "struct ctx *d", "d: &mut Ctx"),
+        "local": (["struct ctx c;", 'c.x = strdup("x");'], "&c", "c.x", ["free(c.x);"], "void", None),
+        "heap": (["struct ctx *own c = malloc(sizeof *c);", "if (!c)", "  return;", 'c->x = strdup("x");'],
+                 "c", "c->x", ["free(c->x);", "free(c);"], "void", None),
+    }
+    for ctx, (setup, d, x, fin, params, rparam) in places.items():
+        c = cell("tie_context_plain", ctx, CD, setup + [f"ctx_plain({d}, {x}); //!"] + fin,
+                 setup + [f"ctx_ref({d}, {x});"] + fin,
+                 "another argument of the same call borrows it", bad_params=params)
+        if rparam:
+            c.rust = (RC, f"fn f({rparam}) {{ ctx_plain(d, &d.x); }}", f"fn f({rparam}) {{ ctx_ref(d, &d.x); }}")
+        c = cell("tie_context_mut", ctx, CD,
+                 setup + [f"ctx_mut({d}, {x}); //! // expect-error: as mutable more than once in the same call"] + fin,
+                 setup + [f"ctx_ref({d}, {x});"] + fin,
+                 "as mutable more than once in the same call", bad_params=params)
+        if rparam:
+            c.rust = (RC, f"fn f({rparam}) {{ ctx_mut(d, &mut d.x); }}", f"fn f({rparam}) {{ ctx_ref(d, &d.x); }}")
+
 
 def build():
     own_cells()
@@ -1224,6 +1364,7 @@ def build():
     heap_element_cells()
     duty_holder_cells()
     callee_route_cells()
+    tie_cells()
     apply_known()
 
 
