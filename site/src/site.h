@@ -1,0 +1,33 @@
+// The Lendle site: two pages of HTML in pages/, built into the program
+// with C23's #embed, laid out by main.c and rendered by render.c.
+
+#ifndef SITE_H
+#define SITE_H
+
+#include <cgull.h>
+#include <stddef.h>
+
+// Writes a page's text. The text is plain HTML with two conventions:
+//
+//   <h2>NAME</h2>   starts a section, man-page style: the heading hangs in
+//                   the left margin, and the section gets an id ("name")
+//                   and a link to itself
+//   <pre>...</pre>  is escaped and highlighted (highlight.c), so code and
+//                   terminal output are written as they are; <pre
+//                   class=art> is escaped only
+//   <code> in <dt>  is highlighted as C too, so an annotation is drawn
+//                   the same way in a list as in a listing
+void render_text(cg_res *res, const char *html);
+
+// Writes n bytes of a <pre> block, escaped and highlighted. A block that
+// starts with "$ " is a terminal session (commands and lendle's
+// diagnostics); anything else is C.
+void highlight(cg_res *res, const char *s, size_t n);
+
+// Writes n bytes of C, escaped and highlighted.
+void highlight_c(cg_res *res, const char *s, size_t n);
+
+// Writes n bytes escaped for HTML.
+void escape(cg_res *res, const char *s, size_t n);
+
+#endif

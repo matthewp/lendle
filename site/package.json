@@ -1,0 +1,28 @@
+{
+	"name": "lendle-site",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"build": "cf build",
+		"dev": "cf dev",
+		"preview": "vite preview --host 127.0.0.1 --port 8430 --strictPort",
+		"check": "../build/lendle src/*.c -- -isystem node_modules/create-cgull/runtime"
+	},
+	"cgull": {
+		"cflags": [
+			"-std=c23"
+		]
+	},
+	"devDependencies": {
+		"@cloudflare/vite-plugin": "^2.0.0-rc.7",
+		"cf": "^1.0.0-rc.6",
+		"create-cgull": "^0.9.1",
+		"vite": "^8.0.0"
+	},
+	"volta": {
+		"node": "24.22.2"
+	},
+	"allowScripts": {
+		"workerd@1.20261216.1": true
+	}
+}

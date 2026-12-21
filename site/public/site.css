@@ -1,0 +1,288 @@
+/* Lendle. A man page, set carefully. One accent: what lendle cares about
+   (its annotations in code, errors and carets in its output). */
+
+@font-face { font-family: "Plex Mono"; src: url(/fonts/ibm-plex-mono-400-normal.woff2) format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "Plex Mono"; src: url(/fonts/ibm-plex-mono-400-italic.woff2) format("woff2"); font-weight: 400; font-style: italic; font-display: swap; }
+@font-face { font-family: "Plex Mono"; src: url(/fonts/ibm-plex-mono-600-normal.woff2) format("woff2"); font-weight: 600; font-display: swap; }
+@font-face { font-family: "Plex Sans"; src: url(/fonts/ibm-plex-sans-400-normal.woff2) format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "Plex Sans"; src: url(/fonts/ibm-plex-sans-400-italic.woff2) format("woff2"); font-weight: 400; font-style: italic; font-display: swap; }
+@font-face { font-family: "Plex Sans"; src: url(/fonts/ibm-plex-sans-600-normal.woff2) format("woff2"); font-weight: 600; font-display: swap; }
+
+:root {
+	--paper: #fbfaf7;
+	--ink: #1c1b19;
+	--ink-2: #4a4843;
+	--muted: #6f6c65;
+	--rule: #e3e0d8;
+	--well: #f3f1ec;
+	--well-edge: #e6e3db;
+	--accent: #b4410f;
+	--accent-soft: rgba(180, 65, 15, 0.12);
+	--str: #4f6a2a;
+	--mono: "Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+	--sans: "Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+	--gutter: 9.5rem;
+	color-scheme: light dark;
+}
+
+@media (prefers-color-scheme: dark) {
+	:root {
+		--paper: #121211;
+		--ink: #e7e5df;
+		--ink-2: #c3c0b8;
+		--muted: #969389;
+		--rule: #2b2a27;
+		--well: #1a1a18;
+		--well-edge: #2a2926;
+		--accent: #f2874f;
+		--accent-soft: rgba(242, 135, 79, 0.16);
+		--str: #a9bf7e;
+	}
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html {
+	background: var(--paper);
+	color: var(--ink);
+	font: 400 1.0625rem/1.65 var(--sans);
+	-webkit-text-size-adjust: 100%;
+	text-size-adjust: 100%;
+	font-kerning: normal;
+	text-rendering: optimizeLegibility;
+	-webkit-font-smoothing: antialiased;
+	-moz-osx-font-smoothing: grayscale;
+}
+
+body, html { margin: 0; }
+
+body {
+	max-width: 52rem;
+	margin: 0 auto;
+	padding: 1.25rem 1.75rem 3rem;
+}
+
+::selection { background: var(--accent-soft); }
+
+a { color: inherit; text-decoration: underline; text-decoration-color: var(--rule); text-decoration-thickness: 1px; text-underline-offset: 0.2em; }
+a:hover { text-decoration-color: var(--accent); color: var(--accent); }
+a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+
+.skip { position: absolute; left: -999px; top: 0.5rem; background: var(--ink); color: var(--paper); padding: 0.3rem 0.6rem; font: 600 0.8rem var(--mono); }
+.skip:focus { left: 0.5rem; }
+
+/* --- Running head and foot, as on a printed man page ---------------------- */
+
+.running {
+	display: flex;
+	justify-content: space-between;
+	gap: 1rem;
+	font: 400 0.75rem/1.4 var(--mono);
+	letter-spacing: 0.04em;
+	color: var(--muted);
+	padding: 0.35rem 0;
+}
+header.running { border-bottom: 1px solid var(--rule); }
+footer.running { border-top: 1px solid var(--rule); margin-top: 3.5rem; }
+.running span { white-space: nowrap; }
+
+nav.top {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.15rem 1.4rem;
+	padding: 0.7rem 0 0;
+	font: 400 0.8125rem/1.6 var(--mono);
+}
+nav.top a { text-decoration: none; color: var(--ink-2); }
+nav.top a::before { content: "["; color: var(--muted); margin-right: 0.12em; }
+nav.top a::after { content: "]"; color: var(--muted); margin-left: 0.12em; }
+nav.top a:hover { color: var(--accent); }
+nav.top a[aria-current] { color: var(--ink); font-weight: 600; }
+
+/* --- Masthead ---------------------------------------------------------- */
+
+.masthead { padding: 3rem 0 1.25rem; }
+
+.masthead pre.art {
+	margin: 0 0 1.75rem;
+	padding: 0;
+	background: none;
+	border: 0;
+	color: var(--accent);
+	font: 600 0.9rem/1.12 var(--mono);
+	overflow: visible;
+}
+
+h1 {
+	font: 600 clamp(1.6rem, 1.1rem + 2.2vw, 2.35rem)/1.18 var(--sans);
+	letter-spacing: -0.018em;
+	margin: 0 0 1rem;
+	max-width: 22em;
+	text-wrap: balance;
+}
+
+.lede { font-size: 1.15rem; line-height: 1.6; color: var(--ink-2); max-width: 36em; margin: 0; }
+.lede b { color: var(--ink); font-weight: 600; }
+.say { color: var(--muted); }
+
+/* --- Sections: the heading hangs in the left margin --------------------- */
+
+main section {
+	border-top: 1px solid var(--rule);
+	padding: 1.6rem 0 0.4rem;
+	margin-top: 1.4rem;
+}
+main > .masthead + section { margin-top: 1.25rem; }
+
+h2 {
+	margin: 0 0 0.75rem;
+	font: 600 0.8125rem/1.9 var(--mono);
+	letter-spacing: 0.08em;
+	color: var(--ink);
+}
+h2 a { text-decoration: none; }
+h2 a:hover { color: var(--accent); }
+h2 a:hover::after { content: " #"; color: var(--muted); }
+
+@media (min-width: 46rem) {
+	main section {
+		display: grid;
+		grid-template-columns: var(--gutter) minmax(0, 1fr);
+		column-gap: 1.5rem;
+	}
+	h2 { margin: 0; padding-top: 0.12rem; }
+	.masthead { padding-left: calc(var(--gutter) + 1.5rem); }
+}
+
+.body > :first-child { margin-top: 0; }
+.body > :last-child { margin-bottom: 0; }
+
+p { margin: 0 0 1rem; max-width: 38em; hanging-punctuation: first; }
+i { font-style: italic; }
+
+code {
+	font-family: var(--mono);
+	font-size: 0.9em;
+	color: var(--ink);
+}
+p code, dd code, dt code { white-space: nowrap; }
+
+/* --- Code blocks -------------------------------------------------------- */
+
+pre {
+	margin: 0 0 1.1rem;
+	padding: 0.95rem 1.1rem;
+	background: var(--well);
+	border: 1px solid var(--well-edge);
+	border-radius: 7px;
+	font: 400 0.8125rem/1.6 var(--mono);
+	overflow-x: auto;
+	tab-size: 4;
+	-webkit-overflow-scrolling: touch;
+}
+
+figure { margin: 0 0 0.6rem; }
+figcaption {
+	display: inline-block;
+	font: 400 0.75rem/1 var(--mono);
+	color: var(--muted);
+	padding: 0.45rem 0.75rem 0.4rem;
+	border: 1px solid var(--well-edge);
+	border-bottom: 0;
+	border-radius: 7px 7px 0 0;
+	background: var(--well);
+	position: relative;
+	top: 1px;
+}
+figure pre { border-top-left-radius: 0; margin-bottom: 0; }
+
+/* A terminal: no well, a rule down the left, the output sits in the text. */
+pre.terminal {
+	background: none;
+	border: 0;
+	border-left: 2px solid var(--rule);
+	border-radius: 0;
+	padding: 0.15rem 0 0.15rem 1.1rem;
+	margin: 1rem 0 1.25rem;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	overflow-x: visible;
+}
+/* A long message wraps under itself, indented, like a hanging paragraph. */
+pre.terminal .ln { display: block; padding-left: 4ch; text-indent: -4ch; }
+
+/* As man(1) sets it: literals bold, what you supply in italic. */
+p.synopsis {
+	font: 400 0.9375rem/1.7 var(--mono);
+	padding-left: 7ch;
+	text-indent: -7ch;
+	max-width: none;
+}
+p.synopsis b { font-weight: 600; }
+p.synopsis span { white-space: nowrap; }
+p.synopsis i { color: var(--ink-2); }
+
+pre.art { background: none; border: 0; padding: 0.25rem 0; color: var(--ink-2); }
+
+/* C */
+.kw { font-weight: 600; }
+.ty { color: var(--ink-2); }
+.str { color: var(--str); }
+.num { color: var(--str); }
+.com { color: var(--muted); font-style: italic; }
+.pp { color: var(--muted); }
+.ann { color: var(--accent); font-weight: 600; }
+
+/* lendle's output */
+.prompt { color: var(--muted); user-select: none; }
+.cmd { font-weight: 600; }
+.loc { font-weight: 600; }
+.err { color: var(--accent); font-weight: 600; }
+.warn { color: var(--accent); }
+.note { color: var(--muted); font-weight: 600; }
+.q { color: var(--ink); font-weight: 600; }
+.gut { color: var(--muted); }
+.caret { color: var(--accent); font-weight: 600; }
+.sum { color: var(--muted); }
+
+/* --- Definition lists: annotations, options, tests ---------------------- */
+
+dl.terms { margin: 0.25rem 0 1.1rem; }
+dl.terms dt { font-family: var(--mono); font-size: 0.875rem; font-weight: 600; margin-top: 0.95rem; }
+dl.terms dt:first-child { margin-top: 0; }
+dl.terms dt code { font-size: 1em; font-weight: 600; }
+dl.terms dt .ty, dl.terms dt .kw { font-weight: 600; color: inherit; }
+dl.terms dd { margin: 0.15rem 0 0 1.6rem; max-width: 36em; color: var(--ink-2); }
+
+dl.news { margin: 0; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.6rem 1.25rem; }
+dl.news dt { font: 400 0.8125rem/1.65rem var(--mono); color: var(--muted); font-variant-numeric: tabular-nums; }
+dl.news dd { margin: 0; color: var(--ink-2); max-width: 34em; }
+dl.news dt:first-of-type, dl.news dt:first-of-type + dd { color: var(--ink); }
+
+/* --- Colophon ----------------------------------------------------------- */
+
+.colophon { font-size: 0.8125rem; color: var(--muted); margin: 0.9rem 0 0; max-width: none; }
+.colophon code { color: inherit; }
+
+/* --- Phones ------------------------------------------------------------- */
+
+@media (max-width: 30rem) {
+	html { font-size: 1rem; }
+	body { padding: 0.75rem 1.1rem 2.5rem; }
+	.running .mid { display: none; }
+	nav.top { gap: 0.1rem 1rem; }
+	.masthead { padding: 2.25rem 0 0.75rem; }
+	.masthead pre.art { font-size: 0.8rem; margin-bottom: 1.4rem; }
+	.lede { font-size: 1.05rem; }
+	pre { font-size: 0.75rem; padding: 0.8rem 0.9rem; margin-left: -0.15rem; margin-right: -0.15rem; }
+	pre.terminal { padding-left: 0.8rem; }
+	p.synopsis { font-size: 0.875rem; }
+	dl.terms dd { margin-left: 0.9rem; }
+	dl.news { grid-template-columns: minmax(0, 1fr); gap: 0; }
+	dl.news dd { margin-bottom: 0.8rem; }
+}
+
+@media print {
+	nav.top, .skip, .colophon { display: none; }
+	pre { white-space: pre-wrap; }
+}

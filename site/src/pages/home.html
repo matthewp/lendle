@@ -1,0 +1,273 @@
+<div class=masthead>
+<pre class=art role=img aria-label="lendle">
+ _                _ _
+| | ___ _ __   __| | | ___
+| |/ _ \ '_ \ / _` | |/ _ \
+| |  __/ | | | (_| | |  __/
+|_|\___|_| |_|\__,_|_|\___|
+</pre>
+<h1>Rust&rsquo;s ownership and borrowing rules, checked in plain&nbsp;C.</h1>
+<p class=lede><b>Lendle</b> <span class=say>(say &ldquo;LEN-dul&rdquo;)</span>
+is a borrow checker for C. You write ordinary C, add a word where the
+defaults can&rsquo;t guess, and <code>lendle</code> reports leaks, double
+frees, use after free and dangling borrows before the program ever runs.
+The annotations are empty macros in a normal build.</p>
+</div>
+
+<h2>NAME</h2>
+<p><code>lendle</code> &mdash; check C for ownership and borrowing errors</p>
+
+<h2>SYNOPSIS</h2>
+<p class=synopsis><b>lendle</b> <span>[<b>--debug</b>]</span> <span>[<b>--profile</b>]</span> <span>[<b>--dump-ir</b>]</span> <span><i>file.c</i>&nbsp;...</span> <span>[<b>--</b>&nbsp;<i>compiler&nbsp;flags</i>]</span></p>
+<pre class=decls>
+#include "lendle.h"
+
+/* p owns its memory: assigning it moves it */
+char *own p;
+
+/* shared and exclusive borrows, lifetime a */
+const char *ref(a) s;
+char *mut(a) t;
+</pre>
+
+<h2>DESCRIPTION</h2>
+<p><code>lendle</code> checks C code against Rust-style ownership and
+borrowing rules: owned pointers that move, shared (<code>ref</code>) and
+exclusive (<code>mut</code>) borrows with non-lexical lifetimes, lifetime
+parameters on functions and structs, and arena regions.</p>
+<p>Checking is on by default for every file. Unannotated C gets Rust-like
+defaults: a <code>const&nbsp;T&nbsp;*</code> parameter is a shared borrow,
+a <code>T&nbsp;*</code> parameter a mutable one, and what
+<code>malloc</code> returns is owned. Annotations say the rest, and
+<code>unsafe</code> opts a block, a function or a file out.</p>
+<p>The annotations are macros from <code>lendle.h</code>. Under the
+checker they become Clang attributes; anywhere else they expand to
+nothing, so annotated code builds with any C compiler, to identical machine
+code.</p>
+<p>When <code>lendle</code> meets something it can&rsquo;t track, it says
+so with an error and a tag such as <code>[untracked-place]</code>. It fails
+closed: never a check skipped without a word.</p>
+
+<h2>EXAMPLE</h2>
+<p>Plain C, no annotations. <code>strdup</code>&rsquo;s result is owned,
+so every path out of the function has to free it or hand it on:</p>
+<figure><figcaption>save.c</figcaption>
+<pre>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int save(const char *s, FILE *f)
+{
+  char *p = strdup(s);
+  if (!p)
+    return -1;
+  if (fputs(p, f) < 0)
+    return -1;
+  free(p);
+  return 0;
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle save.c
+save.c:11:5: error: 'p' leaks: owned pointer is not freed or moved before the end of its scope
+   11 |     return -1;
+      |     ^
+save.c:7:9: note: 'p' declared here
+    7 |   char *p = strdup(s);
+      |         ^
+1 error generated.
+Error while processing save.c.
+</pre>
+<p>Free on every path and it prints nothing and exits 0.</p>
+
+<p>Across functions, a word or two. <code>last_word</code> has one
+pointer parameter, so its result borrows from it (Rust&rsquo;s elision
+rule), and <code>append</code> may reallocate the buffer that borrow
+points into:</p>
+<figure><figcaption>words.c</figcaption>
+<pre>
+#include <stdio.h>
+#include <stdlib.h>
+#include "lendle.h"
+
+struct buf { char *own data; size_t len, cap; };
+
+const char *last_word(const struct buf *b);
+void append(struct buf *b, const char *s);
+char *own copy(const char *s);
+
+void greet(struct buf *b)
+{
+  const char *w = last_word(b);
+  append(b, " world");
+  puts(w);
+}
+
+void twice(const char *name)
+{
+  char *own p = copy(name);
+  char *own q = p;
+  free(q);
+  puts(p);
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle words.c -- -Iinclude
+words.c:14:10: error: cannot borrow '*b' as mutable because it is also borrowed as shared
+   14 |   append(b, " world");
+      |          ^
+words.c:13:29: note: borrow of '*b' created here
+   13 |   const char *w = last_word(b);
+      |                             ^
+words.c:15:8: note: borrow later used here
+   15 |   puts(w);
+      |        ^
+words.c:23:8: error: use of moved value 'p'
+   23 |   puts(p);
+      |        ^
+words.c:21:3: note: moved here
+   21 |   char *own q = p;
+      |   ^
+2 errors generated.
+Error while processing words.c.
+</pre>
+<p>The same file compiles unchanged with gcc or clang, where
+<code>own</code> is an empty macro.</p>
+
+<h2>ANNOTATIONS</h2>
+<p>Most pointers need nothing. These say what the defaults can&rsquo;t:</p>
+<dl class=terms>
+<dt><code>T *own p</code></dt>
+<dd><code>p</code> owns what it points to. Assigning or passing it moves
+it; it must be freed or moved before its scope ends.</dd>
+<dt><code>ref(a)</code>, <code>mut(a)</code></dt>
+<dd>A shared borrow (read-only, any number at once) or an exclusive one
+(no other access while it lives), with lifetime <code>a</code>.
+<code>_</code> elides it, <code>static</code> lives forever.</dd>
+<dt><code>lifetimes(a, b)</code></dt>
+<dd>The lifetime names a function or a struct uses;
+<code>LT(name, a)</code> passes them to a struct type.</dd>
+<dt><code>uninit</code>, <code>drop</code>, <code>clear</code></dt>
+<dd>Parameters of init, destructor and reset functions: fill every owned
+field, free every one, or free and null every one. Rust&rsquo;s
+<code>MaybeUninit</code>, <code>drop_in_place</code> and
+<code>mem::take</code>.</dd>
+<dt><code>ok_if(K)</code>, <code>on_ok</code>, <code>on_err</code></dt>
+<dd>Effects that happen only when a call succeeds, or only when it fails:
+C&rsquo;s status codes, read the way Rust reads <code>Result</code>.</dd>
+<dt><code>alloc_like</code> &hellip;</dt>
+<dd>A wrapper that behaves like <code>malloc</code>,
+<code>calloc</code>, <code>realloc</code> or <code>free</code>.</dd>
+<dt><code>ref(region)</code></dt>
+<dd>Memory from the innermost open arena region, between
+<code>region_mark</code> and <code>region_release</code>.</dd>
+<dt><code>unsafe</code></dt>
+<dd>Before a block, a function or (as a pragma) a file: not checked,
+trusted as written.</dd>
+</dl>
+<p>All of them, with the defaults and the rules:
+<a href=/lendle.1>lendle(1)</a>.</p>
+
+<h2>HOW IT WORKS</h2>
+<p><code>lendle</code> is a standalone Clang tool, like clang-tidy. A
+C++ front end lowers Clang&rsquo;s control-flow graph to a small IR of
+plain C structs, and the analysis (places, loans, liveness, dataflow,
+Polonius-style) is written in C. That C passes <code>lendle</code>
+itself.</p>
+<pre class=art role=img aria-label="C source goes through the C++ front end, then the IR, then the checker core, which produces diagnostics">
+  file.c
+    v
+  front end ...... C++ on Clang: annotations, CFG
+    v
+  IR ............. plain C structs
+    v
+  checker core ... C: places, loans, liveness
+    v
+  diagnostics .... clang-style errors and notes
+</pre>
+<p>Every function has one contract, merged from all its declarations: its
+calls are checked against it and its body is held to it. The contract is
+built from a few primitives that act the same way on every kind of place:
+a local, a field, an array element, a global, an out-parameter.</p>
+
+<h2>TESTING</h2>
+<p>A borrow checker is only worth what it refuses, so most of the testing
+is trying to get bad programs past it.</p>
+<dl class=terms>
+<dt>Hunts</dt>
+<dd>Five rounds of adversarial review against Rust&rsquo;s rules, each
+writing programs Rust would reject and checking whether
+<code>lendle</code> lets them through, or the reverse. The cases live in
+<code>tests/gaps/</code> with a marker that flips when the verdict
+changes, so a fixed hole can&rsquo;t quietly reopen and an open one stays
+on the list.</dd>
+<dt>Matrix</dt>
+<dd>A generated grid of 372 cells: each primitive or annotation in each
+context (local, field, nested field, heap, parameter, out-parameter,
+global, array element) and each way C spells a place. Every cell is a bad
+function that must be rejected and a good one that must pass. 44 have
+Rust twins, compiled with <code>rustc</code> to check the verdict is
+Rust&rsquo;s.</dd>
+<dt>Real code</dt>
+<dd>Trials on <a href="https://cgull.org">cgull</a> (4,141 lines; it
+serves this page) and a 6.6k-line slice of curl&rsquo;s
+<code>lib/</code>. In cgull it found a few buffers that leaked in long
+connections, fixed in cgull 0.9.1. In curl it found no bugs; what it found
+was missing features, now in: status-correlated effects,
+<code>clear</code> and the allocator attributes.</dd>
+<dt>Demos</dt>
+<dd>Six small CLI programs (an RPN calculator, <code>wc</code>, a string
+builder, <code>tac</code>, <code>cut | uniq</code>, a tokenizer with an
+arena), each with bug variants the checker must flag: 30 in all.</dd>
+<dt>Same code</dt>
+<dd>Each demo, with its annotations stripped out, compiles to the same
+<code>objdump -d</code> as the annotated file, with gcc and with
+clang.</dd>
+</dl>
+<p>At last count: 650 tests, 0 failing.</p>
+
+<h2>STATUS</h2>
+<p>A prototype, with no releases yet. It checks one function at a time
+(callees are trusted to keep their signatures), tracks ownership one
+pointer level deep, and treats <code>a[i]</code> and <code>a[j]</code> as
+one place. The known holes are listed in the README, each with a test
+case.</p>
+
+<h2>NEWS</h2>
+<dl class=news>
+<dt><time datetime=2026-12-21>2026-12-21</time></dt>
+<dd>Pointers kept in struct fields and array elements are followed as
+aliases. The matrix is at 372 cells.</dd>
+<dt><time datetime=2026-12-20>2026-12-20</time></dt>
+<dd>Fail closed: a place, type, status or function pointer
+<code>lendle</code> can&rsquo;t name is now a tagged error, never a
+skipped check.</dd>
+<dt><time datetime=2026-12-20>2026-12-20</time></dt>
+<dd>One contract per function, checked at its calls and in its body; the
+primitive &times; context matrix, with Rust twins.</dd>
+<dt><time datetime=2026-12-20>2026-12-20</time></dt>
+<dd>Trial on curl&rsquo;s <code>lib/</code>. No curl bugs; out of it came
+<code>ok_if</code>/<code>on_ok</code>, <code>clear</code> and
+<code>alloc_like</code>.</dd>
+<dt><time datetime=2026-12-20>2026-12-20</time></dt>
+<dd>First trial on real code, cgull: <code>drop</code>, out-only
+<code>uninit</code> parameters, and annotated redeclarations. The leaks it
+found are fixed in cgull 0.9.1.</dd>
+<dt><time datetime=2026-12-19>2026-12-19</time></dt>
+<dd>Checked by default, with Rust-like defaults for unannotated C, and
+<code>unsafe</code> to opt out. The project is named Lendle.</dd>
+<dt><time datetime=2026-12-19>2026-12-19</time></dt>
+<dd>First commit: owned pointers, <code>ref</code> and <code>mut</code>
+borrows, lifetimes, regions, and six demo programs.</dd>
+</dl>
+
+<h2>SOURCE</h2>
+<p>Not public yet. Lendle builds against an LLVM/Clang 20 release with
+<code>make</code>; <code>make test</code> runs the suite.</p>
+
+<h2>SEE ALSO</h2>
+<p><a href=/lendle.1>lendle(1)</a>,
+<a href="https://doc.rust-lang.org/book/ch04-00-understanding-ownership.html">Understanding
+Ownership</a> in The Rust Programming Language,
+<a href="https://clang.llvm.org/docs/LibTooling.html">LibTooling</a>.</p>

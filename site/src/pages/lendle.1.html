@@ -1,0 +1,153 @@
+<h2>NAME</h2>
+<p><code>lendle</code> &mdash; check C for ownership and borrowing errors</p>
+
+<h2>SYNOPSIS</h2>
+<p class=synopsis><b>lendle</b> <span>[<b>--debug</b>]</span> <span>[<b>--profile</b>]</span> <span>[<b>--dump-ir</b>]</span> <span><i>file.c</i>&nbsp;...</span> <span>[<b>--</b>&nbsp;<i>compiler&nbsp;flags</i>]</span></p>
+
+<h2>DESCRIPTION</h2>
+<p><code>lendle</code> checks each <i>file</i> against Rust-style ownership
+and borrowing rules and reports what breaks them, in Clang&rsquo;s format,
+with notes pointing at the borrow or move involved. Flags after
+<code>--</code> go to the compiler (<code>-Iinclude</code>,
+<code>-DFOO</code>).</p>
+<p>Each file is parsed as C23, with <code>-std=c23 -D__LENDLE__</code>.
+Every file named is checked, and so is every header it includes that
+isn&rsquo;t a system header. System headers are trusted, not checked. A
+file that doesn&rsquo;t compile gets only its compile errors. Every error
+is reported: <code>lendle</code> passes <code>-ferror-limit=0</code>
+unless the flags say otherwise.</p>
+
+<h2>OPTIONS</h2>
+<dl class=terms>
+<dt><code>--debug</code></dt>
+<dd>Dump the dataflow state for each block of the control-flow
+graph.</dd>
+<dt><code>--profile</code></dt>
+<dd>Print where the time went.</dd>
+<dt><code>--dump-ir</code></dt>
+<dd>Print the IR the front end hands to the checker core, instead of
+checking.</dd>
+</dl>
+
+<h2>ANNOTATIONS</h2>
+<p>Macros from <code>lendle.h</code>, empty outside the checker. Type
+annotations go right after the <code>*</code> they qualify
+(<code>char *own p</code>); function attributes go in front of the
+declaration.</p>
+<dl class=terms>
+<dt><code>T *own p</code></dt>
+<dd><code>p</code> owns what it points to. Assigning or passing it moves
+it. It must be freed or moved before its scope ends.</dd>
+<dt><code>const T *ref(a) s</code></dt>
+<dd>A shared borrow with lifetime <code>a</code>: read-only, any number
+at once.</dd>
+<dt><code>T *mut(a) s</code></dt>
+<dd>An exclusive borrow with lifetime <code>a</code>: no other access
+while it&rsquo;s alive.</dd>
+<dt><code>ref(_)</code>, <code>ref(static)</code></dt>
+<dd>An elided lifetime; one that lives forever (string literals,
+globals).</dd>
+<dt><code>lifetimes(a, b)</code></dt>
+<dd>Before a function: the lifetime names it uses. Between
+<code>struct</code> and the tag: the struct&rsquo;s lifetime parameters.
+<code>struct LT(iter, a) it</code> passes them.</dd>
+<dt><code>T *uninit p</code></dt>
+<dd>A mutable borrow of memory not set up yet: the function must fill in
+every owned field before returning (an init function).</dd>
+<dt><code>T *drop p</code></dt>
+<dd>A struct the caller owns, whose owned fields the function releases;
+afterwards the caller&rsquo;s fields are moved out (a destructor).</dd>
+<dt><code>T *clear p</code></dt>
+<dd>The function frees every owned field and leaves it NULL, so the
+struct stays valid and empty (a reset).</dd>
+<dt><code>T *own *uninit out</code></dt>
+<dd>An out-only owned out-parameter: set on every path, never read.</dd>
+<dt><code>const T *ref(a) *out</code></dt>
+<dd>An out-parameter that hands back a borrow under
+<code>a</code>.</dd>
+<dt><code>ok_if(K)</code>, <code>ok_unless(K)</code></dt>
+<dd>Before a function: it succeeds when its result is (isn&rsquo;t)
+<code>K</code>. A pointer result succeeds when it isn&rsquo;t NULL.</dd>
+<dt><code>on_ok</code>, <code>on_err</code></dt>
+<dd>After a parameter&rsquo;s other annotations: its effect happens only
+when the call succeeds (fails); otherwise the argument is as it
+was.</dd>
+<dt><code>alloc_like</code>, <code>zalloc_like</code>,
+<code>realloc_like</code>, <code>dealloc_like</code></dt>
+<dd>Before a function: it behaves like <code>malloc</code>,
+<code>calloc</code>, <code>realloc</code> or <code>free</code>, whatever
+else it takes.</dd>
+<dt><code>ref(region)</code>, <code>mut(region)</code></dt>
+<dd>Belongs to the innermost open region. <code>region_mark</code> on a
+function makes calling it open a region; <code>region_release</code>
+closes one and every region opened after it.</dd>
+<dt><code>unsafe</code></dt>
+<dd>Before a block: no diagnostics inside, though its moves and frees
+still count. Before a function: its body isn&rsquo;t checked and its
+signature is trusted. <code>#pragma lendle unsafe(file)</code>: the whole
+file.</dd>
+</dl>
+
+<h2>DEFAULTS</h2>
+<p>An unannotated pointer means:</p>
+<dl class=terms>
+<dt><code>const T *</code> parameter</dt>
+<dd><code>ref(_)</code>, a shared borrow.</dd>
+<dt><code>T *</code> parameter</dt>
+<dd><code>mut(_)</code>, a mutable borrow.</dd>
+<dt>returned pointer</dt>
+<dd>A borrow of the one pointer parameter. With none or several, an
+error asks for an annotation.</dd>
+<dt><code>malloc</code>&rsquo;s result</dt>
+<dd><code>own</code>, and likewise <code>calloc</code>,
+<code>realloc</code>, <code>strdup</code> and the rest.</dd>
+<dt>local</dt>
+<dd>Inferred: <code>own</code> if a call returning <code>own</code> is
+stored in it, otherwise a borrow of what it is given.</dd>
+<dt>struct field</dt>
+<dd>Needs <code>own</code>, <code>ref(a)</code> or <code>mut(a)</code>;
+an error otherwise.</dd>
+<dt>global</dt>
+<dd>Not tracked, unless it is declared <code>own</code>.</dd>
+</dl>
+
+<h2>DIAGNOSTICS</h2>
+<p>What <code>lendle</code> can&rsquo;t name, it refuses rather than
+skips, with a tag: <code>[untracked-place]</code>,
+<code>[untracked-effect]</code>, <code>[untracked-type]</code>,
+<code>[untracked-fnptr]</code>, <code>[annotation-arg]</code>,
+<code>[repointed-param]</code>, <code>[nesting-depth]</code>. Rewriting
+the code as a plain place, or <code>unsafe</code>, is the way out.</p>
+
+<h2>EXIT STATUS</h2>
+<p>0 if no errors were reported, non-zero otherwise.</p>
+
+<h2>EXAMPLES</h2>
+<p>A demo with one of its bugs switched on:</p>
+<pre class=terminal>
+$ lendle demos/tokenize/tokenize.c -- -Iinclude -DBUG_KEEP_TOKEN
+demos/tokenize/tokenize.c:166:5: error: region released while 'first' still points into it
+  166 |     arena_release(a, m); // expect-error(BUG_KEEP_TOKEN): region released while 'first' still points into it
+      |     ^
+demos/tokenize/tokenize.c:137:31: note: allocated from the region here
+  137 |     struct LT(tokens, _) ts = tokenize(a, line);
+      |                               ^
+demos/tokenize/tokenize.c:169:7: note: borrow later used here
+  169 |   if (first)
+      |       ^
+1 error generated.
+Error while processing demos/tokenize/tokenize.c.
+</pre>
+
+<h2>BUGS</h2>
+<p>A prototype. Checking is intraprocedural: callees are trusted to keep
+their signatures. Ownership is tracked for the outermost pointer of each
+place, so <code>char *own *own</code> isn&rsquo;t tracked per element.
+<code>a[i]</code> and <code>a[j]</code> are the same place. There are no
+outlives relations between named lifetimes (Rust&rsquo;s
+<code>'a: 'b</code>). The README lists every known hole with a test
+case.</p>
+
+<h2>SEE ALSO</h2>
+<p><a href=/>The Lendle project page</a>, <code>clang(1)</code>,
+<code>clang-tidy(1)</code>.</p>

@@ -1859,4 +1859,5 @@ tests/gaps/*.c          the Rust-review cases, with known-gap markers that flip
 tools/matrix.py         the primitive x context matrix generator (make matrix)
 docs/core.md            the contract and the primitives the core is built from
 demos/<name>/           the demo programs and their run fixtures
+site/                   the project page, a cgull program (site/README.md)
 ```
