@@ -1,6 +1,9 @@
 // The checker core's entry point: signatures, declaration checks,
 // diagnostics, and the loop over function bodies.
 #define _POSIX_C_SOURCE 199309L // clock_gettime
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE // snprintf: macOS hides it at that POSIX level
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

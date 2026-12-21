@@ -62,6 +62,36 @@ are both reported when they name different variables (two leaks at one
 the time went, and `--dump-ir` prints the IR the front end hands to the
 checker core (see "How it works") instead of checking.
 
+### Release builds
+
+Pushing a version tag builds lendle for Linux (x86_64, arm64), macOS
+(arm64) and FreeBSD (x86_64) and publishes a GitHub Release
+(`.github/workflows/release.yaml`):
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0    # a tag with a hyphen is a pre-release
+```
+
+Each archive, `lendle-<os>-<arch>.tar.gz` (checksums in `SHA256SUMS`), holds
+`bin/lendle`, Clang's own headers in `lib/clang/20/include` (lendle finds
+them next to itself), `include/lendle.h`, this README and the license.
+Unpack it anywhere and put `bin` on your `PATH`. Linux and macOS builds link
+Clang and LLVM statically (and libc++ on Linux), so nothing else is needed
+but your system's C library headers (`libc6-dev` or similar; Xcode's command
+line tools on macOS 14 or newer, where lendle asks `xcrun` for the SDK
+unless `SDKROOT` or `-isysroot` says); the Linux build needs glibc 2.35 or
+newer. The FreeBSD build links the `llvm20` package's libraries, so it needs
+`pkg install llvm20`. `lendle --version` prints the version and the LLVM it
+was built with.
+
+The same build works by hand: `tools/fetch-llvm.sh 20.1.8
+LLVM-20.1.8-Linux-X64 /opt/llvm` fetches the parts of the LLVM release it
+needs, `tools/dist.sh /opt/llvm 0.1.0 lendle-linux-amd64` builds
+`dist/lendle-linux-amd64.tar.gz` (`-DLENDLE_STATIC=ON`; it needs zlib and
+zstd development files), and `tools/smoke.sh dist/lendle-linux-amd64`
+checks it. Running the workflow by hand (Actions, "Run workflow") builds
+and tests every platform without releasing.
+
 ## The annotations
 
 | Write | Means |

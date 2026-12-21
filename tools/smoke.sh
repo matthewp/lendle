@@ -1,0 +1,57 @@
+#!/bin/sh
+# Check an unpacked release archive: the binary runs, finds Clang's headers,
+# catches a planted bug, and links nothing from an LLVM install.
+#
+#   tools/smoke.sh dist/lendle-linux-amd64
+set -eu
+
+dir=$1
+lendle=$dir/bin/lendle
+
+"$lendle" --version
+case "$(uname -s)" in Darwin) otool -L "$lendle" ;; *) ldd "$lendle" ;; esac
+
+case "$(uname -s)" in
+  Darwin) deps=$(otool -L "$lendle" | tail -n +2 | grep -v -e '/usr/lib/' -e '/System/' || true) ;;
+  FreeBSD) deps=$(ldd "$lendle" | grep /usr/local || true) ;;
+  *)      deps=$(ldd "$lendle" | grep -i -e 'clang' -e 'llvm' -e 'c++' || true) ;;
+esac
+if [ -n "$deps" ] && [ "${ALLOW_LLVM_DEPS:-0}" != 1 ]; then
+  echo "unexpected libraries:"; echo "$deps"; exit 1
+fi
+
+tmp=$(mktemp -d)
+cat > "$tmp/moved.c" <<'EOF'
+#include <stddef.h>
+#include <stdlib.h>
+#include "lendle.h"
+
+void take(char *own p) { free(p); }
+
+int main(void) {
+  char *p = malloc(4);
+  take(p);
+  take(p);
+  return 0;
+}
+EOF
+cat > "$tmp/ok.c" <<'EOF'
+#include <stdlib.h>
+#include "lendle.h"
+
+void take(char *own p) { free(p); }
+
+int main(void) {
+  char *p = malloc(4);
+  take(p);
+  return 0;
+}
+EOF
+
+"$lendle" "$tmp/ok.c" -- -I"$dir/include"
+if "$lendle" "$tmp/moved.c" -- -I"$dir/include" > "$tmp/out" 2>&1; then
+  echo "lendle missed the use after move"; cat "$tmp/out"; exit 1
+fi
+grep -q "use of moved value 'p'" "$tmp/out" || { cat "$tmp/out"; exit 1; }
+rm -rf "$tmp"
+echo "smoke test passed"

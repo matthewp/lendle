@@ -1,2 +1,5 @@
 build/
+build-release/
+dist/
+unpacked/
 __pycache__/

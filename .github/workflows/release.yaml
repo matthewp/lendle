@@ -1,0 +1,135 @@
+name: Release
+
+# Pushing a version tag (v0.1.0, v0.2.0-rc.1, ...) builds lendle for each
+# platform and publishes a GitHub Release with the archives and SHA256SUMS.
+# Tags with a hyphen are marked as pre-releases. Running the workflow by
+# hand builds and tests everything without releasing.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  LLVM_VERSION: 20.1.8
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: lendle-linux-amd64
+            os: ubuntu-22.04
+            llvm: LLVM-20.1.8-Linux-X64
+            test: true
+          - name: lendle-linux-arm64
+            os: ubuntu-22.04-arm
+            llvm: LLVM-20.1.8-Linux-ARM64
+          - name: lendle-macos-arm64
+            os: macos-latest
+            llvm: LLVM-20.1.8-macOS-ARM64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then v=${GITHUB_REF_NAME#v}; else v=dev-${GITHUB_SHA::7}; fi
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y zlib1g-dev libzstd-dev
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew list zstd >/dev/null 2>&1 || brew install zstd
+
+      - name: Fetch LLVM ${{ env.LLVM_VERSION }}
+        run: tools/fetch-llvm.sh "$LLVM_VERSION" ${{ matrix.llvm }} "$RUNNER_TEMP/llvm"
+
+      - name: Build
+        run: tools/dist.sh "$RUNNER_TEMP/llvm" "$VERSION" ${{ matrix.name }}
+
+      - name: Smoke test
+        run: |
+          mkdir unpacked
+          tar -C unpacked -xzf dist/${{ matrix.name }}.tar.gz
+          tools/smoke.sh unpacked/${{ matrix.name }}
+
+      - name: Smoke test in a container without LLVM
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w debian:12-slim sh -c \
+            'apt-get update -qq && apt-get install -y -qq libc6-dev >/dev/null &&
+             tools/smoke.sh unpacked/${{ matrix.name }}'
+
+      - name: Test suite
+        if: matrix.test
+        run: |
+          mkdir -p build
+          ln -sf ../build-release/lendle build/lendle
+          CLANG="$RUNNER_TEMP/llvm/bin/clang" python3 tests/run_tests.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/${{ matrix.name }}.tar.gz
+
+  build-freebsd:
+    runs-on: ubuntu-latest
+    env:
+      NAME: lendle-freebsd-amd64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then v=${GITHUB_REF_NAME#v}; else v=dev-${GITHUB_SHA::7}; fi
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+
+      - name: Build on FreeBSD
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: "14.3"
+          usesh: true
+          envs: 'VERSION NAME'
+          prepare: |
+            pkg install -y llvm20 cmake ninja
+          run: |
+            set -e
+            export CMAKE_GENERATOR=Ninja
+            # FreeBSD's llvm20 package has LLVM only as libLLVM.so, so this
+            # build links it dynamically: it needs `pkg install llvm20`
+            LENDLE_STATIC=OFF tools/dist.sh /usr/local/llvm20 "$VERSION" "$NAME"
+            mkdir unpacked
+            tar -C unpacked -xzf "dist/$NAME.tar.gz"
+            ALLOW_LLVM_DEPS=1 tools/smoke.sh "unpacked/$NAME"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lendle-freebsd-amd64
+          path: dist/lendle-freebsd-amd64.tar.gz
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [build, build-freebsd]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+
+      - name: Checksums
+        run: sha256sum lendle-*.tar.gz > SHA256SUMS && cat SHA256SUMS
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            lendle-*.tar.gz
+            SHA256SUMS
