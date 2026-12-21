@@ -2070,3 +2070,7 @@ docs/core.md            the contract and the primitives the core is built from
 demos/<name>/           the demo programs and their run fixtures
 site/                   the project page, a cgull program (site/README.md)
 ```
+
+## License
+
+BSD 3-Clause; see `LICENSE`.
