@@ -82,6 +82,11 @@ buffer returned).</dd>
 <dt><code>T *ref(p, return) *io</code></dt>
 <dd>A cursor in and out: into <code>p</code> on the way in, into the
 result on the way out.</dd>
+<dt><code>T *raw p</code></dt>
+<dd>A pointer that is neither an owner nor a borrow (a back link, a
+list&rsquo;s tail). Storing and copying one is always allowed; reading
+through it, or making an owner or a borrow of it, needs
+<code>unsafe</code>.</dd>
 <dt><code>ok_if(K)</code>, <code>ok_unless(K)</code></dt>
 <dd>Before a function: it succeeds when its result is (isn&rsquo;t)
 <code>K</code>. A pointer result succeeds when it isn&rsquo;t NULL.</dd>
@@ -100,9 +105,10 @@ function makes calling it open a region; <code>region_release</code>
 closes one and every region opened after it.</dd>
 <dt><code>unsafe</code></dt>
 <dd>Before a block: no diagnostics inside, though its moves and frees
-still count. Before a function: its body isn&rsquo;t checked and its
-signature is trusted. <code>#pragma lendle unsafe(file)</code>: the whole
-file.</dd>
+still count. Before a statement: the same for that statement; a variable
+it declares is checked from there on. Before a function: its body
+isn&rsquo;t checked and its signature is trusted. <code>#pragma lendle
+unsafe(file)</code>: the whole file.</dd>
 </dl>
 
 <h2>DEFAULTS</h2>
@@ -166,13 +172,17 @@ pointer.</dd>
 read.</dd>
 <dt>[annotation-arg]</dt>
 <dd>An <code>ok_if</code> or <code>ok_unless</code> argument that
-isn&rsquo;t an integer constant or NULL.</dd>
+isn&rsquo;t an integer constant or NULL; <code>raw</code> together with
+another annotation.</dd>
 <dt>[repointed-param]</dt>
 <dd>A parameter with a duty at return (<code>uninit</code>,
 <code>drop</code>, <code>clear</code>, an out-parameter) that the body
 reassigns, steps or indexes.</dd>
 <dt>[nesting-depth]</dt>
 <dd>Owned fields nested more than 64 structs deep by value.</dd>
+<dt>[raw-deref]</dt>
+<dd>Reading or writing through a raw pointer, or making an owner or a
+borrow of one, outside <code>unsafe</code>.</dd>
 </dl>
 <p>Naming the owner as a plain variable or field is usually the way out;
 otherwise, <code>unsafe</code>. A function the analysis can&rsquo;t
@@ -233,7 +243,7 @@ to keep the promises in their declarations. Ownership is tracked for the
 outermost pointer of each place, so <code>char *own *own</code>
 isn&rsquo;t tracked per element, and the elements of an array are one
 place. Globals aren&rsquo;t tracked. Two named lifetimes are unrelated.
-Structures with several pointers to one node need <code>unsafe</code>.
+What a raw pointer points to isn&rsquo;t checked.
 Unions, <code>setjmp</code> and threads aren&rsquo;t supported. The
 guide lists the rest.</p>
 

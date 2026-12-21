@@ -1304,11 +1304,15 @@ the few lines that do it go in an <code>unsafe</code> block.</p>
 
 <h2>UNSAFE</h2>
 <p>Everything is checked unless you say otherwise. <code>unsafe</code>
-says otherwise, at three sizes:</p>
+says otherwise, at four sizes:</p>
 <dl class=terms>
 <dt><code>unsafe { ... }</code></dt>
 <dd>A block: no errors are reported inside it, but what it does (moves,
 frees, borrows) still counts afterwards.</dd>
+<dt><code>unsafe</code> <var>statement</var><code>;</code></dt>
+<dd>The same for one statement, in a block or as the body of an
+<code>if</code>, <code>else</code> or loop. A variable it declares stays
+in scope and is checked from there on.</dd>
 <dt><code>unsafe T f(...) { ... }</code></dt>
 <dd>A function: its body isn&rsquo;t checked, and its declaration is
 trusted as written. Its callers are still checked against that
@@ -1319,10 +1323,10 @@ a system header&rsquo;s are.</dd>
 </dl>
 <p>A trusted declaration with plain pointers is read the way the C library
 is: a call borrows its pointer arguments for the duration of the call,
-and a pointer it returns may point into any of them. A header for code
-the checker can&rsquo;t describe, such as a doubly linked list where every
-node is pointed to twice, can be trusted whole, and code that uses it is
-still checked:</p>
+and a pointer it returns may point into any of them. A header you
+don&rsquo;t want to annotate yet, such as a list library&rsquo;s, can be
+trusted whole, and code that uses it is still checked (RAW POINTERS
+below shows how to check a doubly linked list instead):</p>
 <figure><figcaption>dlist.h</figcaption>
 <pre>
 /* A doubly linked list: every node is pointed to twice, which
@@ -1368,9 +1372,200 @@ $ lendle uselist.c
 is unknown to other compilers, which ignore it; with <code>-Wall</code>
 they warn unless given <code>-Wno-unknown-pragmas</code>.</p>
 <p>Use it for what the rules can&rsquo;t express: allocator internals,
-intrusive and doubly linked structures, memory whose ownership is decided
-at run time. Keep it small, and give the trusted code a declaration that
+the links of intrusive and doubly linked structures, memory whose
+ownership is decided at run time. Keep it small, and give the trusted code a declaration that
 says what it does, so its callers are checked.</p>
+
+<h2>RAW POINTERS</h2>
+<p>In a doubly linked list each node is pointed to from both sides: by
+the node before it and by the node after it, and the last one by the
+list as well. Only one of those pointers can own the node. The others
+are raw:</p>
+<dl class=terms>
+<dt><code>struct node *raw prev</code></dt>
+<dd>A pointer that is neither an owner nor a borrow: lendle doesn&rsquo;t
+track what it points to. Storing a pointer in it, copying it, comparing
+it and testing it for NULL are always allowed, and storing moves and
+borrows nothing.</dd>
+<dt>Using it</dt>
+<dd>Reading or writing through a raw pointer (<code>-&gt;</code>,
+<code>*</code>, <code>[]</code>), or making an owner or a borrow of one,
+needs <code>unsafe</code>.</dd>
+</dl>
+<p>Let the list own its nodes through the forward chain, <code>head</code>
+and each <code>next</code>, and make the back links raw:</p>
+<figure><figcaption>deque.h</figcaption>
+<pre>
+#include "lendle.h"
+
+struct node {
+  struct node *raw prev;
+  struct node *own next;
+  int value;
+};
+
+/* The deque owns its nodes through head and the next links; prev and
+   tail are raw. */
+struct deque {
+  struct node *own head;
+  struct node *raw tail;
+};
+
+int deque_push(struct deque *d, int value);
+int deque_pop(struct deque *d, int *out);
+void deque_clear(struct deque *d);
+</pre></figure>
+<figure><figcaption>deque.c</figcaption>
+<pre>
+#include <stdlib.h>
+#include "deque.h"
+
+int deque_push(struct deque *d, int value)
+{
+  struct node *n = malloc(sizeof *n);
+  if (!n)
+    return -1;
+  n->value = value;
+  n->next = NULL;
+  n->prev = d->tail;
+  struct node *raw last = d->tail;
+  d->tail = n;
+  if (d->head)
+    unsafe last->next = n;
+  else
+    d->head = n;
+  return 0;
+}
+
+int deque_pop(struct deque *d, int *out)
+{
+  struct node *own n = d->head;
+  if (!n)
+    return -1;
+  d->head = n->next;
+  if (d->head)
+    d->head->prev = NULL;
+  else
+    d->tail = NULL;
+  *out = n->value;
+  free(n);
+  return 0;
+}
+
+void deque_clear(struct deque *d)
+{
+  int value;
+  while (deque_pop(d, &value) == 0)
+    ;
+}
+</pre></figure>
+<pre class="terminal pass">
+$ lendle deque.c -- -Iinclude
+</pre>
+<p>Adding at the back writes the new node into the old last node, which
+is reached by a raw pointer, so that one statement is
+<code>unsafe</code>. The rest is checked as before: the forward chain is
+ordinary owners, so a node taken off the front and not freed is a
+leak:</p>
+<figure><figcaption>drop.c</figcaption>
+<pre>
+#include <stddef.h>
+#include "deque.h"
+
+void drop_front(struct deque *d)
+{
+  struct node *own n = d->head;
+  if (!n)
+    return;
+  d->head = n->next;
+  if (!d->head)
+    d->tail = NULL;
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle drop.c -- -Iinclude
+drop.c:12:1: error: 'n' leaks: owned pointer is not freed or moved before the end of its scope
+   12 | }
+      | ^
+drop.c:6:20: note: 'n' declared here
+    6 |   struct node *own n = d->head;
+      |                    ^
+1 error generated.
+Error while processing drop.c.
+</pre>
+<p>A local given a raw pointer is raw too, and reading through it is an
+error outside <code>unsafe</code>:</p>
+<figure><figcaption>peek.c</figcaption>
+<pre>
+#include "deque.h"
+
+int last(const struct deque *d)
+{
+  struct node *t = d->tail;
+  return t ? t->value : 0;
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle peek.c -- -Iinclude
+peek.c:6:14: error: dereferencing raw pointer 't' needs unsafe: lendle doesn't track what it points to; write 'unsafe' before the statement, or put it in an unsafe block [raw-deref]
+    6 |   return t ? t->value : 0;
+      |              ^
+1 error generated.
+Error while processing peek.c.
+</pre>
+<p>Writing <code>unsafe</code> before the statement accepts it. A
+declaration written that way stays in scope, which turns a raw pointer
+into a borrow that is checked from there on:</p>
+<pre>
+int last(const struct deque *d)
+{
+  unsafe const struct node *ref(_) t = d->tail;
+  return t ? t->value : 0;
+}
+</pre>
+<p>A raw parameter lends nothing, so a function can take a node next to
+its list, as in <code>deque_remove(d, d-&gt;tail)</code>, where a borrow
+of the node would borrow <code>d</code> twice. To unlink and free it,
+take the node from the link that owns it, the node before it or the head,
+and it is a checked owner again:</p>
+<figure><figcaption>remove.c</figcaption>
+<pre>
+#include <stdlib.h>
+#include "deque.h"
+
+/* n is a node of d. The link that owns it (the node before it, or the
+   head) gives it up, and from there it is checked. */
+void deque_remove(struct deque *d, struct node *raw n)
+{
+  unsafe struct node *raw prev = n->prev;
+  unsafe struct node *raw next = n->next;
+  struct node *own self;
+  if (prev) {
+    unsafe self = prev->next;
+    unsafe prev->next = self->next;
+  } else {
+    self = d->head;
+    d->head = self->next;
+  }
+  if (next)
+    unsafe next->prev = prev;
+  else
+    d->tail = prev;
+  free(self);
+}
+
+void remove_last(struct deque *d)
+{
+  if (d->tail)
+    deque_remove(d, d->tail);
+}
+</pre></figure>
+<pre class="terminal pass">
+$ lendle remove.c -- -Iinclude
+</pre>
+<p>What a raw pointer points to is never checked: a tail left pointing at
+a freed node isn&rsquo;t seen. Keep the raw links few, and the code that
+follows them short.</p>
 
 <h2>UNTRACKED ERRORS</h2>
 <p>When <code>lendle</code> can&rsquo;t tell which owner some code frees,
@@ -1559,8 +1754,8 @@ Error while processing report.c.
 <p>With <code>size_t count_spaces(const char *s)</code> both borrows are
 shared, and it passes.</p>
 <p><code>unsafe</code> is right for code that is correct for reasons the
-rules can&rsquo;t see: an allocator&rsquo;s internals, a structure with
-back pointers, a pointer that owns its memory only sometimes. It is the
+rules can&rsquo;t see: an allocator&rsquo;s internals, following a raw
+back link, a pointer that owns its memory only sometimes. It is the
 wrong answer to an error you haven&rsquo;t understood yet: those are
 usually a missing <code>own</code> or <code>const</code>.</p>
 
@@ -1578,9 +1773,9 @@ c-&gt;name)</code>, where <code>f</code> takes <code>c</code> as a
 the same time, and is refused. Make the parameter <code>const</code> if
 <code>f</code> only reads, or pass the fields it needs.</li>
 <li><b>Structures with more than one pointer to a node</b> (doubly linked
-lists, intrusive lists, parent pointers) can&rsquo;t be described: there
-is no annotation for a pointer that neither owns nor borrows. Put them
-behind an <code>unsafe</code> header.</li>
+lists, intrusive lists, parent pointers): one pointer owns the node, and
+the others are <code>raw</code>, so following them needs
+<code>unsafe</code> (RAW POINTERS).</li>
 <li><b>Ownership decided at run time</b> (a flag that says whether to
 free) can&rsquo;t be said; an annotation means always or never.</li>
 <li><b>Writing through a const pointer</b> on purpose, as an arena or a
@@ -1602,6 +1797,11 @@ pointer of each place; in <code>char *own *own</code> the elements are
 one summary.</li>
 <li><b>Laundered pointers:</b> a pointer converted to an integer, or
 copied with <code>memcpy</code>, loses its owner or borrow.</li>
+<li><b>What a raw pointer points to</b>: a back link left pointing at
+a freed node, or a tail not updated, isn&rsquo;t seen. A cursor kept apart
+from the buffer it points into (in an iterator, or passed by pointer next
+to the struct that owns the buffer) has to be raw: a borrow can name a
+parameter, not a field of one.</li>
 <li>A pointer to a compound literal kept past the literal&rsquo;s block
 isn&rsquo;t caught (returning one is).</li>
 <li>A status is followed through local variables, <code>?:</code>,
