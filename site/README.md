@@ -38,7 +38,15 @@ npm run check                # lendle on the site's own C (after make)
 npm run examples             # the page examples against lendle (after make)
 ```
 
-It isn't deployed. On homelab2 it runs from the main checkout as the user
-units `lendle-site` (vite preview on 127.0.0.1:8430) and
-`lendle-site-tunnel` (a cloudflared quick tunnel; the URL is in
-`journalctl --user -u lendle-site-tunnel` and changes on every restart).
+## Deploying
+
+The site is the Worker `lendle-site` at https://lendle.cgull.org
+(`cloudflare.config.ts`). Workers Builds deploys it on every push to `main`
+that changes something here: root directory `site`, deploy command
+`npx cf deploy` (Workers Builds installs the packages first, and cgull
+downloads wasi-sdk itself). Node is pinned in `.node-version`. Building
+needs no lendle binary; only `check` and `examples` do.
+
+There are no branch previews: `<branch>.lendle.cgull.org` would be two
+levels under cgull.org, which its certificate doesn't cover. To deploy by
+hand, run `npx cf deploy` here.
