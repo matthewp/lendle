@@ -50,3 +50,6 @@ needs no lendle binary; only `check` and `examples` do.
 Other branches get previews at `https://<branch>.previews.lendle.cgull.org`
 (deploy command `npx cf previews deploy`). To deploy by hand, run
 `npx cf deploy` here.
+
+Build status and logs are under the Worker's Deployments tab in the
+Cloudflare dashboard, or with `cf builds list --worker <tag>`.
