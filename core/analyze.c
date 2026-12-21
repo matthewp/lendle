@@ -6306,6 +6306,21 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
     v.k = V_SCALAR;
     break;
   default:
+    if ((n->flags2 & LENDLE_F2_ATOMIC) && n->a >= 0) {
+      // __atomic_*(&p, ...) on a pointer: no contract (fail closed, h76).
+      // What it reaches is unknown afterwards, so nothing follows on.
+      struct LT(absval, r) pv = val(F, n->a);
+      int32_t q = pv.has_addr ? pv.addr
+                  : pv.has_place && pv.ann.is_ptr && !pv.derived ? p_deref(F, pv.place) : -1;
+      err(F, n->loc, LENDLE_D_UntrackedAtomic, 1, q >= 0 ? place_name(F, q) : "its argument", NULL);
+      if (q >= 0) {
+        erase_sub(F, S, q);
+        set_own(F, S, q, UNKNOWN, n->loc);
+        alias_forget_at(F, S, q);
+        if (p_depth(F, q) == 0)
+          vm_erase(&S->alias, q);
+      }
+    }
     if (n->flags2 & LENDLE_F2_VAARG) {
       // va_arg(ap, T *): a borrow for this call only; a struct by value:
       // its borrows are, and its owners are this function's (h75)

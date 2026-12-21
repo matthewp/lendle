@@ -207,6 +207,7 @@ static const DiagSpec kDiags[] = {
     {DiagnosticsEngine::Error, "'%0' has a contract ('%1') about what the caller passed, so lendle can't check it once '%0' points elsewhere or past its first element: use another variable for the new target [repointed-param]"},
     {DiagnosticsEngine::Error, "'%0' holds owned fields nested more than %1 structs deep by value, past what lendle tracks: flatten it, or hold the inner struct by pointer [nesting-depth]"},
     {DiagnosticsEngine::Error, "lendle can't tell whether '%1' takes the owner passed in its '...' (%0; only libc and printf- or scanf-style functions are known to lend them): pass it as a named parameter or use unsafe [untracked-effect]"},
+    {DiagnosticsEngine::Error, "lendle can't follow what this atomic builtin does to the pointer it reaches ('%0'; it has no signature lendle can check): use a plain load or store, or unsafe [untracked-effect]"},
     {DiagnosticsEngine::Note, "moved here"},
     {DiagnosticsEngine::Note, "freed here"},
     {DiagnosticsEngine::Note, "borrow of '%0' created here"},
@@ -1259,6 +1260,15 @@ private:
       a = node(FE->getSubExpr());
     } else if (isa<VAArgExpr>(E)) {
       flags2 |= LENDLE_F2_VAARG;
+    } else if (auto *AE = dyn_cast<AtomicExpr>(E)) {
+      // type-generic builtins with no prototype: on an integer object they
+      // touch no pointer lendle tracks; on a pointer (or a struct) they
+      // read or write one with no contract (h76)
+      QualType OT = AE->getPtr()->getType()->getPointeeType();
+      if (!OT.isNull() && (OT->isPointerType() || OT->isRecordType())) {
+        flags2 |= LENDLE_F2_ATOMIC;
+        a = node(AE->getPtr());
+      }
     }
     // integer constants as written (CURLE_OK, -1, 0): what a status is
     int64_t ival = 0;

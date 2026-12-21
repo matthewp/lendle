@@ -202,6 +202,9 @@ enum lendle_node_flag2 {
   LENDLE_F2_INDEXED = 2,
   // OTHER: va_arg(ap, T)
   LENDLE_F2_VAARG = 4,
+  // OTHER: an __atomic_* / __c11_atomic_* builtin on a pointer or struct
+  // object (a: the pointer argument)
+  LENDLE_F2_ATOMIC = 8,
 };
 
 struct lendle_node {
@@ -326,7 +329,7 @@ enum lendle_diag_kind {
   // fail closed: what lendle can't name is an error, never silence
   LENDLE_D_Untracked, LENDLE_D_UntrackedStore, LENDLE_D_UntrackedEffect, LENDLE_D_UntrackedType,
   LENDLE_D_AnnArg, LENDLE_D_UntrackedFnConv, LENDLE_D_RepointedParam, LENDLE_D_NestDepth,
-  LENDLE_D_VariadicOwner,
+  LENDLE_D_VariadicOwner, LENDLE_D_UntrackedAtomic,
   // notes
   LENDLE_N_MovedHere, LENDLE_N_FreedHere, LENDLE_N_BorrowHere, LENDLE_N_UsedLater, LENDLE_N_DeclaredHere,
   LENDLE_N_AllocHere, LENDLE_N_RegionOpened, LENDLE_N_Info,
