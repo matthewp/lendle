@@ -203,10 +203,10 @@ writing programs Rust would reject and checking whether
 changes, so a fixed hole can&rsquo;t quietly reopen and an open one stays
 on the list.</dd>
 <dt>Matrix</dt>
-<dd>A generated grid of 372 cells: each primitive or annotation in each
+<dd>A generated grid of 387 cells: each primitive or annotation in each
 context (local, field, nested field, heap, parameter, out-parameter,
-global, array element) and each way C spells a place. Every cell is a bad
-function that must be rejected and a good one that must pass. 44 have
+global, array element, element through a pointer) and each way C spells a place. Every cell is a bad
+function that must be rejected and a good one that must pass. 49 have
 Rust twins, compiled with <code>rustc</code> to check the verdict is
 Rust&rsquo;s.</dd>
 <dt>Real code</dt>
@@ -225,7 +225,7 @@ arena), each with bug variants the checker must flag: 30 in all.</dd>
 <code>objdump -d</code> as the annotated file, with gcc and with
 clang.</dd>
 </dl>
-<p>At last count: 650 tests, 0 failing.</p>
+<p>At last count: 682 tests, 0 failing.</p>
 
 <h2>STATUS</h2>
 <p>A prototype, with no releases yet. It checks one function at a time
@@ -236,6 +236,10 @@ case.</p>
 
 <h2>NEWS</h2>
 <dl class=news>
+<dt><time datetime=2026-12-21>2026-12-21</time></dt>
+<dd>Heap arrays of owners are checked like Rust slices, a field taken out
+must be put back wherever its holder goes, and calls forget the aliases
+they could rewrite. The matrix is at 387 cells.</dd>
 <dt><time datetime=2026-12-21>2026-12-21</time></dt>
 <dd>Pointers kept in struct fields and array elements are followed as
 aliases. The matrix is at 372 cells.</dd>
