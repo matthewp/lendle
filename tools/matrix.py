@@ -1092,6 +1092,111 @@ def element_cells():
              "double free", gap=ELEMENTS)
 
 
+# Elements reached through a pointer used as an array (h73, f22): one
+# summary place for every element, with weak updates (docs/core.md,
+# "Elements of many"). What is still checked: the block freed with owners
+# none of which was ever released, the put-back duty through a borrowed
+# base, and moving out from behind a shared pointer.
+def heap_element_cells():
+    D = H + "struct vec { size_t n; struct h *own items; };\n"
+    RV = "struct H { s: String }"
+    rows = {
+        # ctx: (setup, the array, lines at the end)
+        "owner_ptrs": (["char *own *own a = calloc(2, sizeof *a);", "if (!a)", "  return;",
+                        "for (size_t i = 0; i < 2; i++)", '  a[i] = strdup("x");'], "a", ""),
+        "structs": (["struct h *own a = calloc(2, sizeof *a);", "if (!a)", "  return;",
+                     "for (size_t i = 0; i < 2; i++)", '  a[i].s = strdup("x");'], "a", ".s"),
+    }
+    for ctx, (setup, a, f) in rows.items():
+        cell("heap_element_leak", ctx, D,
+             setup + [f"use({a}[1]{f});", f"free({a}); //!"],
+             setup + ["for (size_t i = 0; i < 2; i++)", f"  free({a}[i]{f});", f"free({a});"],
+             "leaks")
+    # through a borrowed pointer used as an array: a field taken must be put back
+    cell("heap_element_putback", "param", D,
+         ["free(a[i].s);", "} //!"],
+         ["free(a[i].s);", "a[i].s = NULL;"],
+         "is moved out of a borrowed struct and not replaced",
+         bad_params="struct h *a, size_t i",
+         rust=(RV, "fn f(a: &mut [H], i: usize) { let x = a[i].s; drop(x); }",
+               "fn f(a: &mut [H], i: usize) { let x = std::mem::take(&mut a[i].s); drop(x); }"))
+    cell("heap_element_putback", "vec_field", D,
+         ["free(v->items[i].s);", "} //!"],
+         ["free(v->items[i].s);", "v->items[i] = v->items[--v->n];"],
+         "is moved out of a borrowed struct and not replaced",
+         bad_params="struct vec *v, size_t i")
+    cell("heap_element_move_shared", "param", D,
+         ["char *own x = a[i].s; //!", "free(x);"],
+         ["use(a[i].s);"],
+         "behind a shared reference", bad_params="const struct h *a, size_t i",
+         rust=(RV, "fn f(a: &[H], i: usize) { let x = a[i].s; drop(x); }",
+               "fn f(a: &[H], i: usize) { let _ = a[i].s.len(); }"))
+
+
+# The put-back duty goes with the holder (h72), wherever the holder is:
+# freed, returned, a by-value parameter leaving; and a take tested NULL
+# took nothing (f23).
+def duty_holder_cells():
+    D = HOLD + "struct node { char *own s; struct node *own next; };\nstruct list { struct node *own head; };\n"
+    RS = "struct H { s: String }\nstruct Hold<'a> { h: &'a mut H }"
+    rows = {
+        "heap_free": ("void", "struct hold *own o", ["free(o->h->s);", "free(o); //!"],
+                      ["free(o->h->s);", "o->h->s = NULL;", "free(o);"],
+                      (RS, "fn f(o: Box<Hold>) { drop(o.h.s); }",
+                       "fn f(o: Box<Hold>) { drop(std::mem::take(&mut o.h.s)); }")),
+        "heap_return": ("struct hold *own", "struct hold *own o", ["free(o->h->s);", "return o; //!"],
+                        ["free(o->h->s);", 'o->h->s = strdup("b");', "return o;"], None),
+        "by_value": ("void", "struct hold w", ["free(w.h->s);", "} //!"],
+                     ["free(w.h->s);", "w.h->s = NULL;"],
+                     (RS, "fn f(w: Hold) { drop(w.h.s); }",
+                      "fn f(w: Hold) { drop(std::mem::take(&mut w.h.s)); }")),
+        "nested_by_value": ("void", "struct outer o", ["free(o.in.h->s);", "} //!"],
+                            ["free(o.in.h->s);", "o.in.h->s = NULL;"], None),
+    }
+    for ctx, (ret, params, bad, ok, rust) in rows.items():
+        cell("duty_holder", ctx, D, bad, ok, "is moved out of a borrowed struct and not replaced",
+             ret=ret, bad_params=params, rust=rust)
+    # pop: the take, tested NULL, needs no put-back on that path
+    cell("duty_holder", "take_null_test", D,
+         ["struct node *own n = l->head;", "if (!n)", "  return NULL;", "return n; //!"],
+         ["struct node *own n = l->head;", "if (!n)", "  return NULL;", "l->head = n->next;",
+          "n->next = NULL;", "return n;"],
+         "is moved out of a borrowed struct and not replaced", ret="struct node *own",
+         bad_params="struct list *l",
+         rust=("struct Node { next: Option<Box<Node>> }\nstruct List { head: Option<Box<Node>> }",
+               "fn f(l: &mut List) -> Option<Box<Node>> { let n = l.head?; Some(n) }",
+               "fn f(l: &mut List) -> Option<Box<Node>> { let mut n = l.head.take()?; "
+               "l.head = n.next.take(); Some(n) }"))
+
+
+# A callee that can reach the holder by any route forgets what is known
+# about where its pointers point (h74): the drop through w.h afterwards is
+# an untracked take again.
+def callee_route_cells():
+    D = HOLD + """struct lifetimes(a, b) ctx { struct LT(hold, a) *mut(b) w; int calls; };
+struct lifetimes(a, b) slotctx { struct h *mut(a) *mut(b) slot; };
+lifetimes(a, b) void poke(struct LT(ctx, a, b) *c, struct h *mut(a) x);
+lifetimes(a, b, c) void poke_pp(struct LT(hold, a) *mut(b) *mut(c) pp, struct h *mut(a) x);
+lifetimes(a, b) void poke_arr(struct LT(hold, a) *mut(b) *arr, struct h *mut(a) x);
+lifetimes(a) void poke_void(void *p, struct h *mut(a) x);
+lifetimes(a, b) void poke_slot(struct LT(slotctx, a, b) *c, struct h *mut(a) x);
+"""
+    rows = {
+        "ctx_struct": (["struct ctx cx = {&w, 0};"], "poke(&cx, &u);"),
+        "ptr_to_ptr": (["struct hold *pw = &w;"], "poke_pp(&pw, &u);"),
+        "table": (["struct hold *arr[1] = {&w};"], "poke_arr(arr, &u);"),
+        "void_ctx": (["struct ctx cx = {&w, 0};"], "poke_void(&cx, &u);"),
+        "slot_addr": (["struct slotctx sx = {&w.h};"], "poke_slot(&sx, &u);"),
+    }
+    for ctx, (via, call) in rows.items():
+        setup = ["struct h v, u;", 'v.s = strdup("v");', 'u.s = strdup("u");', "struct hold w = {&v};"] + via
+        cell("callee_route", ctx, D,
+             # (base: the drop was booked on v, so this was silent)
+             setup + [call, "h_drop(w.h);", "free(u.s);", "} //! // expect-error: 'v.s' leaks"],
+             setup + [call, "use(w.h->s);", "free(u.s);", "free(v.s);"],
+             "is moved out of a borrowed struct and not replaced")
+
+
 def build():
     own_cells()
     init_cells()
@@ -1115,6 +1220,9 @@ def build():
     status_spelling_cells()
     arena_cells()
     element_cells()
+    heap_element_cells()
+    duty_holder_cells()
+    callee_route_cells()
     apply_known()
 
 
