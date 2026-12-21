@@ -153,11 +153,31 @@ rejected) or the bug next to the annotated form, which is clean:
   a `mut(d)` tie; a shared tie `const char *ref(d) x` passes, and the
   callee may not write `*d` while it uses `x`.
 
+Raw pointers (`T *raw`) came next, for the trial's doubly linked
+lists, with four cases:
+
+* `r27` a doubly linked list: the forward chain owns, the back links are
+  raw. Pushing, popping, walking and freeing are checked; a raw
+  dereference outside `unsafe`, an owner or borrow made of the tail, a
+  leaked or doubly freed node are errors;
+* `r28` raw pointers in contracts: a node passed next to its list and
+  unlinked and freed by the callee (`list_del`, which no contract
+  could say before), a raw result, and function pointer types (raw
+  against a borrow or an owner, and `raw` with another annotation);
+* `r29` a cursor kept apart from its buffer (an iterator's `pos`, a
+  cursor passed by pointer next to the node that owns the buffer) is
+  raw, one `unsafe` statement per use; a local cursor next to its buffer
+  is checked as in `r24`;
+* `r30` a borrow made from a raw pointer (`unsafe struct node *mut(_) n
+  = r;`) is checked as a borrowed parameter: a field freed twice, moved
+  out and not replaced, or overwritten is an error. (At first it was
+  taken for another name of the raw target, whose fields aren't
+  tracked.)
+
 Still not here, because they are missing features rather than wrong
-rules (top-level README, "What is not checked"): raw pointer fields
-(doubly linked lists), ownership chosen at run time (per-type
-callbacks), never-NULL allocators, and a call that frees a node it was
-lent (`list_del`).
+rules (top-level README, "What is not checked"): ownership chosen at
+run time (per-type callbacks), never-NULL allocators, and ties to a
+field path (`ref(node->entry)`).
 
 ## Round 3 and the restructure
 

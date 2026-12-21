@@ -333,10 +333,11 @@ ownership state is kept on the place an exact alias chain names
 | `[untracked-place]` | an owner is freed, moved or overwritten through storage a call returned, one of two places (`c ? &a : &b`), `va_arg` or another expression lendle doesn't follow; the result of a call that an out-parameter borrows from (`ref(return)`) is used other than by assigning or returning it | name the owner as a plain place; assign the result first |
 | `[untracked-effect]` | an `uninit` / `drop` / `clear` effect on what such an argument points to; an owner, or a struct with owners by value, passed in the `...` of a function not known to only lend it (libc and printf- or scanf-style `format` functions lend; a pointer to non-const data there is lent mutably, h75); an `__atomic_*` builtin on a pointer or struct object (no signature to check, h76) | pass a plain place, or the owner as a named parameter; a plain load or store |
 | `[untracked-type]` | a pointer type spelled in a way the front end doesn't read | write the type out |
-| `[annotation-arg]` | an `ok_if` / `ok_unless` argument that isn't an integer constant or NULL; a `ref(p)` / `ref(return)` that can't be modelled ("Borrows tied to a parameter or the result"), including a `ref(return)` in a function pointer type | write a constant; tie it another way, or call the function by name |
+| `[annotation-arg]` | an `ok_if` / `ok_unless` argument that isn't an integer constant or NULL; a `ref(p)` / `ref(return)` that can't be modelled ("Borrows tied to a parameter or the result"), including a `ref(return)` in a function pointer type; `raw` with another annotation | write a constant; tie it another way, or call the function by name |
 | `[untracked-fnptr]` | a function pointer value whose function can't be told (a call's result whose type can't be read, a `void *` made into an annotated function pointer type, a function pointer type converted to one of another shape: `void (*)(void)` as a carrier, b15) | convert the function by name |
 | `[repointed-param]` | a parameter with an exit obligation (`uninit`, `drop`, `clear`, an out-parameter) that the body assigns, steps, adds to or indexes | use another variable |
 | `[nesting-depth]` | owned fields nested more than 64 structs deep by value | hold the inner struct by pointer |
+| `[raw-deref]` | a dereference of a raw pointer, or an owner or borrow made of one, outside unsafe code ("Raw pointers") | write `unsafe` before the statement, or keep it raw |
 
 Two things stay untracked by design and are listed as limitations, not
 silences: globals (except stores into annotated ones) and the elements of
@@ -390,12 +391,18 @@ the new cursor after a free; a write while a shared cursor is live; an
 untied cursor; a result with nowhere to go), put the tie in each position
 in the callee (parameter, out, in/out, struct out, result, a write, a
 forwarding call), and cross the context object with the place of the
-struct (plain and `mut(d)` stay errors, a shared tie passes).
+struct (plain and `mut(d)` stay errors, a shared tie passes). **Raw
+pointers** (`raw_*`) dereference one in each place it can live and in
+each spelling, make owners and borrows of one in each position, check
+that one holds no loan, moves nothing and has no duties, check the state
+unsafe code leaves (an owner moved in, a borrow made from raw and its
+fields), put the unsafe statement in each position, and cover the
+contract (function pointers, elision, mixing).
 
 Cells known to be wrong carry a reason (`gap=` on the cell,
 `KNOWN_GAPS`, `fp=`, `KNOWN_FPS`). They become `known-gap` / `known-fp`
 markers, so one that starts working fails the run until its marker is
-flipped. Of 424 cells (55 with a Rust twin), 14 are known gaps today,
+flipped. Of 494 cells (73 with a Rust twin), 14 are known gaps today,
 from two limits the README already lists:
 
 * **globals** (6 cells: use after free/move, double free, overwrite,
@@ -412,45 +419,80 @@ as aliases: "Pointers kept in fields and elements" above.)
 A new feature should come with cells for every context it applies to. A
 hole then shows up as a failing cell, not as a report from a user.
 
-## Proposal: raw pointers (not implemented)
+## Raw pointers
 
-Doubly linked and intrusive structures (curl's `Curl_llist`,
-for one) are trusted whole today: a node is pointed to by its
-owner and by its neighbour's back pointer, and no annotation says what
-the back pointer is. Rust's answer is a raw pointer (`*const T`,
-`*mut T`): a pointer the borrow checker doesn't follow, which only
-`unsafe` code may dereference. The proposal is the same for C, as one
-more pointer kind next to `own`, `ref` and `mut`:
+Doubly linked and intrusive structures have a node pointed to by its
+owner and by its neighbour's back link, and no ownership or borrow
+annotation says what the back link is. Rust's answer is a raw pointer
+(`*const T`, `*mut T`): a pointer the borrow checker doesn't follow,
+which only `unsafe` code may dereference. Lendle's is the same, as one
+more pointer kind next to `own`, `ref` and `mut`.
 
-* **`T *raw p`**: a pointer with no loan and no ownership. It may sit in
-  a parameter, a local, a field or a result. A struct whose only
-  non-owning pointers are `raw` needs no lifetimes.
-* **Making one is checked code.** Any pointer converts to `raw`: `n->prev
-  = p` stores no loan (so `p`'s memory may be freed later) and moves
-  nothing (an owner stays owned). Copying, comparing, NULL tests and
-  pointer arithmetic on raw pointers are checked code too.
-* **Using one is `unsafe`.** Reading or writing through a raw pointer,
-  or converting it back to a borrow or an owner, is an error outside an
-  `unsafe` block (`[raw-deref]`, fail closed). Inside, the result is what
-  the code says it is, like the result of an `unsafe` function: `unsafe {
-  struct node *ref(_) prev = n->prev; }`.
-* **The contract.** A `raw` parameter is a promise not to keep a loan:
-  callers lend nothing and move nothing by passing one. A `raw` result
-  carries no lifetime. Redeclarations and function pointer types compare
-  the kind like the others.
-* **No duties.** A `raw` field is not freed, put back or initialised by
-  the ownership rules; `drop` / `clear` / `uninit` ignore it.
+* **`T *raw p`** is a pointer with no ownership and no loan. It may be a
+  parameter, a local, a field, a result, an element or the pointee of an
+  out-parameter (`T *raw *out`). `raw` goes with no other annotation
+  (`[annotation-arg]`).
+* **Making, copying and storing one is checked code, and always
+  allowed.** Any pointer converts to `raw`: `n->prev = p` stores no loan,
+  so `p` may be freed later, and moves nothing, so an owner copied into a
+  raw field stays owned where it was (and leaks there if it isn't freed).
+  Comparing, NULL tests, casts to an integer and arithmetic on the
+  pointer are checked code too. An unannotated local given a raw value
+  is raw (`struct node *p = n->prev`, as Rust's `let p = n.prev`); the
+  inference runs to a fixpoint with the other local defaults.
+* **Using one needs `unsafe`.** Reading or writing through a raw pointer
+  (`->`, `*`, `[]`, also through arithmetic, a cast, `?:` or a comma of
+  one), or making an owner or a borrow of one (a declaration, an
+  assignment, a field of an initializer, a call argument, `...` and
+  arguments of functions with no signature included, a return, a cast to
+  an annotated type) is an error outside unsafe code, tagged
+  `[raw-deref]`. A static pass after the local defaults (`check_raw`)
+  finds them; `unsafe` quiets them by location, as it quiets the rest.
+* **The unsafe statement.** `unsafe` may stand before one statement of a
+  block or of an `if`/`else` branch or loop body, besides a block or a
+  function: `unsafe n->prev->next = n->next;`. A declaration it makes
+  stays in scope, which is the step from raw to checked code:
+  `unsafe struct node *mut(_) n = r;`. Such a borrow holds no loan (it
+  may live as long as the code says, as `&mut *p` in Rust), and from
+  there on it is checked as a borrowed parameter is: its owned fields
+  are its own places, with the put-back duty, so a field freed twice,
+  moved out and not replaced, or overwritten is an error. A variable an
+  unsafe statement declares is checked where its scope ends.
+* **What a raw pointer reaches has no state and no duties.** A place
+  through a raw dereference (`place.rawd`) isn't tracked: storing an
+  owner there moves it out of this function's hands, a read gives a
+  valid value, a move out records nothing, and `drop` / `clear` /
+  `uninit` and the leak check pass it by. The analysis still runs inside
+  unsafe code, so the state after an unsafe statement is what it did
+  (an owner it moved is moved).
+* **The contract.** A raw parameter lends nothing and moves nothing, so
+  a call may pass a node next to its list (`del(l, l->head)`), and the
+  callee may unlink and free the node it was handed: it takes it from
+  the link that owns it. A raw parameter is no input to the result's
+  elided lifetime, and a raw result has no lifetime. Function pointer
+  types compare the kind: a function taking raw may go where the type
+  passes a borrow (it keeps no loan), not where it passes an owner; a
+  borrow or owner in the function against raw in the type is a
+  mismatch; a raw result may be read only as raw, and a borrowed result
+  may be read as raw.
 
-For a doubly linked list this would read `struct list_node { struct list_node *raw prev;
-struct list_node *own next; void *value; }` and `list->tail` raw: the
-file is checked, and each back-pointer dereference (`node->prev->next =
-node->next`) is a one-line `unsafe` block, instead of a trusted file.
-The matrix would get a `raw_*`
-group: converting from each place kind (no loan, no move), each use
-outside `unsafe` (refused), and the duties (none), with Rust twins
-using `*mut T`.
+**Doubly linked lists.** The list owns its nodes through the forward
+chain (`head`, `next`), each node owns its payload, and the back links
+(`prev`, `tail`), iterators and node handles are raw. Walking forward,
+pushing at the head, popping the head and freeing the list are checked
+code. Linking at the tail or before a node, and unlinking, go through
+the link that owns the node: `self = p ? p->next : l->head` (one unsafe
+statement on the raw side) gives a checked owner, so a node that is
+unlinked and not freed, freed twice or freed with its successor still in
+it is an error. Making every link raw and the free function unsafe
+would check less. In the third trial's list code this leaves one-line
+unsafe statements for the back links, a few small unsafe blocks for
+rotations, and one six-line unsafe function, around a callee whose
+contract (an owner in, an owner out) doesn't say that it leaves the owner
+where it was when it fails.
 
-Open questions: whether `raw` should also exist on the pointee of an
-out-parameter (`T *raw *out`, for a list's tail cursor), and whether
-`unsafe` blocks that convert raw back to a borrow should be allowed to
-name its lifetime (`ref(a)`), as Rust allows `&*p` to take any lifetime.
+What stays unchecked is what a raw pointer is: a back link left pointing
+at a freed node, or a tail not updated, isn't seen (as in Rust). A
+cursor kept apart from the buffer it points into (in an iterator, or
+passed by pointer next to the node that owns the buffer) is raw too: a
+tie names a parameter (`ref(bk)`), not a field path like `node->entry`.

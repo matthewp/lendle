@@ -88,7 +88,9 @@ checker core (see "How it works") instead of checking.
 | `struct LT(iter, a) it` | a struct type with its lifetime argument(s) |
 | `region_mark size_t arena_mark(...)` | calling it opens a region; the result names it |
 | `region_release void arena_release(..., size_t m)` | closes region `m` and all regions opened after it |
+| `struct node *raw prev` | a raw pointer: no ownership and no loan (Rust's `*mut T`). Storing or copying one is always allowed; reading through one, or making an owner or a borrow of one, needs `unsafe` (back links, list tails, iterators) |
 | `unsafe { ... }` | no diagnostics inside this block (its effects are still tracked) |
+| `unsafe stmt;` | the same for one statement; a declaration it makes stays in scope (`unsafe struct node *mut(_) n = r;` turns a raw pointer into a checked borrow) |
 | `unsafe T f(...) { ... }` | the body of `f` isn't checked; its signature is trusted as written |
 | `#pragma lendle unsafe(file)` | this file isn't checked; its declarations are trusted as written |
 
@@ -102,7 +104,7 @@ Type annotations go **right after the `*` they qualify**: `char *own p`,
 `void *mut(r) f(...)`. Clang rejects `own char *p`. A lifetime list goes
 before a function declaration or between `struct` and the tag. The macros
 take their names: code that includes `lendle.h` can't have identifiers
-called `own`, `ref`, `mut`, `uninit`, `drop`, `clear`, `on_ok`, `on_err`,
+called `own`, `ref`, `mut`, `raw`, `uninit`, `drop`, `clear`, `on_ok`, `on_err`,
 `ok_if`, `ok_unless`, `alloc_like`, `zalloc_like`, `realloc_like`,
 `dealloc_like`, `unsafe`, `lifetimes` or `LT` (a library header can wrap
 them, as cgull's `CG_REGION` and curl's `CURL_OWN` do). Function
@@ -203,6 +205,10 @@ machine code with the annotation-free text).
 
 * `unsafe { ... }`: a block. No diagnostics are reported inside, but what
   it does (moves, frees, borrows) still counts afterwards.
+* `unsafe` before one statement (`unsafe n->prev->next = n->next;`): the
+  same for that statement, in a block or as the body of an `if`, `else`
+  or loop. A declaration stays in scope: `unsafe const struct node
+  *ref(_) t = l->tail;` gives a borrow checked from there on.
 * `unsafe` before a function (`unsafe char *pick(char *a, char *b)`, or
   `static unsafe void f(...)`): its body isn't checked, and its signature is
   trusted as written: unannotated parameters take the defaults, but a
@@ -214,7 +220,7 @@ machine code with the annotation-free text).
   a normal build it is an unknown pragma; compilers ignore it, but
   `-Wall` warns unless `-Wno-unknown-pragmas` is given.
 
-An `unsafe` that is neither right before a block nor before a function
+An `unsafe` that is not right before a block, a statement or a function
 gets a warning. `unchecked` is the old name of the block form and still
 works.
 
@@ -400,6 +406,15 @@ works.
   mutable or untied one is still "more than once". Function pointer types
   can't carry the ties. Details and the errors: `docs/core.md`, "Borrows
   tied to a parameter or the result".
+* **Raw pointers.** A `T *raw` parameter, local, field or result has no
+  ownership and no loan: storing an owner or a borrow in one moves
+  nothing and borrows nothing, and a local given one is raw. Reading or
+  writing through it, or making an owner or a borrow of it, is an error
+  outside `unsafe` (`[raw-deref]`). Memory reached through it has no
+  duties. A raw parameter lends nothing, so `del(l, l->head)` is fine and
+  the callee may free the node by taking it from the link that owns it.
+  In a doubly linked list the forward chain owns and the back links are
+  raw (`tests/gaps/r27_doubly_linked_list.c`).
 * **Struct lifetimes.** A struct value (or a pointer to one) carries the
   loans stored in its borrowed fields. Passing `&it` to a `mut(b)` parameter
   of type `struct LT(splitter, a) *` gives the callee the `a` loans
@@ -691,7 +706,7 @@ demos/tokenize/tokenize.c:132:16: note: this region is open on one path but not 
   reports it; the test fails once it stops). The runner prints how many of
   each are left. `python3 tests/run_tests.py gaps` runs just these.
 
-* **The matrix** (`tools/matrix.py`, also `make matrix`): 424 generated
+* **The matrix** (`tools/matrix.py`, also `make matrix`): 494 generated
   cells, one per primitive or annotation per context (local, field,
   nested field, heap, parameter, owned parameter, out-parameter, global,
   array element, `c ? &a : &b`; definition vs prototype; each way C tests
@@ -700,9 +715,9 @@ demos/tokenize/tokenize.c:132:16: note: this region is open on one path but not 
   and used through either name; elements through a pointer; where the
   holder of a put-back duty lives; how a callee reaches a holder; a
   cursor tied to its buffer or to the result, in each place and
-  position), each
+  position; a raw pointer in each place, spelling and position), each
   a bad function that must report the expected error and an ok function
-  that must be clean. 55 have Rust twins, which `make matrix` compiles
+  that must be clean. 73 have Rust twins, which `make matrix` compiles
   with `rustc` to check the verdict is Rust's. Known wrong cells (14
   known gaps: globals and array elements) carry a reason and flip like
   the gap markers. See
@@ -712,10 +727,10 @@ Every lendle run in the tests is capped at 1500 MB of address space
 (`TEST_MEM_MB`) and 120 seconds, so a runaway analysis fails its test
 instead of taking the machine down.
 
-Current result: **727 passed, 0 failed** (6 demos with 30 bug variants, 52
+Current result: **800 passed, 0 failed** (6 demos with 30 bug variants, 53
 unit-test files, 2 of them also built without lendle, 7 self-check files
-plus the unsafe-block budget, 172 gap cases (175 runs) with 32 known-gap
-and 9 known-fp markers left, and 424 matrix cells with 14 known gaps).
+plus the unsafe-block budget, 176 gap cases (179 runs) with 32 known-gap
+and 9 known-fp markers left, and 494 matrix cells with 14 known gaps).
 The runner also fails a test whose lendle run runs out of memory, crashes
 or times out.
 
@@ -1796,6 +1811,28 @@ Tests: `tests/unit/ref_param.c`, gap cases `r24`-`r26`, and 37 matrix
 cells (`tie_*`, 6 with Rust twins). make test 727 passed; ASan and
 UBSan clean; bench flat.
 
+### Raw pointers
+
+The third trial's first ask was doubly linked lists: its two list
+files were trusted, because a node's back link is neither an
+owner nor a borrow. `T *raw p` is Rust's raw pointer for C: no
+ownership, no loan, free to make, copy and store, and `unsafe` to read
+through or to make an owner or a borrow of (`[raw-deref]`). A local
+given a raw value is raw. What a raw pointer reaches has no state and
+no duties. A raw parameter lends and moves nothing, so a function can
+take a node next to its list and unlink and free it, which no contract
+could say before (`list_del`); it takes the node from the link that
+owns it. `unsafe` now also goes before one statement, and a declaration
+made so is the step back to checked code: `unsafe struct node *mut(_) n
+= r;` is a borrow whose owned fields are checked as a borrowed
+parameter's are (`docs/core.md`, "Raw pointers").
+
+The ownership model for a doubly linked list: the forward chain owns
+(`head`, `next`), the back links (`prev`, `tail`), iterators and handles
+are raw. Tests: `tests/unit/raw.c`, gap cases `r27`-`r30`, and 70
+matrix cells (`raw_*`, 18 with Rust twins). make test 800 passed; ASan
+and UBSan clean; bench flat.
+
 ## What is not checked (honest limitations)
 
 * **Intraprocedural only.** Callees are trusted to honour their
@@ -1947,16 +1984,18 @@ UBSan clean; bench flat.
   * A `mut(p)` tie is not exempt from "more than once" at a call: an
     owner and a mutable cursor into it can't be passed together.
 * From the third trial, in order of payoff:
-  * Raw pointer fields for intrusive and doubly linked structures: there is no `raw`/`*const T` annotation, so the
-    files are trusted whole.
   * Ownership chosen at run time (a hash table's copy and free
     callbacks, a list's `free` field): an annotation can only say always or never.
   * Allocators that never return NULL (a wrapper that aborts on OOM): no
     `returns_nonnull`, so dead `if (p == NULL) return NULL;` paths are
     checked.
-  * A function that frees a node it was given only as a borrow
-    (`list_del(l, n)`): no annotation says a borrowed argument is
-    dangling after the call.
+* **Raw pointers aren't checked.** What one points to is the code's
+  word, as in Rust: a back link left at a freed node or a tail not
+  updated isn't seen. A cursor kept apart from the buffer it points into
+  (in an iterator, or passed by pointer next to the struct that owns the
+  buffer) has to be raw, because a tie names a parameter, not a field
+  path (`node->entry`). Printing one with `%p` is making a borrow of it
+  (fail closed): cast it to `uintptr_t`.
 * Lifetime names on *local* variable annotations are ignored. Locals are
   inferred; only their kind (`own`/`ref`/`mut`) matters.
 * **Defaults are syntactic.** A `T *` parameter is a *mutable* borrow even
