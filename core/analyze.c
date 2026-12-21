@@ -8350,6 +8350,34 @@ lifetimes(r) static void infer_readonly(struct LT(fa, r) *F, bool *inferred) {
   if (!any)
     return;
   bool *mu = arena_zalloc(F->A, nv + 1);
+  // &p given to a parameter `T *ref(a) *` (an out-parameter that hands
+  // back a shared borrow): the callee may store a shared borrow in p and
+  // read through it, never write through it, so p may stay shared. naddr
+  // counts each variable's &v, nshared those of this kind.
+  bool *shared_addr = arena_zalloc(F->A, fn->nnodes + 1);
+  uint32_t *naddr = arena_zalloc(F->A, (nv + 1) * sizeof(uint32_t));
+  uint32_t *nshared = arena_zalloc(F->A, (nv + 1) * sizeof(uint32_t));
+  for (uint32_t i = 0; i < fn->nnodes; i++) {
+    const struct lendle_node *n = &nodes[i];
+    if (n->kind == LENDLE_N_UNARY && n->op == LENDLE_U_ADDR && nodes[n->a].kind == LENDLE_N_VAR &&
+        nodes[n->a].var >= 0)
+      naddr[nodes[n->a].var]++;
+    if (n->kind != LENDLE_N_CALL || n->sig < 0)
+      continue;
+    const struct LT(sig, r) *sg = &F->sigs[n->sig];
+    for (uint32_t k = 0; 2 * k < n->list.n && k < sg->np; k++) {
+      int32_t e = n->list.v[2 * k];
+      const struct ann *pa = &sg->params[k];
+      if (e < 0 || !pa->is_ptr || pa->fn_ptr || pa->inner_kind != LENDLE_PK_REF)
+        continue;
+      const struct lendle_node *x = &nodes[e];
+      if (x->kind == LENDLE_N_UNARY && x->op == LENDLE_U_ADDR && nodes[x->a].kind == LENDLE_N_VAR &&
+          nodes[x->a].var >= 0 && !shared_addr[e]) {
+        shared_addr[e] = true;
+        nshared[nodes[x->a].var]++;
+      }
+    }
+  }
   // copies: src[i] flows into dst[i]'s variable (a local pointer)
   struct LT(ivec, r) cdst = {NULL, 0, 0}, csrc = {NULL, 0, 0};
   for (uint32_t i = 0; i < fn->nnodes; i++) {
@@ -8386,8 +8414,8 @@ lifetimes(r) static void infer_readonly(struct LT(fa, r) *F, bool *inferred) {
     case LENDLE_N_UNARY:
       if (n->op == LENDLE_U_INCDEC && nodes[n->a].kind != LENDLE_N_VAR)
         mark_vars(F, n->a, mu);
-      else if (n->op == LENDLE_U_ADDR && nodes[n->a].kind == LENDLE_N_VAR)
-        mark_vars(F, n->a, mu); // &p (a call's T *ref(a) * argument: below)
+      else if (n->op == LENDLE_U_ADDR && nodes[n->a].kind == LENDLE_N_VAR && !shared_addr[i])
+        mark_vars(F, n->a, mu); // &p (unless given to a T *ref(a) * parameter: above)
       break;
     case LENDLE_N_CALL: {
       const struct LT(sig, r) *sg = n->sig >= 0 ? &F->sigs[n->sig] : NULL;
@@ -8400,6 +8428,13 @@ lifetimes(r) static void infer_readonly(struct LT(fa, r) *F, bool *inferred) {
           continue;
         if (pa && pa->is_ptr && !pa->fn_ptr &&
             (pa->kind == LENDLE_PK_REF || (pa->kind == LENDLE_PK_NONE && pa->pointee_const)))
+          continue;
+        if (shared_addr[e])
+          continue;
+        // a value with no pointer in it (printf("%c", *p)) lends nothing
+        lendle_id ty = nodes[e].type;
+        if (!pa && ty >= 0 && !F->tu->types[ty].is_ptr && !F->tu->types[ty].is_array &&
+            F->tu->types[ty].rec < 0)
           continue;
         mark_vars(F, e, mu);
       }
@@ -8438,7 +8473,7 @@ lifetimes(r) static void infer_readonly(struct LT(fa, r) *F, bool *inferred) {
     }
   }
   for (uint32_t v = 0; v < nv; v++)
-    if (inferred[v] && !mu[v] && !F->vars[v].addr_taken) {
+    if (inferred[v] && !mu[v] && (!F->vars[v].addr_taken || (naddr[v] > 0 && naddr[v] == nshared[v]))) {
       F->vann[v].kind = LENDLE_PK_REF;
       inferred[v] = false;
     }

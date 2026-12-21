@@ -210,7 +210,39 @@ typedef unsigned char *own (*insf)(unsigned char *own bk, unsigned char *ref(bk)
 void through_pointer(void) {
   insf f = ins; // expect-error: it ties borrows to its parameters or its result
   unsigned char *bk = bk_new(), *p = bk;
-  bk = f(bk, p, &p); // expect-error: its parameter names aren't part of the type // expect-error: cannot move out of 'bk' because it is borrowed // expect-error: cannot borrow 'p' as mutable because another argument of the same call borrows it
+  bk = f(bk, p, &p); // expect-error: its parameter names aren't part of the type // expect-error: cannot move out of 'bk' because it is borrowed
   use(p);
+  bk_free(bk);
+}
+
+// ---- a cursor local that is only read stays a shared borrow: &p given to
+// a ref(return) out-parameter, and *p given to printf, don't make it
+// mutable
+
+int printf(const char *fmt, ...);
+
+void read_only_cursor(void) {
+  unsigned char *bk = bk_new();
+  unsigned char *p = bk + 1;
+  bk = bk_insert(bk, p, &p);
+  printf("%c\n", *p);
+  bk_free(bk);
+}
+
+void stale_start(void) {
+  unsigned char *bk = bk_new();
+  unsigned char *p = bk + 1;
+  const unsigned char *start = bk;
+  bk = bk_insert(bk, p, &p); // expect-error: cannot move out of 'bk' because it is borrowed
+  printf("%c %s\n", *p, start);
+  bk_free(bk);
+}
+
+// still mutable: a pointer given to printf may be written through (%n)
+void printf_lends(void) {
+  unsigned char *bk = bk_new();
+  unsigned char *p = bk + 1;
+  unsigned char *q = bk; // expect-error: cannot borrow 'bk[]' as mutable more than once at a time
+  printf("%s %s\n", p, q);
   bk_free(bk);
 }
