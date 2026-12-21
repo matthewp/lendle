@@ -217,7 +217,7 @@ neither.
 ### Loans
 
 Loans sit in per-variable sets (outer / inner), as in Polonius. There are
-four kinds:
+these kinds:
 
 * place loans (`&x`);
 * parameter placeholders (the caller's lifetimes);
@@ -226,6 +226,9 @@ four kinds:
 * the `va_arg` loan: a pointer read from `...` is borrowed for the call
   only, under a lifetime that matches nothing, so it can't be kept in a
   `'static` place, returned or stored where the caller can see it (h75).
+* the result loan (`RES_LOAN`): a call's result that an out-parameter
+  borrows from (`ref(return)`), until the result is assigned and the loan
+  becomes a loan of what the variable points to.
 
 A field's lifetime is read through the types of the structs that contain
 it (`struct LT(hold, static) *x`: `x->h` needs `'static`). A borrow stored
@@ -408,3 +411,46 @@ as aliases: "Pointers kept in fields and elements" above.)
 
 A new feature should come with cells for every context it applies to. A
 hole then shows up as a failing cell, not as a report from a user.
+
+## Proposal: raw pointers (not implemented)
+
+Doubly linked and intrusive structures (curl's `Curl_llist`,
+for one) are trusted whole today: a node is pointed to by its
+owner and by its neighbour's back pointer, and no annotation says what
+the back pointer is. Rust's answer is a raw pointer (`*const T`,
+`*mut T`): a pointer the borrow checker doesn't follow, which only
+`unsafe` code may dereference. The proposal is the same for C, as one
+more pointer kind next to `own`, `ref` and `mut`:
+
+* **`T *raw p`**: a pointer with no loan and no ownership. It may sit in
+  a parameter, a local, a field or a result. A struct whose only
+  non-owning pointers are `raw` needs no lifetimes.
+* **Making one is checked code.** Any pointer converts to `raw`: `n->prev
+  = p` stores no loan (so `p`'s memory may be freed later) and moves
+  nothing (an owner stays owned). Copying, comparing, NULL tests and
+  pointer arithmetic on raw pointers are checked code too.
+* **Using one is `unsafe`.** Reading or writing through a raw pointer,
+  or converting it back to a borrow or an owner, is an error outside an
+  `unsafe` block (`[raw-deref]`, fail closed). Inside, the result is what
+  the code says it is, like the result of an `unsafe` function: `unsafe {
+  struct node *ref(_) prev = n->prev; }`.
+* **The contract.** A `raw` parameter is a promise not to keep a loan:
+  callers lend nothing and move nothing by passing one. A `raw` result
+  carries no lifetime. Redeclarations and function pointer types compare
+  the kind like the others.
+* **No duties.** A `raw` field is not freed, put back or initialised by
+  the ownership rules; `drop` / `clear` / `uninit` ignore it.
+
+For a doubly linked list this would read `struct list_node { struct list_node *raw prev;
+struct list_node *own next; void *value; }` and `list->tail` raw: the
+file is checked, and each back-pointer dereference (`node->prev->next =
+node->next`) is a one-line `unsafe` block, instead of a trusted file.
+The matrix would get a `raw_*`
+group: converting from each place kind (no loan, no move), each use
+outside `unsafe` (refused), and the duties (none), with Rust twins
+using `*mut T`.
+
+Open questions: whether `raw` should also exist on the pointee of an
+out-parameter (`T *raw *out`, for a list's tail cursor), and whether
+`unsafe` blocks that convert raw back to a borrow should be allowed to
+name its lifetime (`ref(a)`), as Rust allows `&*p` to take any lifetime.
