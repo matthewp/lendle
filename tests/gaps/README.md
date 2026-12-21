@@ -137,10 +137,25 @@ where the rule was relaxed:
   struct-with-lifetimes parameter doesn't override the header's
   `LT(ent, a)`.
 
-Not here, because they are missing features rather than wrong rules
-(top-level README, "What is not checked"): a cursor passed with its
-owner and an out-cursor into the returned owner, raw pointer
-fields (doubly linked lists), ownership chosen at run time (per-type
+The trial's top missing feature, borrows tied to a parameter or the
+result (`ref(bk)`, `ref(return)`, `ref(bk, return)`), came next, with
+three cases. Each keeps the form that couldn't be annotated (still
+rejected) or the bug next to the annotated form, which is clean:
+
+* `r24` the caller side: a cursor passed with its owner
+  (`p = bk_next(bk, p)`, `bk = bk_insert(bk, p, &p)`); a second cursor
+  into the old buffer, and the new cursor after a free, are errors;
+* `r25` the callee side: an out-cursor (`ref(return) *uninit`) and an
+  in/out cursor (`ref(bk, return) *`) must point into the buffer
+  returned; left in the old buffer, or a cursor parameter used after
+  the buffer moved, are errors;
+* `r26` the context object `f(d, d->x)`: still an error untied and with
+  a `mut(d)` tie; a shared tie `const char *ref(d) x` passes, and the
+  callee may not write `*d` while it uses `x`.
+
+Still not here, because they are missing features rather than wrong
+rules (top-level README, "What is not checked"): raw pointer fields
+(doubly linked lists), ownership chosen at run time (per-type
 callbacks), never-NULL allocators, and a call that frees a node it was
 lent (`list_del`).
 

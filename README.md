@@ -134,7 +134,9 @@ Checking is on for every file, and an unannotated pointer means this:
   result, a string literal, or a place behind one: `&p[i]`, `&p->f`, `*pp`
   of a `T *ref(a) *pp`), and shared too if nothing writes through it or
   its copies, passes it to a mutable parameter, stores or returns it (a
-  read-only cursor, Rust's `&*s`); mutable otherwise. Taking ownership from
+  read-only cursor, Rust's `&*s`; its address given to a `T *ref(a) *`
+  out-parameter, and `*p` given to `printf`, are reads); mutable
+  otherwise. Taking ownership from
   another variable or a field (`char *own s = sb->data;`) still says `own`:
   `char *p = buf;` borrows `buf`, it doesn't move it.
 * **Results.** The result borrows from its one pointer parameter, like
@@ -679,7 +681,7 @@ demos/tokenize/tokenize.c:132:16: note: this region is open on one path but not 
   "Self-check" below).
 
 * **Gap cases** (`tests/gaps/*.c`): the 141 cases of five reviews against
-  Rust's rules, the 13 of the cgull trial, 11 of the curl trial and 4 of
+  Rust's rules, the 13 of the cgull trial, 11 of the curl trial and 7 of
   a third trial (`tests/gaps/README.md`), the
   perf cases among them (a perf case may set its own time cap with
   `// time-limit: N`). Besides `expect-error:`, these use two
@@ -689,16 +691,18 @@ demos/tokenize/tokenize.c:132:16: note: this region is open on one path but not 
   reports it; the test fails once it stops). The runner prints how many of
   each are left. `python3 tests/run_tests.py gaps` runs just these.
 
-* **The matrix** (`tools/matrix.py`, also `make matrix`): 387 generated
+* **The matrix** (`tools/matrix.py`, also `make matrix`): 424 generated
   cells, one per primitive or annotation per context (local, field,
   nested field, heap, parameter, owned parameter, out-parameter, global,
   array element, `c ? &a : &b`; definition vs prototype; each way C tests
   a status; each way C spells a place, reaches it, spells its type or
   produces its value; each way a pointer is kept in a field or element
   and used through either name; elements through a pointer; where the
-  holder of a put-back duty lives; how a callee reaches a holder), each
+  holder of a put-back duty lives; how a callee reaches a holder; a
+  cursor tied to its buffer or to the result, in each place and
+  position), each
   a bad function that must report the expected error and an ok function
-  that must be clean. 49 have Rust twins, which `make matrix` compiles
+  that must be clean. 55 have Rust twins, which `make matrix` compiles
   with `rustc` to check the verdict is Rust's. Known wrong cells (14
   known gaps: globals and array elements) carry a reason and flip like
   the gap markers. See
@@ -708,10 +712,10 @@ Every lendle run in the tests is capped at 1500 MB of address space
 (`TEST_MEM_MB`) and 120 seconds, so a runaway analysis fails its test
 instead of taking the machine down.
 
-Current result: **686 passed, 0 failed** (6 demos with 30 bug variants, 51
+Current result: **727 passed, 0 failed** (6 demos with 30 bug variants, 52
 unit-test files, 2 of them also built without lendle, 7 self-check files
-plus the unsafe-block budget, 169 gap cases (172 runs) with 32 known-gap
-and 9 known-fp markers left, and 387 matrix cells with 14 known gaps).
+plus the unsafe-block budget, 172 gap cases (175 runs) with 32 known-gap
+and 9 known-fp markers left, and 424 matrix cells with 14 known gaps).
 The runner also fails a test whose lendle run runs out of memory, crashes
 or times out.
 
@@ -1764,6 +1768,33 @@ The fixes (30 false positives in the annotated tree, cases `r20`-`r23`):
 Re-trials unchanged: cgull 0 diagnostics, 7 unsafe sites, 14/15 + 2/2;
 the curl slice 0, 15/16; curl's unannotated `lib/` 10 errors fewer (all
 `sa->sa_family` and `data` reads through read-only locals), none new.
+
+### Borrows tied to a parameter or the result
+
+The third trial's top ask was a packed buffer's API: `p = bk_next(bk, p)` and
+`bk = bk_insert(bk, ..., p, ..., &p)` pass a buffer with a cursor into
+it, and the insert returns the buffer (maybe moved) and a cursor into
+the new one. `ref(p)` / `mut(p)` now name a parameter as what a borrow
+points into, also an `own` one, and `ref(return)` on an out-parameter's
+pointee (or `ref(p, return)` for an in/out cursor) names the result. It
+is sugar over lifetimes, resolved when the contract is built, so calls
+and bodies use it alike (`docs/core.md`, "Borrows tied to a parameter or
+the result"). At a call, cursors tied to an `own` argument go in with
+it; any other borrow of the buffer, or the old cursor used afterwards,
+is an error, and the result must be assigned or returned. In the body,
+a tied parameter starts as a borrow of what it is tied to, and every
+`ref(return)` out-parameter must point into the buffer returned at each
+return. A shared tie also lets a struct and its field into one call
+(the context object, `f(d, d->x)`, stays an error otherwise, and with a
+`mut` tie). What can't be said is an error in the declaration
+(`[annotation-arg]`), including ties in function pointer types.
+Read-only locals got two refinements on the way: `&p` given to a
+`T *ref(a) *` parameter, and a pointer-free value given to `printf`
+(`*p`), no longer make `p` mutable.
+
+Tests: `tests/unit/ref_param.c`, gap cases `r24`-`r26`, and 37 matrix
+cells (`tie_*`, 6 with Rust twins). make test 727 passed; ASan and
+UBSan clean; bench flat.
 
 ## What is not checked (honest limitations)
 
