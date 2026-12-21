@@ -1257,6 +1257,8 @@ private:
     } else if (auto *FE = dyn_cast<FullExpr>(E)) {
       kind = LENDLE_N_FULL;
       a = node(FE->getSubExpr());
+    } else if (isa<VAArgExpr>(E)) {
+      flags2 |= LENDLE_F2_VAARG;
     }
     // integer constants as written (CURLE_OK, -1, 0): what a status is
     int64_t ival = 0;

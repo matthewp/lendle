@@ -723,6 +723,18 @@ lifetimes(r) static int32_t mk_base_region_loan(struct LT(fa, r) *F, int32_t sit
   return loan_get(F, k, l);
 }
 
+// A pointer read with va_arg: borrowed from the caller for this call,
+// under no lifetime the function can name (h75). It is a parameter-style
+// loan whose lifetime matches nothing, so it can't be kept in a 'static
+// place, returned, or stored where the caller can see it.
+enum { VA_LOAN = 0x7ffffffd, LT_VA = -0x7ffffff0 };
+lifetimes(r) static int32_t mk_va_loan(struct LT(fa, r) *F, int32_t site) {
+  struct lkey k = {5, site, 0, 0};
+  const struct lendle_node *nodes = F->nodes;
+  struct loan l = {-1, -1, VA_LOAN, LT_VA, nodes[site].loc, false};
+  return loan_get(F, k, l);
+}
+
 lifetimes(r) static int32_t region_id_for(struct LT(fa, r) *F, int32_t site) {
   if (F->region_of[site] < 0) {
     const struct lendle_node *nodes = F->nodes;
@@ -3685,6 +3697,13 @@ lifetimes(r) static void check_escape(struct LT(fa, r) *F, const struct iset *ls
       err(F, loc, rg ? LENDLE_D_StoreRegion : kRegion, 0, NULL, NULL);
       return;
     }
+    if (L.param == VA_LOAN) {
+      if (err(F, loc, kLt, 2, lt_name(F->T, L.lt), lt_name(F->T, first)))
+        note(F, L.loc, LENDLE_N_Info, 1,
+             "a pointer read with va_arg is only borrowed for the call: pass it as a named "
+             "parameter with a lifetime to keep it");
+      return;
+    }
     if (L.param >= 0) {
       if (L.lt != s_static && !lt_in(allowed, nallowed, L.lt) &&
           !(L.lt == F->T->s_region && region_outlives_any(F, allowed, nallowed))) {
@@ -5308,6 +5327,16 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
       // a struct passed by value moves its owned fields into the callee
       struct ann ta = type_ann(F, nodes[arg].type);
       if (struct_owns(F, &ta)) {
+        // (in the `...` of a function not known to only lend: as an owner
+        // there, h67, h75)
+        if (direct && !(i < sig->np) && sig->variadic && !sig->system &&
+            sig->format == LENDLE_FMT_NONE && F->reporting) {
+          struct LT(sbuf, r) b = {NULL, 0, 0};
+          sb_add(F->A, &b, v.has_place ? "'" : "the result of '");
+          sb_add(F->A, &b, v.has_place ? place_name(F, v.place) : callee_name(F, v.callee, "a call"));
+          sb_add(F->A, &b, "'");
+          err(F, aloc, LENDLE_D_VariadicOwner, 2, b.s, callee_name(F, sig->name, "the callee"));
+        }
         move_struct(F, S, &v, -1, ta.rec, aloc);
         moved = true;
       }
@@ -5321,6 +5350,17 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
         pa.is_ptr = true;
         // variadic / unknown: assume read only, except scanf's outputs
         pa.pointee_const = !(direct && (sig->builtin == B_SCANF || sig->format == LENDLE_FMT_SCANF));
+        // ...and a checked variadic function may write through a pointer
+        // to non-const data it gets there (va_arg is a plain T *): lent
+        // mutably (h75)
+        // (not a string literal: char[] in C, but never written)
+        int32_t lit = arg;
+        while (lit >= 0 && (nodes[lit].kind == LENDLE_N_ICAST || nodes[lit].kind == LENDLE_N_ECAST))
+          lit = nodes[lit].a;
+        if (direct && sig->variadic && !sig->system && sig->format == LENDLE_FMT_NONE &&
+            !type_ann(F, nodes[arg].type).pointee_const &&
+            !(lit >= 0 && nodes[lit].kind == LENDLE_N_STRING))
+          pa.pointee_const = false;
         // an owner in the `...` of a function that isn't known to only
         // lend it (libc, a printf- or scanf-style format): it may take it
         // (va_arg into an owner), and nothing says so (fail closed, h67).
@@ -6266,6 +6306,19 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
     v.k = V_SCALAR;
     break;
   default:
+    if (n->flags2 & LENDLE_F2_VAARG) {
+      // va_arg(ap, T *): a borrow for this call only; a struct by value:
+      // its borrows are, and its owners are this function's (h75)
+      struct ann ta = type_ann(F, n->type);
+      if (ta.is_ptr && !ta.fn_ptr && !ann_own(&ta)) {
+        // (its kind stays unknown: va_arg into an owner is untracked, h67)
+        v.outer = iset_one(A, mk_va_loan(F, e));
+      } else if (!ta.is_ptr && ta.rec >= 0) {
+        v.k = V_SCALAR;
+        v.own_struct = struct_owns(F, &ta);
+        v.inner = iset_one(A, mk_va_loan(F, e));
+      }
+    }
     break;
   }
   if ((n->flags & LENDLE_F_NPC) && !(n->flags & LENDLE_F_INT))

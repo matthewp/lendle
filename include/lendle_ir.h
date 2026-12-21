@@ -200,6 +200,8 @@ enum lendle_node_flag2 {
   // INDEX: the index isn't the constant 0 (a pointer indexed so points to
   // more than one element)
   LENDLE_F2_INDEXED = 2,
+  // OTHER: va_arg(ap, T)
+  LENDLE_F2_VAARG = 4,
 };
 
 struct lendle_node {
