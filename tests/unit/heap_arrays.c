@@ -174,7 +174,7 @@ void two_holders(void) {
   ws[0].h = &v;
   ws[1].h = &u;
   h_drop(ws[0].h);
-  free(ws);
+  free(ws); // expect-error: 'ws[].h->s' is moved out of a borrowed struct and not replaced before 'ws' changes
   free(v.s); // expect-error: use of moved value 'v.s'
 } // (u.s leaks too: a drop through one of two moves each)
 struct lifetimes(a) view {

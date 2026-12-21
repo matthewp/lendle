@@ -3177,27 +3177,41 @@ lifetimes(r) static void set_own_aliases(struct LT(fa, r) *F, struct LT(state, r
   set_own(F, S, t, bits, where);
 }
 
+// The last pointer on owned place OP's path that doesn't own what it
+// points to (o->h in o->h->s, with o owned and h a borrow; v in
+// v->items[i].name), or -1: what OP is borrowed through.
+lifetimes(r) static int32_t borrow_base(const struct LT(fa, r) *F, int32_t op) {
+  for (int32_t q = op; F->places[q].depth > 0; q = F->places[q].parent) {
+    if (F->places[q].pk != PK_DEREF)
+      continue;
+    int32_t b = F->places[q].parent;
+    struct ann a = place_ann(F, b);
+    if (a.is_ptr && !ann_own(&a))
+      return b;
+  }
+  return -1;
+}
+
 // Owned place OP (moved out or freed) was reached through a pointer that
-// doesn't own what it points to, and isn't carried over to an exact
-// alias's target: the obligation to put it back is on its root variable.
+// doesn't own what it points to (anywhere on its path: behind an owner
+// too, h72), and isn't carried over to an exact alias's target: the
+// obligation to put it back is on that pointer (borrow_base), and goes
+// with whatever holds it (check_moved_through).
 lifetimes(r) static bool moved_through(struct LT(fa, r) *F, const struct LT(state, r) *S,
                                        int32_t op) {
-  if (!p_has_deref(F, op))
-    return false;
-  uint32_t k = 0;
-  while (p_proj(F, op, k) != PK_DEREF)
-    k++;
-  struct ann a = place_ann(F, p_prefix(F, op, k));
-  if (!a.is_ptr || ann_own(&a))
+  if (!p_has_deref(F, op) || borrow_base(F, op) < 0)
     return false;
   // (through a variable, a field or an element with an exact alias, it
   // was carried over to the target: the target's own rules apply)
   return alias_one(aliases(F, S, op)) < 0;
 }
 
-// The value of variable v (or of pointer place v, a field or an element)
-// is lost (reassigned, or its scope ends): fields moved out or freed
-// through it must have been put back.
+// The value of variable v (or of place v: a pointer field or element,
+// or an owner holding the borrow) is lost (reassigned, freed, moved or
+// returned, or its scope ends): fields moved out or freed through a
+// borrow it holds must have been put back. (Freeing an owner further
+// down, past the borrow, is fine: free(v->items) after freeing the
+// names leaves v->items to be put back, not the names.)
 lifetimes(r) static void check_moved_through(struct LT(fa, r) *F, const struct LT(state, r) *S,
                                              int32_t v, lendle_loc loc) {
   if (!F->reporting)
@@ -3206,6 +3220,9 @@ lifetimes(r) static void check_moved_through(struct LT(fa, r) *F, const struct L
     struct ownent o = S->owned.v[i];
     int32_t op = ord_place(F, o.ord);
     if (!is_prefix(F, v, op) || op == v || !(o.bits & (MOVED | FREED)) || !moved_through(F, S, op))
+      continue;
+    int32_t b = borrow_base(F, op);
+    if (b < 0 || !is_prefix(F, v, b))
       continue;
     if (err(F, loc, LENDLE_D_MovedOutOfBorrowLocal, 2, place_name(F, op), place_name(F, v)))
       note(F, o.where, (o.bits & FREED) ? LENDLE_N_FreedHere : LENDLE_N_MovedHere, 0, NULL);
@@ -3222,12 +3239,19 @@ lifetimes(r) static void do_move(struct LT(fa, r) *F, struct LT(state, r) *S,
   access(F, S, p, freeing ? A_FREE : A_MOVE, loc, -1);
   struct owninfo o = lookup_own(F, S, p);
   check_fields(F, S, p, freeing, loc);
+  // an owner freed, moved or returned takes the borrows it holds with it:
+  // what was moved out through them must be back (h72)
+  check_moved_through(F, S, p, loc);
+  if (canon(F, S, p) != p)
+    check_moved_through(F, S, canon(F, S, p), loc);
   uint8_t nb = freeing ? FREED : MOVED;
   if (o.bits == NUL)
     nb = NUL;
   erase_sub(F, S, p);
-  if (p_depth(F, p) == 0)
+  if (p_depth(F, p) == 0) {
     mem_forget(S, p_root(F, p));
+    vm_erase(&S->same, p); // (what it was moved from is about its old value)
+  }
   set_own(F, S, p, nb, loc);
   set_own_aliases(F, S, p, nb, loc);
 }
@@ -4148,6 +4172,14 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
       vm_erase(&S->same, root);
       if (v->has_place && !v->derived && v->arm_a < 0 && v->ann.is_ptr && ann_own(&v->ann) &&
           p_root(F, v->place) != root)
+        vm_set(F->A, &S->same, root, iset_one(F->A, v->place));
+    } else if (ann_own(a) && !a->is_array) {
+      // n = l->head moved the owner into n: until either changes, a test
+      // of n is a test of what l->head held, so on the null side there was
+      // nothing to move and l->head is still NULL (f23: take, then test)
+      vm_erase(&S->same, root);
+      if (v->has_place && !v->derived && v->arm_a < 0 && ann_own(&v->ann) &&
+          p_depth(F, v->place) > 0 && p_root(F, v->place) != root)
         vm_set(F->A, &S->same, root, iset_one(F->A, v->place));
     }
   } else {
@@ -6338,6 +6370,10 @@ lifetimes(r) static void exit_checks(struct LT(fa, r) *F, struct LT(state, r) *S
     if (F->repointed[p])
       continue; // (an error where it is pointed elsewhere)
     struct ann a = var_ann(F, p);
+    // a struct passed by value goes away here, and the borrows it holds
+    // with it, as a local's at its scope end (h72)
+    if (!a.is_ptr && !a.is_array && a.rec >= 0)
+      check_moved_through(F, S, p, loc);
     const struct effect *ef = &F->self->eff[i];
     if (a.when == LENDLE_WHEN_ALWAYS || !F->self->status) {
       check_post(F, S, p, &a, ef, OK_SIDE, loc, NULL);
@@ -6422,6 +6458,13 @@ lifetimes(r) static void refine_null(struct LT(fa, r) *F, struct LT(state, r) *S
   struct ann a = place_ann(F, p);
   if (ann_own(&a)) {
     refine_own(F, S, p, isNull);
+    // n = l->head; if (!n): l->head held NULL, so nothing was moved out
+    const struct iset *t = p_depth(F, p) == 0 ? vm_get(&S->same, p) : NULL;
+    // (an element of many: as a store into it, see set_own1)
+    if (isNull && iset_size(t) == 1 && (lookup_own(F, S, t->v[0]).bits & MOVED)) {
+      erase_sub(F, S, t->v[0]);
+      set_own(F, S, t->v[0], NUL, 0);
+    }
   } else if (ann_borrow(&a) && p_depth(F, p) == 0) {
     // a borrow holding an owned pointer's value (cur = p; if (!cur) ...)
     const struct iset *t = vm_get(&S->same, p);
