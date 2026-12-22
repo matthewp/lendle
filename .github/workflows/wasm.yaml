@@ -1,0 +1,101 @@
+name: Wasm
+
+# Builds lendle as a WebAssembly (WASI) program, lendle-wasm32-wasi.tar.gz,
+# smoke-tests it under wasmtime and Node and runs the test suite under
+# wasmtime. The release workflow runs this as one of its jobs; running it
+# by hand builds and tests without releasing.
+#
+# The Clang/LLVM libraries for wasm32-wasip1 take most of an hour to build
+# (tools/wasm/build-llvm.sh), so they are cached, keyed on the LLVM version
+# and the build script and patch.
+on:
+  workflow_dispatch:
+  workflow_call:
+
+env:
+  LLVM_VERSION: 20.1.8
+  WASMTIME_VERSION: 40.0.0
+  BINARYEN_VERSION: version_133
+
+jobs:
+  wasm:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then v=${GITHUB_REF_NAME#v}; else v=dev-${GITHUB_SHA::7}; fi
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+
+      - name: Install tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y ninja-build ccache musl-dev
+          curl -fsSL --retry 3 "https://github.com/bytecodealliance/wasmtime/releases/download/v$WASMTIME_VERSION/wasmtime-v$WASMTIME_VERSION-x86_64-linux.tar.xz" | tar -xJ -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/wasmtime-v$WASMTIME_VERSION-x86_64-linux" >> "$GITHUB_PATH"
+          curl -fsSL --retry 3 "https://github.com/WebAssembly/binaryen/releases/download/$BINARYEN_VERSION/binaryen-$BINARYEN_VERSION-x86_64-linux.tar.gz" | tar -xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/binaryen-$BINARYEN_VERSION/bin" >> "$GITHUB_PATH"
+          echo "WASI_SDK=$(tools/wasm/get-wasi-sdk.sh)" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Restore the LLVM libraries
+        id: llvm
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/llvm-wasm
+          key: wasm-llvm-${{ env.LLVM_VERSION }}-wasi-sdk-33-${{ hashFiles('tools/wasm/build-llvm.sh', 'tools/wasm/llvm-*.patch') }}
+
+      - name: Restore ccache
+        if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: wasm-ccache-${{ github.run_id }}
+          restore-keys: wasm-ccache-
+
+      - name: Build the LLVM libraries
+        if: steps.llvm.outputs.cache-hit != 'true'
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+          CCACHE_MAXSIZE: 3G
+          WORK: ${{ runner.temp }}/llvm-work
+        run: |
+          tools/wasm/build-llvm.sh "$WASI_SDK" "$RUNNER_TEMP/llvm-wasm"
+          ccache -s
+
+      - name: Save ccache
+        if: always() && steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: wasm-ccache-${{ github.run_id }}
+
+      - name: Save the LLVM libraries
+        if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/llvm-wasm
+          key: ${{ steps.llvm.outputs.cache-primary-key }}
+
+      - name: Build
+        run: tools/wasm/dist.sh "$WASI_SDK" "$RUNNER_TEMP/llvm-wasm" /usr/include/x86_64-linux-musl "$VERSION"
+
+      - name: Smoke test
+        run: |
+          mkdir unpacked
+          tar -C unpacked -xzf dist/lendle-wasm32-wasi.tar.gz
+          tools/wasm/smoke.sh unpacked/lendle-wasm32-wasi
+
+      - name: Test suite under wasmtime
+        run: |
+          mkdir -p build
+          ln -sf ../unpacked/lendle-wasm32-wasi/lendle-wasm build/lendle
+          CLANG=clang TEST_MEM_MB=1000000 python3 tests/run_tests.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lendle-wasm32-wasi
+          path: dist/lendle-wasm32-wasi.tar.gz

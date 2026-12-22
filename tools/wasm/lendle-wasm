@@ -1,0 +1,74 @@
+#!/bin/sh
+# Run lendle.wasm (next to this script) with wasmtime, or with Node (22 or
+# later) if there is no wasmtime or LENDLE_WASM_RUNTIME=node. Arguments are
+# lendle's:
+#
+#   lendle-wasm file.c -- -Iinclude
+#
+# lendle sees the current directory (under its real path, so relative and
+# absolute paths both work) and nothing else: list more directories in
+# LENDLE_WASM_DIRS, separated by colons, e.g. LENDLE_WASM_DIRS=../common.
+# The C library and Clang headers are inside lendle.wasm.
+set -eu
+
+self=$0
+while [ -L "$self" ]; do
+  l=$(readlink "$self")
+  case $l in /*) self=$l ;; *) self=$(dirname "$self")/$l ;; esac
+done
+here=$(cd "$(dirname "$self")" && pwd)
+
+runtime=${LENDLE_WASM_RUNTIME:-}
+if [ -z "$runtime" ]; then
+  if command -v wasmtime > /dev/null 2>&1; then runtime=wasmtime; else runtime=node; fi
+fi
+if [ "$runtime" = node ]; then
+  exec node "$here/lendle-wasm.mjs" "$@"
+fi
+
+# Compile lendle.wasm to machine code once and keep it (lendle.cwasm next
+# to it, or in ~/.cache/lendle if that directory isn't writable): starting
+# from it takes a tenth of a second, where wasmtime's own cache takes
+# seconds. It is rebuilt when lendle.wasm or wasmtime changes.
+# LENDLE_WASM_CACHE=0 runs lendle.wasm directly instead.
+#
+# Clang recurses deeply on nested code: wasm gets 8 MB of native stack,
+# as a native lendle has (wasmtime's default is 512 KB).
+wasm=$here/lendle.wasm
+flags="-W max-wasm-stack=8388608"
+if [ "${LENDLE_WASM_CACHE:-1}" != 0 ]; then
+  if [ -w "$here" ]; then cdir=$here; else cdir=${XDG_CACHE_HOME:-$HOME/.cache}/lendle; fi
+  cwasm=$cdir/lendle.cwasm
+  ver="$(wasmtime --version) $flags"
+  if [ ! -f "$cwasm" ] || [ "$wasm" -nt "$cwasm" ] || [ "$(cat "$cwasm.version" 2>/dev/null)" != "$ver" ]; then
+    rm -f "$cwasm.version"
+    echo "lendle-wasm: compiling lendle.wasm for this machine (once; it takes a minute)" >&2
+    # shellcheck disable=SC2086
+    if mkdir -p "$cdir" && wasmtime compile $flags "$wasm" -o "$cwasm.tmp.$$" &&
+       mv "$cwasm.tmp.$$" "$cwasm"; then
+      echo "$ver" > "$cwasm.version"
+    else
+      rm -f "$cwasm.tmp.$$"
+    fi
+  fi
+  if [ "$(cat "$cwasm.version" 2>/dev/null)" = "$ver" ]; then
+    wasm=$cwasm
+    flags="$flags --allow-precompiled"
+  fi
+fi
+
+cwd=$(pwd)
+set -- "$wasm" "$@"
+if [ -n "${LENDLE_WASM_DIRS:-}" ]; then
+  old=$IFS
+  IFS=:
+  for d in $LENDLE_WASM_DIRS; do
+    [ -n "$d" ] || continue
+    d=$(cd "$d" && pwd) || exit 2
+    set -- --dir "$d::$d" "$@"
+  done
+  IFS=$old
+fi
+# shellcheck disable=SC2086
+exec wasmtime run $flags ${LENDLE_WASMTIME_FLAGS:-} \
+  --env "PWD=$cwd" --dir "$cwd::$cwd" "$@"

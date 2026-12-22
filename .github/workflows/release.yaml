@@ -1,7 +1,8 @@
 name: Release
 
 # Pushing a version tag (v0.1.0, v0.2.0-rc.1, ...) builds lendle for each
-# platform and publishes a GitHub Release with the archives and SHA256SUMS.
+# platform (and as WebAssembly: .github/workflows/wasm.yaml) and publishes
+# a GitHub Release with the archives and SHA256SUMS.
 # Tags with a hyphen are marked as pre-releases. Running the workflow by
 # hand builds and tests everything without releasing.
 on:
@@ -114,9 +115,41 @@ jobs:
           name: lendle-freebsd-amd64
           path: dist/lendle-freebsd-amd64.tar.gz
 
+  wasm:
+    uses: ./.github/workflows/wasm.yaml
+
+  # The wasm build against the native Linux one: the same output, byte for
+  # byte, on every test file, and how long each takes.
+  wasm-compare:
+    needs: [build, wasm]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: lendle-linux-amd64
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: lendle-wasm32-wasi
+
+      - name: Unpack
+        run: |
+          curl -fsSL --retry 3 "https://github.com/bytecodealliance/wasmtime/releases/download/v40.0.0/wasmtime-v40.0.0-x86_64-linux.tar.xz" | tar -xJ -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/wasmtime-v40.0.0-x86_64-linux" >> "$GITHUB_PATH"
+          mkdir unpacked
+          for a in lendle-linux-amd64 lendle-wasm32-wasi; do tar -C unpacked -xzf $a.tar.gz; done
+
+      - name: Compare
+        run: |
+          unpacked/lendle-wasm32-wasi/lendle-wasm --version
+          python3 tools/matrix.py --out build/matrix
+          python3 tools/wasm/difftest.py -j 1 unpacked/lendle-linux-amd64/bin/lendle unpacked/lendle-wasm32-wasi/lendle-wasm
+
   release:
     if: github.ref_type == 'tag'
-    needs: [build, build-freebsd]
+    needs: [build, build-freebsd, wasm, wasm-compare]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

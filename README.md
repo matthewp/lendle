@@ -67,8 +67,8 @@ checker core (see "How it works") instead of checking.
 ### Release builds
 
 Pushing a version tag builds lendle for Linux (x86_64, arm64), macOS
-(arm64) and FreeBSD (x86_64) and publishes a GitHub Release
-(`.github/workflows/release.yaml`):
+(arm64) and FreeBSD (x86_64), and as WebAssembly (below), and publishes a
+GitHub Release (`.github/workflows/release.yaml`):
 
 ```sh
 git tag v0.1.0 && git push origin v0.1.0    # a tag with a hyphen is a pre-release
@@ -93,6 +93,57 @@ needs, `tools/dist.sh /opt/llvm 0.1.0 lendle-linux-amd64` builds
 zstd development files), and `tools/smoke.sh dist/lendle-linux-amd64`
 checks it. Running the workflow by hand (Actions, "Run workflow") builds
 and tests every platform without releasing.
+
+### WebAssembly build
+
+`lendle-wasm32-wasi.tar.gz` is lendle as a WASI program (wasm32-wasip1): one
+`lendle.wasm` that runs anywhere [wasmtime](https://wasmtime.dev) or
+Node 22 or newer does. Unpack it and run the wrapper, which uses wasmtime
+if it's on your `PATH` and Node otherwise:
+
+```sh
+lendle-wasm32-wasi/lendle-wasm file.c -- -Iinclude
+LENDLE_WASM_RUNTIME=node lendle-wasm32-wasi/lendle-wasm file.c -- -Iinclude
+
+# or without the wrapper
+wasmtime run --dir . lendle-wasm32-wasi/lendle.wasm file.c -- -Iinclude
+```
+
+It gives the same diagnostics as the native builds and needs no C headers
+installed: `lendle.wasm` carries musl's C library headers and Clang's own,
+and checks code as x86_64 Linux code would be compiled (as with
+`--target=x86_64-linux-musl`; a `--target` or `--sysroot` among the flags
+changes that). Under strict `-std=c23`, which lendle uses, those
+headers declare what C23 adds (`strdup`, `strndup`, `memccpy`, `gmtime_r`,
+`localtime_r`, `timegm`), as glibc's do.
+
+A wasm program sees only the directories it is given. `lendle-wasm` gives
+it the current directory, under its real path, so relative and absolute
+paths both work; list any others (for `-I` paths outside it) in
+`LENDLE_WASM_DIRS`, separated by colons. With plain `wasmtime --dir .`,
+paths are relative to `.`, diagnostics name files as `/file.c`, and every
+run takes a few seconds to start (wasmtime's own cache is slow to load).
+
+The first time it runs, `lendle-wasm` has wasmtime compile `lendle.wasm`
+to machine code (a minute or so, and about 1 GB of memory) and keeps the
+result next to it as `lendle.cwasm` (or in `~/.cache/lendle`); after that
+it starts in a tenth of a second and checks small files as fast as the
+native build, big ones up to about twice as slowly. Under Node there is no
+such cache: every run pays a second or more to start. Extra wasmtime flags
+go in `LENDLE_WASMTIME_FLAGS`.
+
+Building it: Clang and LLVM can't be built for a WASI host without a patch
+yet (llvm/llvm-project#92677); `tools/wasm/llvm-20.1.8-wasi.patch` is that
+change for LLVM 20.1.8. `tools/wasm/build-llvm.sh WASI_SDK DEST` cross-builds
+the Clang libraries lendle links with wasi-sdk 33
+(`tools/wasm/get-wasi-sdk.sh`), without threads; it takes most of an hour on
+four cores, so CI caches the result. `tools/wasm/dist.sh WASI_SDK DEST
+/usr/include/x86_64-linux-musl VERSION` (musl's headers from Debian's or
+Ubuntu's `musl-dev`) builds `dist/lendle-wasm32-wasi.tar.gz`, running
+`wasm-opt` if it's on the `PATH`, and `tools/wasm/smoke.sh` checks it. The
+`wasm` job of the release workflow (`.github/workflows/wasm.yaml`) does all
+of this, runs the test suite under wasmtime, and compares its output with the
+native Linux build's on every test file (`tools/wasm/difftest.py`).
 
 ## The annotations
 
@@ -2137,6 +2188,7 @@ tools/matrix.py         the primitive x context matrix generator (make matrix)
 docs/core.md            the contract and the primitives the core is built from
 demos/<name>/           the demo programs and their run fixtures
 site/                   the project page, a cgull program (site/README.md)
+tools/wasm/             the WebAssembly build (README: WebAssembly build)
 ```
 
 ## License

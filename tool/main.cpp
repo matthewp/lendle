@@ -18,6 +18,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifdef __wasi__
+#include <unistd.h>
+#endif
 
 using namespace clang;
 
@@ -63,6 +66,10 @@ static void usage() {
 // them next to itself, in <prefix>/lib/clang/<major>, which is where clang
 // looks by default; a build tree uses the LLVM it was built against.
 static std::string resourceDir(const char *argv0) {
+#ifdef __wasi__
+  (void)argv0;
+  return "/lendle/clang";
+#endif
   std::string exe = llvm::sys::fs::getMainExecutable(argv0, (void *)&usage);
   if (!exe.empty()) {
     llvm::SmallString<256> dir(llvm::sys::path::parent_path(
@@ -104,7 +111,35 @@ static std::string macSDK(const std::vector<std::string> &flags) {
 #endif
 }
 
+#ifdef __wasi__
+// The WebAssembly build carries its system headers inside it (tools/wasm/
+// embed.py): Clang's own headers under /lendle/clang/include and musl's C
+// library headers as a sysroot under /lendle/sysroot. They are mapped into
+// the tool's virtual file system, so the wasm needs no header files on
+// disk, and code is checked as x86_64 Linux code. A later --target,
+// --sysroot or -resource-dir in the flags overrides these.
+extern "C" {
+struct lendle_vfile {
+  const char *path;
+  unsigned offset, size;
+};
+extern const struct lendle_vfile lendle_vfiles[];
+extern const unsigned lendle_nvfiles;
+extern const unsigned char lendle_vblob[];
+}
+static const char *wasiArgs[] = {"--target=x86_64-unknown-linux-musl",
+                                 "--sysroot=/lendle/sysroot"};
+#endif
+
 int main(int argc, char **argv) {
+#ifdef __wasi__
+  // A WASI program starts in "/". The wrappers preopen the directory they
+  // were run from under its own path and pass it as PWD, so relative and
+  // absolute paths both mean what they mean outside.
+  if (const char *pwd = getenv("PWD"))
+    if (*pwd == '/' && chdir(pwd) != 0)
+      llvm::errs() << "lendle: can't enter " << pwd << " (not preopened?)\n";
+#endif
   std::vector<std::string> files, flags;
   lendle::Options opts;
   bool afterDashes = false;
@@ -121,7 +156,11 @@ int main(int argc, char **argv) {
       opts.profile = true;
     } else if (!strcmp(argv[i], "--version")) {
       llvm::outs() << "lendle " << LENDLE_VERSION << " (LLVM "
-                   << LENDLE_LLVM_VERSION << ")\n";
+                   << LENDLE_LLVM_VERSION
+#ifdef __wasi__
+                   << ", wasm32-wasi"
+#endif
+                   << ")\n";
       return 0;
     } else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
       usage();
@@ -145,6 +184,9 @@ int main(int argc, char **argv) {
                                    // limit of 20 would hide the rest (a later
                                    // -ferror-limit=N in the flags still wins)
                                    "-ferror-limit=0"};
+#ifdef __wasi__
+  args.insert(args.end(), std::begin(wasiArgs), std::end(wasiArgs));
+#endif
   std::string res = resourceDir(argv[0]);
   if (!res.empty())
     args.push_back("-resource-dir=" + res);
@@ -156,6 +198,12 @@ int main(int argc, char **argv) {
   args.insert(args.end(), flags.begin(), flags.end());
   tooling::FixedCompilationDatabase DB(".", args);
   tooling::ClangTool Tool(DB, files);
+#ifdef __wasi__
+  for (unsigned i = 0; i < lendle_nvfiles; i++) {
+    const lendle_vfile &f = lendle_vfiles[i];
+    Tool.mapVirtualFile(f.path, llvm::StringRef((const char *)lendle_vblob + f.offset, f.size));
+  }
+#endif
   Factory F;
   F.opts = opts;
   return Tool.run(&F);
