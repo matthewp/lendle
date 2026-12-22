@@ -30,7 +30,7 @@ jobs:
             os: ubuntu-22.04-arm
             llvm: LLVM-20.1.8-Linux-ARM64
           - name: lendle-macos-arm64
-            os: macos-latest
+            os: macos-26
             llvm: LLVM-20.1.8-macOS-ARM64
     runs-on: ${{ matrix.os }}
     steps:
