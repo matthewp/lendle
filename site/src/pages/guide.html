@@ -87,12 +87,26 @@ finds them from where it is) and <code>include/lendle.h</code>.</p>
 <pre class=terminal>
 $ tar xzf lendle-linux-amd64.tar.gz
 $ lendle-linux-amd64/bin/lendle --version
-lendle 0.1.0 (LLVM 20.1.8)
+lendle 0.1.2 (LLVM 20.1.8)
 </pre>
 <p>The Linux binaries need glibc&nbsp;2.35 or newer and nothing else; the
 macOS one needs macOS&nbsp;14 and the command line tools, for the system
 headers; on FreeBSD, <code>pkg install llvm20</code> first. Check a
 download against <code>SHA256SUMS</code> on the same page.</p>
+<p><b>WebAssembly.</b> If there&rsquo;s no build for your system, or
+you want one file that runs anywhere, download
+<code>lendle-wasm32-wasi.tar.gz</code>. It needs
+<a href="https://wasmtime.dev">wasmtime</a>, or Node&nbsp;22 or newer,
+and nothing else: the C library headers are built in.</p>
+<pre class=terminal>
+$ tar xzf lendle-wasm32-wasi.tar.gz
+$ lendle-wasm32-wasi/lendle-wasm hello.c -- -Iinclude
+</pre>
+<p>The first run takes about a minute while wasmtime compiles it for your
+machine; after that it starts in a tenth of a second. It sees the
+directory you run it from; list any other include directories in
+<code>LENDLE_WASM_DIRS</code>, separated by colons. It checks your code as
+x86_64 Linux code, using musl&rsquo;s headers.</p>
 <p>To build from source instead, get it from
 <a href="https://github.com/matthewp/lendle">github.com/matthewp/lendle</a>.
 <code>lendle</code> builds against an official LLVM/Clang&nbsp;20 release (headers and

@@ -1,11 +1,24 @@
 <h2>RELEASES</h2>
 <p>What changed in each version of Lendle, newest first. Every release is
 also on <a href="https://github.com/matthewp/lendle/releases">GitHub</a>,
-with binaries for Linux, macOS and FreeBSD and a <code>SHA256SUMS</code>
+with binaries for Linux, macOS and FreeBSD, a WebAssembly build, and a <code>SHA256SUMS</code>
 file to check them against. To upgrade, download the new archive and
 replace the old one, <code>lib/</code> included. Annotations may still
 change between versions while Lendle is young; when one does, the notes
 here say how to update your code.</p>
+
+<h2>0.1.2</h2>
+<p><b>December 22, 2026.</b> Lendle now comes as WebAssembly too.
+<a href="https://github.com/matthewp/lendle/releases/tag/v0.1.2">Download
+it from GitHub</a>.</p>
+<ul>
+<li><b>A WebAssembly build.</b> <code>lendle-wasm32-wasi.tar.gz</code>
+runs anywhere wasmtime or Node&nbsp;22 does, including systems with no
+native build, and needs no C headers installed: they are built in. It
+gives the same diagnostics as the native builds. See
+<a href="/guide#installing">Installing</a>.</li>
+</ul>
+<p>Checking itself is unchanged from 0.1.1.</p>
 
 <h2>0.1.1</h2>
 <p><b>December 22, 2026.</b> Raw pointers are checked in more places, and
