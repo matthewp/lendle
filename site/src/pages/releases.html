@@ -1,0 +1,52 @@
+<h2>RELEASES</h2>
+<p>What changed in each version of Lendle, newest first. Every release is
+also on <a href="https://github.com/matthewp/lendle/releases">GitHub</a>,
+with binaries for Linux, macOS and FreeBSD and a <code>SHA256SUMS</code>
+file to check them against. To upgrade, download the new archive and
+replace the old one, <code>lib/</code> included. Annotations may still
+change between versions while Lendle is young; when one does, the notes
+here say how to update your code.</p>
+
+<h2>0.1.0</h2>
+<p><b>December 21, 2026.</b> The first release.
+<a href="https://github.com/matthewp/lendle/releases/tag/v0.1.0">Download
+it from GitHub</a>.</p>
+<p><code>lendle</code> checks C for use after free, double frees, leaks,
+dangling pointers, and memory changed or freed while another pointer
+still uses it. It runs before the compiler, in a Makefile or a CI job,
+and prints Clang-style errors. The annotations live in one header,
+<code>lendle.h</code>, and vanish in a normal build.</p>
+<ul>
+<li><b>Owners and borrows.</b> <code>own</code> pointers must be freed or
+handed on; <code>ref</code> and <code>mut</code> borrows are shared or
+exclusive, and end at their last use. See
+<a href="/guide#ownership">Ownership</a> and
+<a href="/guide#borrowing">Borrowing</a>.</li>
+<li><b>Lifetimes.</b> Ties between a function&rsquo;s parameters and its
+result, and named lifetimes on functions and structs. See
+<a href="/guide#lifetimes">Lifetimes</a>.</li>
+<li><b>Init functions, destructors and out-parameters.</b>
+<code>uninit</code>, <code>drop</code> and <code>clear</code>. See
+<a href="/guide#init-functions">Init functions</a>.</li>
+<li><b>Success and failure.</b> <code>ok_if</code>,
+<code>ok_unless</code>, <code>on_ok</code> and <code>on_err</code>, for
+functions that hand back ownership only when they succeed. See
+<a href="/guide#success-and-failure">Success and failure</a>.</li>
+<li><b>Allocators and arenas.</b> Your own allocators, and memory that is
+freed all at once with its region. See
+<a href="/guide#allocators">Allocators</a> and
+<a href="/guide#arenas">Arenas</a>.</li>
+<li><b>Raw pointers and <code>unsafe</code>.</b> <code>raw</code> for
+pointers such as a doubly linked list&rsquo;s back links, and
+<code>unsafe</code> for a file, a function, a block or one statement.
+See <a href="/guide#raw-pointers">Raw pointers</a>.</li>
+<li><b>Fails closed.</b> Code <code>lendle</code> can&rsquo;t follow is an
+error, not a quiet pass. See
+<a href="/guide#untracked-errors">Untracked errors</a>.</li>
+</ul>
+<p>Binaries: <code>lendle-linux-amd64</code> and
+<code>lendle-linux-arm64</code> (glibc&nbsp;2.35 or newer),
+<code>lendle-macos-arm64</code> (macOS&nbsp;14 or newer) and
+<code>lendle-freebsd-amd64</code> (needs <code>pkg install llvm20</code>).
+Built with LLVM&nbsp;20.1.8. Known limits are listed in
+<a href="/guide#limitations">the guide</a>.</p>

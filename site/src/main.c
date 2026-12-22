@@ -1,5 +1,6 @@
-// The Lendle site, served by cgull. Three pages: the project page at /,
-// the guide at /guide and the manual page at /lendle.1. Their text is
+// The Lendle site, served by cgull. Four pages: the project page at /,
+// the guide at /guide, the manual page at /lendle.1 and the release notes
+// at /releases. Their text is
 // HTML in pages/, built in with C23's #embed; this file wraps it in the
 // layout.
 
@@ -16,12 +17,17 @@ static const char text_guide[] = {
 static const char text_man[] = {
 #embed "pages/lendle.1.html"
 	, 0};
+static const char text_releases[] = {
+#embed "pages/releases.html"
+	, 0};
 
 // Bump when public/site.css changes, so browsers fetch the new one.
-#define STYLE_VERSION "2"
+#define STYLE_VERSION "3"
 
-// What the running head and foot say about the version: the latest release.
-#define EDITION "Lendle 0.1.0"
+// The latest release, as the running head and foot show it; both link to
+// the release notes.
+#define VERSION "0.1.0"
+#define EDITION "<a href=/releases>Lendle " VERSION "</a>"
 #define DATE "December 2026"
 
 #define DESCRIPTION                                                          \
@@ -30,7 +36,7 @@ static const char text_man[] = {
 	"annotations that vanish in a normal build."
 
 // head: the man-page running head, left, middle and right. current: which
-// page this is in the nav ("home", "guide", "man", or "").
+// page this is in the nav ("home", "guide", "man", "releases", or "").
 static void page_start(cg_res *res, const char *current, const char *title,
                        const char *description, const char *head_l, const char *head_m,
                        const char *head_r) {
@@ -54,12 +60,14 @@ static void page_start(cg_res *res, const char *current, const char *title,
 	          "<a href=/guide%s>guide</a>"
 	          "<a href=/lendle.1%s>lendle(1)</a>"
 	          "<a href=/#status>status</a>"
+	          "<a href=/releases%s>releases</a>"
 	          "</nav>\n"
 	          "<main id=main>\n",
 	          cg_esc(title), cg_esc(description), head_l, head_m, head_r,
 	          strcmp(current, "home") == 0 ? " aria-current=page" : "",
 	          strcmp(current, "guide") == 0 ? " aria-current=page" : "",
-	          strcmp(current, "man") == 0 ? " aria-current=page" : "");
+	          strcmp(current, "man") == 0 ? " aria-current=page" : "",
+	          strcmp(current, "releases") == 0 ? " aria-current=page" : "");
 }
 
 static void page_end(cg_res *res, const char *foot_r) {
@@ -75,7 +83,8 @@ static void page_end(cg_res *res, const char *foot_r) {
 
 static void home(cg_req *req, cg_res *res) {
 	page_start(res, "home", "Lendle: a borrow checker for C", DESCRIPTION, "LENDLE",
-	           "Borrow checking for C", "VERSION 0.1.0");
+	           "Borrow checking for C",
+	           "<a href=/releases>VERSION " VERSION "</a>");
 	render_text(res, text_home);
 	page_end(res, "LENDLE");
 }
@@ -97,6 +106,15 @@ static void man(cg_req *req, cg_res *res) {
 	           "LENDLE(1)", "General Commands Manual", "LENDLE(1)");
 	render_text(res, text_man);
 	page_end(res, "LENDLE(1)");
+}
+
+static void releases(cg_req *req, cg_res *res) {
+	page_start(res, "releases", "Lendle release notes",
+	           "What changed in each version of Lendle, a borrow checker for C, "
+	           "with links to the downloads.",
+	           "LENDLE", "Release Notes", "RELEASES");
+	render_text(res, text_releases);
+	page_end(res, "RELEASES");
 }
 
 static void not_found(cg_req *req, cg_res *res) {
@@ -135,6 +153,7 @@ int main(void) {
 	cg_get("/", home);
 	cg_get("/guide", guide);
 	cg_get("/lendle.1", man);
+	cg_get("/releases", releases);
 	cg_get("/man", to_man);
 	cg_not_found(not_found);
 	return cg_run();
