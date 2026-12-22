@@ -96,7 +96,9 @@ int pop_back(struct list *l) {
   l->tail = p;
   l->len--;
   int v = n->value;
-  unsafe free(n); // a tail's next is NULL
+  // A tail's next is NULL, which lendle can't see: vouch for it with a
+  // block (an unsafe statement only permits raw pointers).
+  unsafe { free(n); }
   return v;
 }
 

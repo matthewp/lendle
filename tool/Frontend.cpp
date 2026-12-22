@@ -92,6 +92,14 @@ public:
       PI->unsafeFiles.insert(SM.getFileID(L));
     else {
       PI->unsafeLocs.push_back(L);
+      // inside a macro's body: the unsafe macro's own invocation there
+      SourceLocation B;
+      if (Intro.Loc.isMacroID()) {
+        SourceLocation E1 = SM.getImmediateExpansionRange(Intro.Loc).getBegin();
+        if (E1.isMacroID())
+          B = SM.getSpellingLoc(E1);
+      }
+      PI->unsafeBody.push_back(B);
       // through a project's own macro: the name written in the source is
       // the outermost macro's
       if (Intro.Loc.isMacroID()) {
@@ -215,6 +223,7 @@ static const DiagSpec kDiags[] = {
     {DiagnosticsEngine::Error, "dereferencing raw pointer '%0' needs unsafe: lendle doesn't track what it points to; write 'unsafe' before the statement, or put it in an unsafe block [raw-deref]"},
     {DiagnosticsEngine::Error, "making %1 of raw pointer '%0' needs unsafe: lendle doesn't track what it points to; write 'unsafe' before the statement, or keep it raw [raw-deref]"},
     {DiagnosticsEngine::Error, "'raw' on '%0' can't go with %1: a raw pointer has no ownership, lifetime or effect [annotation-arg]"},
+    {DiagnosticsEngine::Error, "'%0' points to %1: that needs unsafe, since a raw pointer and an owner or a borrow can't be read or stored through each other's slots; write 'unsafe' before the statement, or make the two slot types agree [raw-deref]"},
     {DiagnosticsEngine::Note, "moved here"},
     {DiagnosticsEngine::Note, "freed here"},
     {DiagnosticsEngine::Note, "borrow of '%0' created here"},
@@ -266,7 +275,9 @@ struct TUBuilder {
   std::vector<unsigned> locRaw{0};
   llvm::DenseMap<unsigned, lendle_loc> locIds;
   std::vector<unsigned char> locUnchecked;
-  std::vector<std::pair<SourceLocation, SourceLocation>> uncheckedRanges;
+  // unsafe blocks (no diagnostics inside), and unsafe statements (only
+  // what unsafe permits: raw pointers and what lendle can't follow, d05)
+  std::vector<std::pair<SourceLocation, SourceLocation>> uncheckedRanges, unsafeStmtRanges;
 
   lendle_tu tu{};
   const PragmaInfo &PI;
@@ -306,7 +317,80 @@ struct TUBuilder {
                                std::make_pair(f, SM.getFileOffset(U)));
     return it != fnNameLocs.end() && it->first == f && it->second < SM.getFileOffset(N);
   }
-  std::set<unsigned> unsafeUsed; // unsafe macros that marked a block or function
+  std::vector<char> unsafeUsed; // unsafe macros that marked a block, statement or function
+
+  // The unsafe marks by file and offset, so finding the one right before a
+  // statement is a binary search (p09: a scan of every mark per statement
+  // was quadratic). Expansion locations: (file, offset, index); macro
+  // bodies (f27): (file, offset, expansion, index).
+  bool marksIndexed = false;
+  std::vector<std::tuple<unsigned, unsigned, unsigned>> marksAt;
+  std::vector<std::tuple<unsigned, unsigned, unsigned, unsigned>> bodyMarksAt;
+  void indexMarks() {
+    if (marksIndexed)
+      return;
+    marksIndexed = true;
+    unsafeUsed.assign(PI.unsafeLocs.size(), 0);
+    for (unsigned i = 0; i < PI.unsafeLocs.size(); i++) {
+      SourceLocation U = PI.unsafeLocs[i];
+      marksAt.push_back({SM.getFileID(U).getHashValue(), SM.getFileOffset(U), i});
+      SourceLocation B = i < PI.unsafeBody.size() ? PI.unsafeBody[i] : SourceLocation();
+      if (B.isValid())
+        bodyMarksAt.push_back(
+            {SM.getFileID(B).getHashValue(), SM.getFileOffset(B), U.getRawEncoding(), i});
+    }
+    std::sort(marksAt.begin(), marksAt.end());
+    std::sort(bodyMarksAt.begin(), bodyMarksAt.end());
+  }
+  // The mark closest before offset lo in L's file, or -1.
+  int markBefore(SourceLocation L, unsigned lo) {
+    indexMarks();
+    unsigned f = SM.getFileID(L).getHashValue();
+    auto it = std::lower_bound(marksAt.begin(), marksAt.end(), std::make_tuple(f, lo, 0u));
+    if (it == marksAt.begin())
+      return -1;
+    --it;
+    return std::get<0>(*it) == f ? (int)std::get<2>(*it) : -1;
+  }
+  // The unsafe macro right before L in the text: in the file, or inside the
+  // body of the macro L was expanded from (with the mark from the same
+  // expansion, f27).
+  int unsafeRightBefore(SourceLocation L) {
+    SourceLocation X = SM.getExpansionLoc(L);
+    unsigned lo = SM.getFileOffset(X);
+    indexMarks();
+    // (the macro's own first: `unsafe M(a);` at the use is the caller's)
+    int k = L.isMacroID() && !bodyMarksAt.empty() ? unsafeInBody(L, X) : -1;
+    if (k >= 0)
+      return k;
+    int i = markBefore(X, lo);
+    if (i >= 0 && unsafeWord(PI.unsafeLocs[i]) && skipBlank(PI.unsafeLocs[i], lo) == lo)
+      return i;
+    return -1;
+  }
+  int unsafeInBody(SourceLocation L, SourceLocation X) {
+    unsigned x = X.getRawEncoding();
+    for (int depth = 0; L.isMacroID() && depth < 16; depth++) {
+      SourceLocation S = SM.getSpellingLoc(L);
+      unsigned f = SM.getFileID(S).getHashValue(), so = SM.getFileOffset(S);
+      auto it = std::lower_bound(bodyMarksAt.begin(), bodyMarksAt.end(),
+                                 std::make_tuple(f, so, 0u, 0u));
+      if (it != bodyMarksAt.begin() && std::get<0>(*(it - 1)) == f) {
+        unsigned bo = std::get<1>(*(it - 1));
+        auto jt = std::lower_bound(bodyMarksAt.begin(), bodyMarksAt.end(),
+                                   std::make_tuple(f, bo, x, 0u));
+        if (jt != bodyMarksAt.end() && std::get<0>(*jt) == f && std::get<1>(*jt) == bo &&
+            std::get<2>(*jt) == x) {
+          unsigned k = std::get<3>(*jt);
+          SourceLocation B = PI.unsafeBody[k];
+          if (unsafeWord(B) && skipBlank(B, so) == so)
+            return (int)k;
+        }
+      }
+      L = SM.getImmediateExpansionRange(L).getBegin();
+    }
+    return -1;
+  }
 
   TUBuilder(ASTContext &C, const PragmaInfo &PI) : C(C), SM(C.getSourceManager()), PI(PI) {
     // The core compares lifetimes with these, so they always exist.
@@ -359,6 +443,8 @@ struct TUBuilder {
     while (k < end) {
       if (isspace((unsigned char)at(k))) {
         k++;
+      } else if (at(k) == '\\' && k + 1 < end && (at(k + 1) == '\n' || at(k + 1) == '\r')) {
+        k += 2; // (a line continuation in a macro body)
       } else if (at(k) == '/' && k + 1 < end && at(k + 1) == '/') {
         while (k < end && at(k) != '\n')
           k++;
@@ -376,34 +462,16 @@ struct TUBuilder {
 
   // `unsafe { ... }`: the unsafe macro right before this block.
   bool unsafeBlock(SourceLocation lbrace) {
-    lbrace = SM.getExpansionLoc(lbrace);
-    unsigned lo = SM.getFileOffset(lbrace);
-    for (SourceLocation U : PI.unsafeLocs) {
-      if (SM.getFileID(U) != SM.getFileID(lbrace) || SM.getFileOffset(U) >= lo)
-        continue;
-      if (unsafeWord(U) && skipBlank(U, lo) == lo) {
-        unsafeUsed.insert(U.getRawEncoding());
-        return true;
-      }
-    }
-    return false;
+    int i = unsafeRightBefore(lbrace);
+    if (i < 0)
+      return false;
+    unsafeUsed[i] = 1;
+    return true;
   }
 
   // `unsafe stmt;`: the unsafe macro right before this statement of a
   // block (not a block itself: unsafeBlock), which it marks as one.
-  bool unsafeStmt(SourceLocation begin) {
-    begin = SM.getExpansionLoc(begin);
-    unsigned lo = SM.getFileOffset(begin);
-    for (SourceLocation U : PI.unsafeLocs) {
-      if (SM.getFileID(U) != SM.getFileID(begin) || SM.getFileOffset(U) >= lo)
-        continue;
-      if (unsafeWord(U) && skipBlank(U, lo) == lo) {
-        unsafeUsed.insert(U.getRawEncoding());
-        return true;
-      }
-    }
-    return false;
-  }
+  bool unsafeStmt(SourceLocation begin) { return unsafeBlock(begin); }
 
   // `unsafe T f(...)`: the closest unsafe macro before the function's name
   // (in any of its declarations), with nothing in between that ends a
@@ -419,12 +487,11 @@ struct TUBuilder {
       if (N.isInvalid() || PI.unsafeLocs.empty())
         continue;
       unsigned no = SM.getFileOffset(N);
-      SourceLocation best;
-      for (SourceLocation U : PI.unsafeLocs)
-        if (SM.getFileID(U) == SM.getFileID(N) && SM.getFileOffset(U) < no &&
-            (best.isInvalid() || SM.getFileOffset(U) > SM.getFileOffset(best)))
-          best = U;
-      if (best.isInvalid() || !unsafeWord(best))
+      int bi = markBefore(N, no);
+      if (bi < 0)
+        continue;
+      SourceLocation best = PI.unsafeLocs[bi];
+      if (!unsafeWord(best))
         continue;
       unsigned bo = SM.getFileOffset(best);
       const char *p = SM.getCharacterData(best);
@@ -436,7 +503,7 @@ struct TUBuilder {
         if (p[j - bo] == ';' || p[j - bo] == '{' || p[j - bo] == '}')
           clean = false;
       if (clean) {
-        unsafeUsed.insert(best.getRawEncoding());
+        unsafeUsed[bi] = 1;
         r = true;
         break;
       }
@@ -533,7 +600,8 @@ struct TUBuilder {
     std::vector<lendle_id> fs;
     if (Def)
       for (const FieldDecl *F : Def->fields())
-        fs.push_back(fieldId(F));
+        if (!F->isUnnamedBitField()) // (no initializer goes to one, h81)
+          fs.push_back(fieldId(F));
     r.fields = list(std::move(fs));
     records[id] = r;
     return id;
@@ -924,25 +992,44 @@ struct TUBuilder {
     return id;
   }
 
-  bool inUnchecked(SourceLocation L) const {
-    if (L.isInvalid())
-      return false;
-    L = SM.getExpansionLoc(L);
-    for (auto &r : uncheckedRanges) {
-      if (SM.getFileID(r.first) != SM.getFileID(L))
+  // The ranges by file, sorted and merged: (file, start, end).
+  using Spans = std::vector<std::tuple<unsigned, unsigned, unsigned>>;
+  Spans spans(const std::vector<std::pair<SourceLocation, SourceLocation>> &rs) const {
+    Spans v;
+    for (auto &r : rs)
+      if (SM.getFileID(r.first) == SM.getFileID(r.second))
+        v.push_back({SM.getFileID(r.first).getHashValue(), SM.getFileOffset(r.first),
+                     SM.getFileOffset(r.second)});
+    std::sort(v.begin(), v.end());
+    Spans m;
+    for (auto &t : v) {
+      if (!m.empty() && std::get<0>(m.back()) == std::get<0>(t) &&
+          std::get<1>(t) <= std::get<2>(m.back())) {
+        std::get<2>(m.back()) = std::max(std::get<2>(m.back()), std::get<2>(t));
         continue;
-      unsigned o = SM.getFileOffset(L);
-      if (o >= SM.getFileOffset(r.first) && o <= SM.getFileOffset(r.second))
-        return true;
+      }
+      m.push_back(t);
     }
-    return false;
+    return m;
+  }
+  static bool inSpans(const Spans &m, unsigned f, unsigned o) {
+    auto it = std::upper_bound(m.begin(), m.end(), std::make_tuple(f, o, ~0u));
+    if (it == m.begin())
+      return false;
+    --it;
+    return std::get<0>(*it) == f && o >= std::get<1>(*it) && o <= std::get<2>(*it);
   }
 
   void finish() {
     locUnchecked.assign(locRaw.size(), 0);
-    if (!uncheckedRanges.empty())
-      for (size_t i = 1; i < locRaw.size(); i++)
-        locUnchecked[i] = inUnchecked(SourceLocation::getFromRawEncoding(locRaw[i]));
+    if (!uncheckedRanges.empty() || !unsafeStmtRanges.empty()) {
+      Spans full = spans(uncheckedRanges), part = spans(unsafeStmtRanges);
+      for (size_t i = 1; i < locRaw.size(); i++) {
+        SourceLocation L = SM.getExpansionLoc(SourceLocation::getFromRawEncoding(locRaw[i]));
+        unsigned f = SM.getFileID(L).getHashValue(), o = SM.getFileOffset(L);
+        locUnchecked[i] = inSpans(full, f, o) ? 1 : inSpans(part, f, o) ? 2 : 0;
+      }
+    }
     tu.strs = strs.data();
     tu.nstrs = strs.size();
     tu.types = types.data();
@@ -957,7 +1044,7 @@ struct TUBuilder {
     tu.ndecls = decls.size();
     tu.fns = fns.data();
     tu.nfns = fns.size();
-    tu.loc_unchecked = reinterpret_cast<const bool *>(locUnchecked.data());
+    tu.loc_unchecked = locUnchecked.data();
     tu.nlocs = locRaw.size();
     tu.fnconv.v = fnconv.data();
     tu.fnconv.n = fnconv.size();
@@ -1099,7 +1186,10 @@ private:
     case CK_ArrayToPointerDecay: return LENDLE_C_DECAY;
     case CK_NullToPointer: return LENDLE_C_NULL;
     case CK_FunctionToPointerDecay: return LENDLE_C_FUNC;
-    case CK_NoOp: return LENDLE_C_NOOP;
+    case CK_NoOp:
+    // (reading or writing an _Atomic object: the value it holds)
+    case CK_AtomicToNonAtomic:
+    case CK_NonAtomicToAtomic: return LENDLE_C_NOOP;
     case CK_LValueBitCast: return LENDLE_C_LBITCAST;
     case CK_BitCast: return LENDLE_C_BITCAST;
     case CK_PointerToIntegral: return LENDLE_C_PTRTOINT;
@@ -1131,10 +1221,19 @@ private:
     return -1;
   }
 
-  bool discarded(const Expr *CE) {
+  bool discarded(const Expr *CE, int depth = 0) {
     const Stmt *P = PM->getParentIgnoreParenImpCasts(const_cast<Expr *>(CE));
     while (P && isa<CStyleCastExpr>(P))
       P = PM->getParentIgnoreParenImpCasts(const_cast<Stmt *>(P));
+    // the left of a comma is thrown away, and so is the right of one
+    // whose value is; `!f()` keeps only whether it was null (h83)
+    if (auto *BO = dyn_cast_or_null<BinaryOperator>(P); BO && BO->getOpcode() == BO_Comma) {
+      if (T.SM.isBeforeInTranslationUnit(CE->getBeginLoc(), BO->getOperatorLoc()))
+        return true;
+      return depth < 64 && discarded(BO, depth + 1);
+    }
+    if (auto *UO = dyn_cast_or_null<UnaryOperator>(P); UO && UO->getOpcode() == UO_LNot)
+      return true;
     return !P || isa<CompoundStmt>(P) || isa<IfStmt>(P) || isa<WhileStmt>(P) ||
            isa<ForStmt>(P) || isa<DoStmt>(P) || isa<SwitchStmt>(P) ||
            isa<CaseStmt>(P) || isa<DefaultStmt>(P) || isa<LabelStmt>(P) ||
@@ -2027,6 +2126,8 @@ public:
           }
           unsigned i = 0;
           for (const FieldDecl *Fd : RD->fields()) {
+            if (Fd->isUnnamedBitField())
+              continue;
             if (i >= ILE->getNumInits())
               break;
             onConv(ILE->getInit(i++), Fd->getType());
@@ -2146,7 +2247,7 @@ public:
     std::vector<const FunctionDecl *> fns;
     vis.onCompound = [&](CompoundStmt *CS) {
       SourceLocation lb = SM.getExpansionLoc(CS->getLBracLoc());
-      if (isChecked(lb) && T.unsafeBlock(lb))
+      if (isChecked(lb) && T.unsafeBlock(CS->getLBracLoc()))
         T.uncheckedRanges.push_back({lb, SM.getExpansionLoc(CS->getRBracLoc())});
       // `unsafe x = n->prev->next;`: one statement (a declaration stays in
       // scope after it, so a raw pointer can be made a borrow for the rest
@@ -2157,7 +2258,7 @@ public:
         if (!St || isa<CompoundStmt>(St) || isa<NullStmt>(St) || depth > 64)
           return;
         if (T.unsafeStmt(St->getBeginLoc())) {
-          T.uncheckedRanges.push_back({SM.getExpansionLoc(St->getBeginLoc()),
+          T.unsafeStmtRanges.push_back({SM.getExpansionLoc(St->getBeginLoc()),
                                        SM.getExpansionRange(St->getEndLoc()).getEnd()});
           return;
         }
@@ -2260,9 +2361,12 @@ public:
     unsigned unusedId = C.getDiagnostics().getCustomDiagID(
         DiagnosticsEngine::Warning,
         "'unsafe' here applies to nothing: put it right before a block, a statement or a function");
-    for (SourceLocation U : PI->unsafeLocs)
-      if (isChecked(U) && !T.unsafeUsed.count(U.getRawEncoding()))
+    T.indexMarks();
+    for (unsigned i = 0; i < PI->unsafeLocs.size(); i++) {
+      SourceLocation U = PI->unsafeLocs[i];
+      if (isChecked(U) && !T.unsafeUsed[i])
         C.getDiagnostics().Report(U, unusedId);
+    }
     double lowerTime = since(t0);
 
     if (opts.dumpIR) {

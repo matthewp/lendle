@@ -109,6 +109,11 @@ struct ownent {
   lendle_loc where; // last move / free
   uint8_t bits;
   uint8_t ver, okb, errb;
+  // moved out or freed through an exact alias, spelled as this place
+  // (`e = *slot` with slot == &t->head: *slot), whose pointer hasn't
+  // changed since; a store through that spelling puts it back (f29).
+  // -1 if not, or not on every path
+  int32_t via;
 };
 
 struct lifetimes(r) ownvec {
@@ -230,6 +235,11 @@ struct lifetimes(r) fa {
 
   struct LT(absval, r) *mut(r) vals; // by node
   uint8_t *mut(r) has_val;
+  // by node: its value is a raw pointer however it is computed
+  // (raw_source: through casts, arithmetic, an integer), so it carries no
+  // loan and names no place to alias (h80, k12, b16); NULL if none is
+  uint8_t *mut(r) rawn;
+  bool any_via; // some ownent.via was set (put_back_taken)
   // by call node: the call it is an argument of (innermost), and which
   // argument, else -1
   int32_t *mut(r) call_parent;
@@ -1204,6 +1214,7 @@ lifetimes(r) static int32_t canon(struct LT(fa, r) *F, const struct LT(state, r)
 // Ownership state of P (defaults if the state says nothing).
 lifetimes(r) static struct owninfo lookup_own1(struct LT(fa, r) *F,
                                                const struct LT(state, r) *S, int32_t p);
+lifetimes(r) static void via_changed(struct LT(fa, r) *F, struct LT(state, r) *S, int32_t k);
 lifetimes(r) static struct owninfo lookup_own(struct LT(fa, r) *F,
                                               const struct LT(state, r) *S, int32_t p) {
   return lookup_own1(F, S, canon(F, S, p));
@@ -1277,6 +1288,7 @@ lifetimes(r) static void set_own1(struct LT(fa, r) *F, struct LT(state, r) *S,
   S->owned.v[i].bits = bits;
   S->owned.v[i].where = where;
   S->owned.v[i].ver = S->owned.v[i].okb = S->owned.v[i].errb = 0;
+  S->owned.v[i].via = -1;
 }
 
 // The state is set on the canonical place, and on P as written too: when
@@ -1814,6 +1826,7 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
       f.bits = lookup_own(F, from, ord_place(F, e.ord)).bits;
       f.where = 0;
       f.ver = f.okb = f.errb = 0;
+      f.via = -1;
     } else if (inb) {
       f = from->owned.v[b];
       struct owninfo d = lookup_own(F, into, ord_place(F, f.ord));
@@ -1821,6 +1834,7 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
       e.bits = d.bits;
       e.where = d.where;
       e.ver = e.okb = e.errb = 0;
+      e.via = -1;
     } else {
       e = into->owned.v[a];
       f = from->owned.v[b];
@@ -1829,6 +1843,11 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
     m.bits = e.bits | f.bits;
     if (!m.where)
       m.where = f.where;
+    // (carried through one spelling only if every side that moved it says so)
+    {
+      bool em = e.bits & (MOVED | FREED), fm = f.bits & (MOVED | FREED);
+      m.via = em && fm ? (e.via == f.via ? e.via : -1) : em ? e.via : fm ? f.via : -1;
+    }
     int32_t kx = -1, ky = -1;
     for (uint32_t k = 0; k < nj; k++) {
       if (J[k].m && e.ver && e.ver == J[k].x)
@@ -1869,7 +1888,8 @@ lifetimes(r) static bool join_into(struct LT(fa, r) *F, struct LT(state, r) *int
     } else {
       m.ver = m.okb = m.errb = 0;
     }
-    if (inb || m.bits != o.bits || m.ver != o.ver || m.okb != o.okb || m.errb != o.errb)
+    if (inb || m.bits != o.bits || m.ver != o.ver || m.okb != o.okb || m.errb != o.errb ||
+        m.via != o.via)
       changed = true;
     out.v[out.n++] = m;
     if (!inb)
@@ -3166,6 +3186,11 @@ lifetimes(r) static const struct iset *ref(r) targets(struct LT(fa, r) *F,
     q = -1;
   if (q < 0)
     return iset_one(F->A, ALIAS_UNKNOWN); // a call result, arithmetic, ...
+  // memory behind a raw pointer has no state: a borrow made of it (in
+  // unsafe code) is its own place from then on, as one made of the raw
+  // value is (h80)
+  if (F->places[q].rawd)
+    return iset_one(F->A, ALIAS_UNKNOWN);
   const struct iset *as = aliases(F, S, q);
   int32_t one = alias_one(as);
   return iset_one(F->A, one >= 0 ? one : q);
@@ -3289,10 +3314,14 @@ lifetimes(r) static void alias_forget_at(struct LT(fa, r) *F, struct LT(state, r
   int32_t c = canon(F, S, p);
   alias_forget_below(F, S, p);
   alias_forget_below(F, S, c);
-  if (p_depth(F, p) > 0)
+  if (p_depth(F, p) > 0) {
     vm_erase(&S->alias, p);
-  if (p_depth(F, c) > 0)
+    via_changed(F, S, p);
+  }
+  if (p_depth(F, c) > 0) {
     vm_erase(&S->alias, c);
+    via_changed(F, S, c);
+  }
   if (!precise_key(F, S, c))
     alias_forget_like(F, S, F->places[c].pk, F->places[c].field);
 }
@@ -3394,8 +3423,10 @@ lifetimes(r) static void alias_store(struct LT(fa, r) *F, struct LT(state, r) *S
   if (p_depth(F, p) == 0)
     return;
   int32_t c = canon(F, S, p);
-  if (c != p && p_depth(F, p) > 0)
+  if (c != p && p_depth(F, p) > 0) {
     vm_erase(&S->alias, p);
+    via_changed(F, S, p);
+  }
   if (p_depth(F, c) == 0)
     return; // *pp = x with pp = &q: q's own entry (store)
   if (!precise_key(F, S, c)) {
@@ -3404,6 +3435,7 @@ lifetimes(r) static void alias_store(struct LT(fa, r) *F, struct LT(state, r) *S
   }
   if (!tracks_alias_at(F, c) || unknown) {
     vm_erase(&S->alias, c);
+    via_changed(F, S, c);
     return;
   }
   if (!iset_size(ts))
@@ -3412,6 +3444,7 @@ lifetimes(r) static void alias_store(struct LT(fa, r) *F, struct LT(state, r) *S
     const struct iset *old = vm_get(&S->alias, c);
     ts = iset_union(F->A, old ? old : iset_one(F->A, ALIAS_UNKNOWN), ts);
   }
+  via_changed(F, S, c);
   vm_set(F->A, &S->alias, c, alias_cap(F, ts, -1));
 }
 
@@ -3441,8 +3474,10 @@ lifetimes(r) static void alias_copy(struct LT(fa, r) *F, struct LT(state, r) *S,
       sets[m++] = S->alias.v[i].s;
     }
   }
-  for (uint32_t i = 0; i < m; i++)
+  for (uint32_t i = 0; i < m; i++) {
+    via_changed(F, S, keys[i]);
     vm_set(F->A, &S->alias, keys[i], sets[i]);
+  }
 }
 
 // The ownership state of P changed to bits: the same in what P names
@@ -3549,6 +3584,17 @@ lifetimes(r) static void do_move(struct LT(fa, r) *F, struct LT(state, r) *S,
   }
   set_own(F, S, p, nb, loc);
   set_own_aliases(F, S, p, nb, loc);
+  // (through an exact alias of a pointer variable: remember the spelling)
+  if (nb != NUL && p_depth(F, p) > 0 && p_proj(F, p, 0) == PK_DEREF) {
+    int32_t q = canon(F, S, p), t = alias_one(aliases(F, S, p));
+    for (uint32_t i = 0; i < S->owned.n; i++) {
+      int32_t op = ord_place(F, S->owned.v[i].ord);
+      if (op != p && (op == q || op == t) && (S->owned.v[i].bits & (MOVED | FREED))) {
+        S->owned.v[i].via = p;
+        F->any_via = true;
+      }
+    }
+  }
 }
 
 // The value of arm `e` of a ?: whose value is v.
@@ -3681,6 +3727,10 @@ lifetimes(r) static uint8_t flow_own(struct LT(fa, r) *F, struct LT(state, r) *S
     return INIT;
   if (untracked_own(F, v, "move", loc))
     return UNKNOWN;
+  // (a raw pointer made an owner however it is computed, container_of
+  // included: check_raw said so, unless in unsafe code)
+  if (v->rawp)
+    return INIT;
   if (v->k == V_BORROW || v->has_addr || v->derived || (v->has_place && ann_borrow(&v->ann))) {
     if (F->reporting)
       err(F, loc, LENDLE_D_OwnFromBorrow, 1, dest_name(F, d), NULL);
@@ -4464,10 +4514,52 @@ lifetimes(r) static lendle_id mapped_field_lt(struct LT(fa, r) *F, int32_t p, le
   return lt;
 }
 
+// A put-back through a pointer that may point to several places
+// (`*slot = e->next` after `e = *slot`, with slot walked along a chain,
+// f29): an owner moved out through this same spelling while the pointer
+// named it exactly, and the pointer unchanged since (ownent.via), is the
+// one the store puts back. (On an earlier visit of a loop the pointer
+// named one place; the visits join to "it, or another place".)
+lifetimes(r) static void put_back_taken(struct LT(fa, r) *F, struct LT(state, r) *S, int32_t p,
+                                        uint8_t nb) {
+  if (!F->any_via)
+    return;
+  for (uint32_t i = 0; i < S->owned.n; i++) {
+    struct ownent o = S->owned.v[i];
+    if (o.via != p || !(o.bits & (MOVED | FREED)) || ord_place(F, o.ord) == p)
+      continue;
+    // (an element of many: refilled as by any store into it, set_own1)
+    S->owned.v[i].bits = F->places[ord_place(F, o.ord)].loose
+                             ? (uint8_t)((o.bits & ~(MOVED | FREED | UNINIT)) | nb)
+                             : (uint8_t)((o.bits & VALID) | nb);
+    S->owned.v[i].where = 0;
+    S->owned.v[i].via = -1;
+  }
+}
+
+// Pointer variable v changed (re-pointed, or gone): what was moved out
+// through it is no longer put back through it.
+lifetimes(r) static void via_forget(struct LT(fa, r) *F, struct LT(state, r) *S, int32_t v) {
+  if (!F->any_via)
+    return;
+  for (uint32_t i = 0; i < S->owned.n; i++)
+    if (S->owned.v[i].via >= 0 && p_root(F, S->owned.v[i].via) == v)
+      S->owned.v[i].via = -1;
+}
+
+// The alias entry of place k changed: if it is a variable, as via_forget.
+lifetimes(r) static void via_changed(struct LT(fa, r) *F, struct LT(state, r) *S, int32_t k) {
+  if (F->any_via && k >= 0 && p_depth(F, k) == 0)
+    via_forget(F, S, k);
+}
+
 lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
                                int32_t p, const struct ann *a,
                                const struct LT(absval, r) *v, int32_t site, lendle_loc loc) {
   int32_t root = p_root(F, p);
+  // (a pointer variable stored into, by name or through an exact alias)
+  via_changed(F, S, p);
+  via_changed(F, S, canon(F, S, p));
   // Memory reached through a raw pointer (unsafe code): not tracked. An
   // owner stored there leaves this function's hands; a borrow stored
   // there is kept by nothing lendle sees (docs/core.md, "Raw pointers").
@@ -4491,6 +4583,7 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
       vm_erase(&S->status, root);
       vm_erase(&S->okv, root);
       vm_erase(&S->alias, root);
+      via_changed(F, S, root);
       vm_erase(&S->same, root);
     } else
       alias_forget_at(F, S, p);
@@ -4520,6 +4613,8 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
     erase_sub(F, S, p);
     set_own(F, S, p, nb, 0);
     set_own_aliases(F, S, p, nb, 0);
+    if (old.bits & (MOVED | FREED))
+      put_back_taken(F, S, p, nb);
     if (p_depth(F, p) == 0) {
       mem_forget(S, root);
       if (v->fresh)
@@ -4612,8 +4707,10 @@ lifetimes(r) static void store(struct LT(fa, r) *F, struct LT(state, r) *S,
       // and what was moved out through it must have been put back
       check_moved_through(F, S, root, loc);
       erase_sub(F, S, root);
-      if (tracks_alias(F, root))
+      if (tracks_alias(F, root)) {
+        via_changed(F, S, root);
         vm_set(F->A, &S->alias, root, alias_targets(F, S, v, root));
+      }
       // cur = p: a test of cur is a test of p
       vm_erase(&S->same, root);
       if (v->has_place && !v->derived && v->arm_a < 0 && v->ann.is_ptr && ann_own(&v->ann) &&
@@ -4986,8 +5083,10 @@ lifetimes(r) static void init_list(struct LT(fa, r) *F, struct LT(state, r) *S,
     }
     if (track) {
       int32_t c = canon(F, S, ep);
-      if (p_depth(F, c) > 0 && precise_key(F, S, c))
+      if (p_depth(F, c) > 0 && precise_key(F, S, c)) {
+        via_changed(F, S, c);
         vm_set(F->A, &S->alias, c, alias_cap(F, ets, -1));
+      }
     }
     return;
   }
@@ -5048,6 +5147,7 @@ lifetimes(r) static void complit(struct LT(fa, r) *F, struct LT(state, r) *S, in
   vm_erase(&S->inner, var);
   vm_erase(&S->marks, var);
   vm_erase(&S->alias, var);
+  via_changed(F, S, var);
   vm_erase(&S->same, var);
   vm_erase(&S->status, var);
   vm_erase(&S->okv, var);
@@ -5073,6 +5173,7 @@ lifetimes(r) static void decl_stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
     vm_erase(&S->inner, var);
     vm_erase(&S->marks, var);
     vm_erase(&S->alias, var);
+    via_changed(F, S, var);
     vm_erase(&S->same, var);
     vm_erase(&S->status, var);
     vm_erase(&S->okv, var);
@@ -5564,9 +5665,11 @@ lifetimes(r) static void out_store(struct LT(fa, r) *F, struct LT(state, r) *S,
       }
       if (tracks_alias(F, root)) {
         const struct iset *as = vm_get(&S->alias, root);
-        if (strong || iset_size(as))
+        if (strong || iset_size(as)) {
+          via_changed(F, S, root);
           vm_set(F->A, &S->alias, root,
                  strong ? iset_one(F->A, ALIAS_UNKNOWN) : iset_add(F->A, as, ALIAS_UNKNOWN));
+        }
       }
       vm_erase(&S->same, root);
     }
@@ -5687,8 +5790,12 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
   // callee takes) is read first, before that buffer moves into the call
   // (ord); a variable this call overwrites through an uninit or in/out
   // out-parameter doesn't hold its old loans past it (scope_skip).
-  for (uint32_t i = 0; i < na; i++)
+  for (uint32_t i = 0; i < na; i++) {
     av[i] = val(F, n->list.v[2 * i]);
+    // (f(&p): the callee may re-point p)
+    if (av[i].has_addr)
+      via_changed(F, S, av[i].addr);
+  }
   if (direct && sig->tie_err == TE_FNPTR && F->reporting)
     err(F, n->loc, LENDLE_D_TieBad, 2, "a function pointer type",
         "it can't tie a borrow to the result (ref(return), ref(p, return)): its parameter names "
@@ -5853,8 +5960,9 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
         // &owner for a checked T ** parameter: the callee may put a borrowed
         // pointer where the caller keeps an owner (Rust: &mut Box<T> isn't
         // &mut &T)
+        // (a raw slot: check_raw's slot rule says so, h79)
         if (known && v.has_addr && mutDest && !pa.pointee_const && pa.inner_kind != LENDLE_PK_OWN &&
-            F->reporting && !F->tu->sigs[n->sig].system && !F->tu->sigs[n->sig].unsafe_file) {
+            pa.inner_kind != LENDLE_PK_RAW && F->reporting && !F->tu->sigs[n->sig].system && !F->tu->sigs[n->sig].unsafe_file) {
           struct ann oa = place_ann(F, v.addr);
           lendle_id pt = nodes[arg].type >= 0 ? F->tu->types[nodes[arg].type].pointee : -1;
           if (ann_own(&oa) && !oa.is_array && pt >= 0 && F->tu->types[pt].is_ptr)
@@ -6661,11 +6769,24 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
       }
     }
     break;
-  case LENDLE_N_ECAST:
+  case LENDLE_N_ECAST: {
     v = val(F, n->a);
     if (n->op == LENDLE_C_NULL)
       v.k = V_NULL;
+    // (T *raw)owner gives the owner up to raw links (Rust's Box::into_raw,
+    // f30): it is moved, and what it points to is no longer this
+    // function's to free; taking it back is `unsafe T *own o = r;`
+    struct ann ca = type_ann(F, n->type);
+    if (ann_raw(&ca) && !ca.is_array && v.k != V_NULL) {
+      if (v.has_place && ann_own(&v.ann) && !v.ann.is_array && !v.derived && v.arm_a < 0)
+        do_move(F, S, v.place, n->loc, false);
+      v = av_unknown(); // (an owned temporary too: given up)
+      v.k = V_RAW;
+      v.ann = ca;
+      v.rawp = true;
+    }
     break;
+  }
   case LENDLE_N_UNARY:
     if (n->op == LENDLE_U_ADDR) {
       int32_t p = place_of(F, S, n->a);
@@ -6698,6 +6819,7 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
         if (through_ref(F, p, p_depth(F, p)))
           err(F, n->loc, LENDLE_D_AssignThroughRef, 1, place_name(F, p), NULL);
         access(F, S, p, A_WRITE, n->loc, -1);
+        via_changed(F, S, p); // (p++, p += n: re-pointed)
         if (p_depth(F, p) == 0) {
           v.outer = vm_get(&S->outer, p_root(F, p)); // p++ on a borrow keeps its loans
           vm_erase(&S->status, p_root(F, p));
@@ -6737,6 +6859,7 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
           err(F, n->loc, LENDLE_D_AssignThroughRef, 1, place_name(F, p), NULL);
         access(F, S, p, A_READ, n->loc, -1);
         access(F, S, p, A_WRITE, n->loc, -1);
+        via_changed(F, S, p); // (p++, p += n: re-pointed)
         if (p_depth(F, p) == 0) {
           vm_erase(&S->status, p_root(F, p));
           vm_erase(&S->okv, p_root(F, p));
@@ -6855,8 +6978,10 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
         erase_sub(F, S, q);
         set_own(F, S, q, UNKNOWN, n->loc);
         alias_forget_at(F, S, q);
-        if (p_depth(F, q) == 0)
+        if (p_depth(F, q) == 0) {
           vm_erase(&S->alias, q);
+          via_changed(F, S, q);
+        }
       }
     }
     if (n->flags2 & LENDLE_F2_VAARG) {
@@ -6883,6 +7008,10 @@ lifetimes(r) static void stmt(struct LT(fa, r) *F, struct LT(state, r) *S,
       v.status = iset_one(F->A, konst(n->ival));
   } else if (v.k == V_NULL)
     v.okc = self_outcome(F, LENDLE_REL_EQ, 0);
+  if (F->rawn && F->rawn[e] && !v.rawp && v.k != V_NULL) {
+    v.rawp = true;
+    v.outer = v.inner = NULL;
+  }
   F->vals[e] = v;
   F->has_val[e] = 1;
 }
@@ -6915,6 +7044,7 @@ lifetimes(r) static void access_dead(struct LT(fa, r) *F,
 lifetimes(r) static void lifetime_ends(struct LT(fa, r) *F, struct LT(state, r) *S,
                                        int32_t v, lendle_loc loc, bool triggered) {
   const struct lendle_var *vars = F->vars;
+  via_forget(F, S, v);
   bool saved = F->reporting;
   // (declared in unsafe code and ending there; a variable an unsafe
   // statement declares lives on in checked code: `unsafe T *own o = r;`)
@@ -6950,6 +7080,7 @@ lifetimes(r) static void lifetime_ends(struct LT(fa, r) *F, struct LT(state, r) 
   vm_erase(&S->inner, v);
   vm_erase(&S->marks, v);
   vm_erase(&S->alias, v);
+  via_changed(F, S, v);
   vm_erase(&S->same, v);
   vm_erase(&S->status, v);
   vm_erase(&S->okv, v);
@@ -7212,6 +7343,10 @@ lifetimes(r) static void refine_own(struct LT(fa, r) *F, struct LT(state, r) *S,
     if (o.bits & (INIT | UNKNOWN | NUL)) {
       erase_sub(F, S, p);
       set_own(F, S, p, NUL, o.where);
+      // a null owner points to no memory: no fields left to set (f28:
+      // `if (n) { n->next = NULL; ... } return n;`)
+      if (p_depth(F, p) == 0)
+        mem_forget(S, p);
     }
   } else {
     uint8_t nb = o.bits & (uint8_t)~NUL;
@@ -7469,10 +7604,36 @@ lifetimes(r) static int32_t value_place(struct LT(fa, r) *F, int32_t e) {
 // What they point to is one summary place for every element (elem_flags).
 lifetimes(r) static void find_array_ptrs(struct LT(fa, r) *F) {
   const struct lendle_node *nodes = F->nodes;
+  const struct lendle_type *types = F->tu->types;
   struct LT(ivec, r) marks = {NULL, 0, 0}, edges = {NULL, 0, 0};
+  // container_of, `(struct item *)((char *)p - offsetof(struct item, link))`:
+  // a byte offset of another type cast to a struct pointer names one
+  // object, not an element (k12)
+  bool *one = NULL;
+  for (uint32_t e = 0; e < F->fn->nnodes; e++) {
+    const struct lendle_node *n = &nodes[e];
+    if (n->kind != LENDLE_N_ECAST || n->type < 0 || !types[n->type].is_ptr ||
+        types[n->type].rec < 0 || n->a < 0)
+      continue;
+    int32_t a = n->a;
+    while (a >= 0 && (nodes[a].kind == LENDLE_N_FULL ||
+                      (nodes[a].kind == LENDLE_N_ICAST && nodes[a].op == LENDLE_C_NOOP)))
+      a = nodes[a].a;
+    if (a < 0 || nodes[a].kind != LENDLE_N_BINARY || nodes[a].op != LENDLE_B_ADDITIVE ||
+        !(nodes[a].flags & LENDLE_F_PTR) || nodes[a].type < 0)
+      continue;
+    lendle_id pt = types[nodes[a].type].pointee;
+    if (pt < 0 || types[pt].is_ptr || types[pt].rec == types[n->type].rec)
+      continue;
+    if (!one)
+      one = arena_zalloc(F->A, F->fn->nnodes);
+    one[a] = true;
+  }
   for (uint32_t e = 0; e < F->fn->nnodes; e++) {
     const struct lendle_node *n = &nodes[e];
     int32_t m = -1;
+    if (one && one[e])
+      continue;
     if (n->kind == LENDLE_N_INDEX && (n->flags2 & LENDLE_F2_INDEXED) && n->a >= 0 &&
         !(nodes[n->a].kind == LENDLE_N_ICAST && nodes[n->a].op == LENDLE_C_DECAY))
       m = value_place(F, n->a);
@@ -8309,11 +8470,47 @@ lifetimes(r) static bool raw_lval(const struct LT(fa, r) *F, int32_t e) {
   return ann_raw(&a) && !a.is_array;
 }
 
-// The value of e is a raw pointer.
-lifetimes(r) static bool raw_source(const struct LT(fa, r) *F, int32_t e) {
+// The value of e is a raw pointer: a raw lvalue read, a cast to raw, a
+// raw result, or arithmetic, casts and `?:` of one, through an integer
+// and back included (`UNTAG(p)->f`, b16). The walk is bounded, and at the
+// bound the answer is "raw" (b18: fail closed).
+lifetimes(r) static bool raw_source_b(const struct LT(fa, r) *F, int32_t e, int *budget) {
   const struct lendle_node *nodes = F->nodes;
-  for (int d = 0; e >= 0 && d < 256; d++) {
+  while (e >= 0) {
+    if ((*budget)-- <= 0)
+      return true;
     const struct lendle_node *n = &nodes[e];
+    if (n->flags & LENDLE_F_INT) {
+      // an integer computed from a raw pointer ((uintptr_t)p & ~1)
+      switch (n->kind) {
+      case LENDLE_N_ICAST:
+      case LENDLE_N_ECAST:
+        if (n->op == LENDLE_C_LTOR)
+          return false; // (kept in an integer variable: not followed, h23)
+        e = n->a;
+        continue;
+      case LENDLE_N_FULL:
+      case LENDLE_N_UNARY:
+        e = n->a;
+        continue;
+      case LENDLE_N_BINARY:
+        if (n->op == LENDLE_B_COMMA || n->op == LENDLE_B_ASSIGN || n->op == LENDLE_B_COMPOUND) {
+          e = n->b;
+          continue;
+        }
+        if (raw_source_b(F, n->a, budget))
+          return true;
+        e = n->b;
+        continue;
+      case LENDLE_N_COND:
+        if (raw_source_b(F, n->a, budget))
+          return true;
+        e = n->b;
+        continue;
+      default:
+        return false;
+      }
+    }
     switch (n->kind) {
     case LENDLE_N_ICAST:
     case LENDLE_N_ECAST:
@@ -8328,6 +8525,11 @@ lifetimes(r) static bool raw_source(const struct LT(fa, r) *F, int32_t e) {
         if (ca.is_ptr && ca.kind != LENDLE_PK_NONE)
           return false;
       }
+      // (an integer made a pointer: what the integer was computed from)
+      if (n->op == LENDLE_C_OTHER && n->a >= 0 && (nodes[n->a].flags & LENDLE_F_INT)) {
+        e = n->a;
+        continue;
+      }
       if (n->op != LENDLE_C_NOOP && n->op != LENDLE_C_BITCAST)
         return false;
       e = n->a;
@@ -8336,7 +8538,10 @@ lifetimes(r) static bool raw_source(const struct LT(fa, r) *F, int32_t e) {
       e = n->a;
       continue;
     case LENDLE_N_COND:
-      return raw_source(F, n->a) || raw_source(F, n->b);
+      if (raw_source_b(F, n->a, budget))
+        return true;
+      e = n->b;
+      continue;
     case LENDLE_N_BINARY:
       if (n->op == LENDLE_B_ADDITIVE && (n->flags & LENDLE_F_PTR)) {
         e = (nodes[n->a].flags & LENDLE_F_PTR) ? n->a : n->b;
@@ -8363,6 +8568,11 @@ lifetimes(r) static bool raw_source(const struct LT(fa, r) *F, int32_t e) {
     }
   }
   return false;
+}
+
+lifetimes(r) static bool raw_source(const struct LT(fa, r) *F, int32_t e) {
+  int budget = 256;
+  return raw_source_b(F, e, &budget);
 }
 
 // e as written, for messages: n->prev, *pp, list->tail->next, f().
@@ -8408,6 +8618,11 @@ lifetimes(r) static void expr_text(const struct LT(fa, r) *F, struct LT(sbuf, r)
       expr_text(F, b, n->op == LENDLE_B_COMMA ? n->b : n->a, depth + 1);
       return;
     }
+    // (an integer computed from a pointer, (uintptr_t)p & ~1: the pointer)
+    if (n->flags & LENDLE_F_INT) {
+      expr_text(F, b, n->a, depth + 1);
+      return;
+    }
     break;
   case LENDLE_N_COND:
     sb_add(F->A, b, "... ? ");
@@ -8425,13 +8640,106 @@ lifetimes(r) static void expr_text(const struct LT(fa, r) *F, struct LT(sbuf, r)
   sb_add(F->A, b, "...");
 }
 
+lifetimes(r) static void slot_convert(struct LT(fa, r) *F, const struct ann *to, int32_t value,
+                                      lendle_loc loc);
+
 lifetimes(r) static void raw_convert(struct LT(fa, r) *F, const struct ann *to, int32_t value,
                                      lendle_loc loc) {
-  if (!to->is_ptr || to->fn_ptr || to->is_array || ann_raw(to) || !raw_source(F, value))
+  slot_convert(F, to, value, loc);
+  if (!to->is_ptr || to->fn_ptr || to->is_array || ann_raw(to) || value < 0 ||
+      !(F->nodes[value].flags & LENDLE_F_PTR) || !raw_source(F, value))
     return;
   struct LT(sbuf, r) b = {NULL, 0, 0};
   expr_text(F, &b, value, 0);
   diag_error(F->D, loc, LENDLE_D_RawConvert, 2, b.s, ann_own(to) ? "an owner" : "a borrow");
+}
+
+// Slots (h77-h79): a pointer to a pointer carries the kind of the pointer
+// it points to, as Rust's `&mut *mut T` and `&mut &T` are different types.
+// slot_kind gives the kind of the slot pointer value e points to
+// (`&l->tail`: raw; a `T *own *` variable: own; a decayed array of raw
+// pointers: raw), or -1 when e isn't one lendle can name (NULL, `void *`).
+lifetimes(r) static int slot_kind(const struct LT(fa, r) *F, int32_t e, int *budget) {
+  const struct lendle_node *nodes = F->nodes;
+  while (e >= 0 && (*budget)-- > 0) {
+    const struct lendle_node *n = &nodes[e];
+    switch (n->kind) {
+    case LENDLE_N_ICAST:
+    case LENDLE_N_ECAST:
+      if (n->op == LENDLE_C_LTOR) {
+        struct ann a = decl_ann(F, n->a);
+        return a.slot && !a.is_array ? a.inner_kind : -1;
+      }
+      if (n->op == LENDLE_C_DECAY) {
+        struct ann a = decl_ann(F, n->a);
+        return a.is_array && a.is_ptr && !a.fn_ptr ? a.kind : -1;
+      }
+      if (n->kind == LENDLE_N_ECAST) {
+        // a cast to an annotated slot is a conversion, checked at the cast
+        struct ann ca = type_ann(F, n->type);
+        if (ca.slot)
+          return ca.inner_kind;
+      }
+      if (n->op != LENDLE_C_NOOP && n->op != LENDLE_C_BITCAST)
+        return -1;
+      e = n->a;
+      continue;
+    case LENDLE_N_FULL:
+      e = n->a;
+      continue;
+    case LENDLE_N_COND: {
+      int a = slot_kind(F, n->a, budget), b = slot_kind(F, n->b, budget);
+      return a == LENDLE_PK_RAW || b == LENDLE_PK_RAW ? LENDLE_PK_RAW : a >= 0 ? a : b;
+    }
+    case LENDLE_N_BINARY:
+      if (n->op == LENDLE_B_ADDITIVE && (n->flags & LENDLE_F_PTR)) {
+        e = (nodes[n->a].flags & LENDLE_F_PTR) ? n->a : n->b;
+        continue;
+      }
+      if (n->op == LENDLE_B_COMMA || n->op == LENDLE_B_ASSIGN) {
+        e = n->b;
+        continue;
+      }
+      return -1;
+    case LENDLE_N_UNARY:
+      if (n->op == LENDLE_U_ADDR) {
+        struct ann a = decl_ann(F, n->a);
+        return a.is_ptr && !a.is_array && !a.fn_ptr ? a.kind : -1;
+      }
+      return -1;
+    case LENDLE_N_CALL:
+      return n->sig >= 0 && F->sigs[n->sig].ret.slot ? F->sigs[n->sig].ret.inner_kind : -1;
+    default:
+      return -1;
+    }
+  }
+  return -1;
+}
+
+lifetimes(r) static const char *ref(r) slot_word(int k, bool one) {
+  if (k == LENDLE_PK_RAW)
+    return one ? "a raw one" : "a raw pointer";
+  if (k == LENDLE_PK_OWN)
+    return one ? "an owned one" : "an owned pointer";
+  return one ? "a borrowed one" : "a borrowed pointer";
+}
+
+// Value converted to a slot pointer type `to`: a raw slot against an
+// owned or borrowed one, either way round, needs unsafe ([raw-deref]).
+lifetimes(r) static void slot_convert(struct LT(fa, r) *F, const struct ann *to, int32_t value,
+                                      lendle_loc loc) {
+  if (!to->is_ptr || to->fn_ptr || to->is_array || !to->slot)
+    return;
+  int budget = 256;
+  int k = slot_kind(F, value, &budget);
+  if (k < 0 || (k == LENDLE_PK_RAW) == (to->inner_kind == LENDLE_PK_RAW))
+    return;
+  struct LT(sbuf, r) b = {NULL, 0, 0};
+  expr_text(F, &b, value, 0);
+  char what[96];
+  snprintf(what, sizeof what, "%s, but is used here as a pointer to %s", slot_word(k, false),
+           slot_word(to->inner_kind, true));
+  diag_error(F->D, loc, LENDLE_D_RawSlot, 2, b.s, what);
 }
 
 // The fields of struct rec given by initializer list il (C order, as
@@ -8478,6 +8786,14 @@ lifetimes(r) static void check_raw(struct LT(fa, r) *F) {
   const struct lendle_node *nodes = F->nodes;
   for (uint32_t i = 0; i < fn->nnodes; i++) {
     const struct lendle_node *n = &nodes[i];
+    // (only values that aren't plainly a raw lvalue's: those know it)
+    if ((n->flags & LENDLE_F_PTR) && !(n->flags & LENDLE_F_NPC) &&
+        (n->kind == LENDLE_N_ECAST || n->kind == LENDLE_N_BINARY || n->kind == LENDLE_N_COND) &&
+        raw_source(F, (int32_t)i)) {
+      if (!F->rawn)
+        F->rawn = arena_zalloc(F->A, fn->nnodes + 1);
+      F->rawn[i] = 1;
+    }
     int32_t base = -1;
     if ((n->kind == LENDLE_N_MEMBER && n->op) || n->kind == LENDLE_N_INDEX ||
         (n->kind == LENDLE_N_UNARY && n->op == LENDLE_U_DEREF))
@@ -8517,6 +8833,8 @@ lifetimes(r) static void check_raw(struct LT(fa, r) *F) {
       struct ann ca = type_ann(F, n->type);
       if (ca.is_ptr && ca.kind != LENDLE_PK_NONE)
         raw_convert(F, &ca, n->a, n->loc);
+      else
+        slot_convert(F, &ca, n->a, n->loc);
       break;
     }
     case LENDLE_N_RETURN:

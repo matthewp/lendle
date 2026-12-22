@@ -122,7 +122,7 @@ and tests every platform without releasing.
 | `region_release void arena_release(..., size_t m)` | closes region `m` and all regions opened after it |
 | `struct node *raw prev` | a raw pointer: no ownership and no loan (Rust's `*mut T`). Storing or copying one is always allowed; reading through one, or making an owner or a borrow of one, needs `unsafe` (back links, list tails, iterators) |
 | `unsafe { ... }` | no diagnostics inside this block (its effects are still tracked) |
-| `unsafe stmt;` | the same for one statement; a declaration it makes stays in scope (`unsafe struct node *mut(_) n = r;` turns a raw pointer into a checked borrow) |
+| `unsafe stmt;` | permits raw pointer use (`[raw-deref]`) and untracked places (`[untracked-*]`) in one statement; other errors there are still reported. A declaration it makes stays in scope (`unsafe struct node *mut(_) n = r;` turns a raw pointer into a checked borrow) |
 | `unsafe T f(...) { ... }` | the body of `f` isn't checked; its signature is trusted as written |
 | `#pragma lendle unsafe(file)` | this file isn't checked; its declarations are trusted as written |
 
@@ -237,10 +237,15 @@ machine code with the annotation-free text).
 
 * `unsafe { ... }`: a block. No diagnostics are reported inside, but what
   it does (moves, frees, borrows) still counts afterwards.
-* `unsafe` before one statement (`unsafe n->prev->next = n->next;`): the
-  same for that statement, in a block or as the body of an `if`, `else`
-  or loop. A declaration stays in scope: `unsafe const struct node
-  *ref(_) t = l->tail;` gives a borrow checked from there on.
+* `unsafe` before one statement (`unsafe n->prev->next = n->next;`), in
+  a block or as the body of an `if`, `else` or loop: it permits what
+  `unsafe` is for, using raw pointers (`[raw-deref]`) and places lendle
+  can't follow (`[untracked-*]`), and an unused result. Any other error
+  in the statement (a leak, a double free, a use after move) is still
+  reported; to vouch for one, use a block (`unsafe { free(n); }`). A
+  declaration stays in scope: `unsafe const struct node *ref(_) t =
+  l->tail;` gives a borrow checked from there on. In a macro body,
+  `unsafe` covers the statement it starts, in each use of the macro.
 * `unsafe` before a function (`unsafe char *pick(char *a, char *b)`, or
   `static unsafe void f(...)`): its body isn't checked, and its signature is
   trusted as written: unannotated parameters take the defaults, but a
@@ -443,7 +448,15 @@ works.
   nothing and borrows nothing, and a local given one is raw. Reading or
   writing through it, or making an owner or a borrow of it, is an error
   outside `unsafe` (`[raw-deref]`). Memory reached through it has no
-  duties. A raw parameter lends nothing, so `del(l, l->head)` is fine and
+  duties; a borrow an unsafe statement makes of one (`unsafe struct node
+  *mut(_) n = h->next;`) is checked from there on, as one made of the raw
+  value is. A pointer
+  to a raw slot (`T *raw *`) and a pointer to an owned or borrowed one
+  don't convert into each other outside `unsafe`, and a raw value stays
+  raw through an integer (`(T *)(uintptr_t)p`). A cast of an owner to a
+  raw type (`(T *raw)it`) gives it up, as `Box::into_raw`. A raw
+  parameter lends nothing (so `ref(p)` can't tie to it): `del(l,
+  l->head)` is fine and
   the callee may free the node by taking it from the link that owns it.
   In a doubly linked list the forward chain owns and the back links are
   raw (`tests/gaps/r27_doubly_linked_list.c`).
@@ -738,7 +751,7 @@ demos/tokenize/tokenize.c:132:16: note: this region is open on one path but not 
   reports it; the test fails once it stops). The runner prints how many of
   each are left. `python3 tests/run_tests.py gaps` runs just these.
 
-* **The matrix** (`tools/matrix.py`, also `make matrix`): 494 generated
+* **The matrix** (`tools/matrix.py`, also `make matrix`): 520 generated
   cells, one per primitive or annotation per context (local, field,
   nested field, heap, parameter, owned parameter, out-parameter, global,
   array element, `c ? &a : &b`; definition vs prototype; each way C tests
@@ -747,9 +760,10 @@ demos/tokenize/tokenize.c:132:16: note: this region is open on one path but not 
   and used through either name; elements through a pointer; where the
   holder of a put-back duty lives; how a callee reaches a holder; a
   cursor tied to its buffer or to the result, in each place and
-  position; a raw pointer in each place, spelling and position), each
+  position; a raw pointer in each place, spelling and position, and a
+  raw slot, an integer or an atomic in each position), each
   a bad function that must report the expected error and an ok function
-  that must be clean. 73 have Rust twins, which `make matrix` compiles
+  that must be clean. 74 have Rust twins, which `make matrix` compiles
   with `rustc` to check the verdict is Rust's. Known wrong cells (14
   known gaps: globals and array elements) carry a reason and flip like
   the gap markers. See
@@ -759,10 +773,10 @@ Every lendle run in the tests is capped at 1500 MB of address space
 (`TEST_MEM_MB`) and 120 seconds, so a runaway analysis fails its test
 instead of taking the machine down.
 
-Current result: **802 passed, 0 failed** (6 demos with 30 bug variants, 53
+Current result: **847 passed, 0 failed** (6 demos with 30 bug variants, 53
 unit-test files, 2 of them also built without lendle, 7 self-check files
-plus the unsafe-block budget, 176 gap cases (179 runs) with 32 known-gap
-and 9 known-fp markers left, and 494 matrix cells with 14 known gaps).
+plus the unsafe-block budget, 195 gap cases (198 runs) with 36 known-gap
+and 9 known-fp markers left, and 520 matrix cells with 14 known gaps).
 The runner also fails a test whose lendle run runs out of memory, crashes
 or times out.
 
@@ -1865,6 +1879,23 @@ are raw. Tests: `tests/unit/raw.c`, gap cases `r27`-`r30`, and 70
 matrix cells (`raw_*`, 18 with Rust twins). make test 802 passed; ASan
 and UBSan clean; bench flat.
 
+### Raw pointers, round 6 (0.1.1)
+
+A review of the raw rule found it held where a raw pointer is spelled as
+one and nowhere else. A pointer to a raw slot (`&l->tail`) passed for a
+`T **` or a `T *own *`; an integer or an `_Atomic` laundered the raw
+kind away; a borrow made of a place behind a raw pointer had no checks;
+`ref(p)` could tie to a raw parameter. All of these are `[raw-deref]` or
+`[annotation-arg]` errors now. The unsafe statement permits only what
+unsafe is for (raw use and untracked places) instead of every error in
+the statement, `unsafe` works inside a macro body, `(T *raw)owner` is
+`Box::into_raw`, and the front end finds unsafe marks by binary search
+(16000 marks: over 120 s before, under 1 s now). Three older false
+positives went too: the null-guarded constructor, a take from a walked
+slot, and unnamed bit-fields. Tests: gap cases `h77`-`h83`, `b16`-`b18`,
+`k12`, `k13`, `f27`-`f30`, `p09`, `d05`, `d06`, and 26 matrix cells.
+make test 847 passed; ASan and UBSan clean; bench flat.
+
 ## What is not checked (honest limitations)
 
 * **Intraprocedural only.** Callees are trusted to honour their
@@ -2001,6 +2032,11 @@ and UBSan clean; bench flat.
     design), and `f26` (known-fp), swapping two `mut(a)` fields through
     a borrowed holder (`t = b->front; b->front = b->back; b->back = t`),
     which needs a "moved out" state for borrow fields (as `h57`).
+  * Round 6: `k13`, a raw pointer laundered through an integer
+    variable, `memcpy`, a union or an out-only raw slot the callee
+    doesn't always fill, loses `raw` (as `h23` loses an owner). Making
+    every integer turned into a pointer raw, as Rust does, would also
+    flag `(void *)(intptr_t)fd` handed to a callback.
   * A nested call in the *condition* of a `?:` argument (`f(view(b),
     bump(b) ? 1 : 0)`) isn't seen as a later argument of `f`.
   * Writes through a pointer read out of an unannotated slot use every

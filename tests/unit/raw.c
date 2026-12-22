@@ -68,6 +68,7 @@ void store_through(struct node *raw n) {
   if (!x)
     return;
   x->next = NULL;
+  x->data = NULL;
   unsafe n->next = x;
 }
 

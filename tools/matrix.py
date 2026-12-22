@@ -1565,6 +1565,98 @@ def raw_cells():
          RAWD + "void raw_mixed(struct rp *raw own p); // expect-error: [annotation-arg]\n",
          ["raw_mixed(NULL);"], ["rp_keep(NULL);"], "[annotation-arg]")
 
+    # raw_slot: a pointer to a pointer says what its slot holds; a raw slot
+    # and an owned or borrowed one don't convert into each other outside
+    # unsafe, in any position (h77-h79)
+    SL = RAWD + """void rp_slot(struct rp **pp);
+void rp_rawslot(struct rp *raw *pp);
+void rp_ownslot(struct rp *own *pp);
+"""
+    slot = {
+        "local": (["struct rp **pp = &h->r; //!", "(void)pp;"], ["struct rp *raw *pp = &h->r;", "(void)pp;"],
+                  "struct rh *h", "void"),
+        "arg": (["rp_slot(&h->r); //!"], ["rp_rawslot(&h->r);"], "struct rh *h", "void"),
+        "own_arg": (["rp_ownslot(&h->r); //!"], ["unsafe rp_ownslot(&h->r);"], "struct rh *h", "void"),
+        "to_raw": (["rp_rawslot(&q->o); //!"], ["rp_ownslot(&q->o);"], "struct ro *q", "void"),
+        "cast": (["struct rp **pp = (struct rp **)&h->r; //!", "(void)pp;"],
+                 ["unsafe struct rp **pp = (struct rp **)&h->r;", "(void)pp;"], "struct rh *h", "void"),
+        "decay": (["struct rp *raw t[2] = {rp_raw(), rp_raw()};", "rp_slot(t); //!"],
+                  ["struct rp *raw t[2] = {rp_raw(), rp_raw()};", "rp_rawslot(t);"], "void", "void"),
+        "addr_local": (["struct rp *raw r = rp_raw();", "rp_slot(&r); //!"],
+                       ["struct rp *raw r = rp_raw();", "rp_rawslot(&r);"], "void", "void"),
+        "assign": (["struct rp **pp;", "pp = &h->r; //!", "(void)pp;"],
+                   ["struct rp *raw *pp;", "pp = &h->r;", "(void)pp;"], "struct rh *h", "void"),
+    }
+    for ctx, (bad, ok, params, ret) in slot.items():
+        cell("raw_slot", ctx, SL, bad, ok, "[raw-deref]", bad_params=params, ret=ret)
+    cell("raw_slot", "return", SL, ["return &h->r; //!"], ["return NULL;"], "[raw-deref]",
+         bad_params="struct rh *h", ret="struct rp **")
+    cell("raw_slot", "fnptr", SL, ["void (*fp)(struct rp **) = rp_rawslot; //!", "(void)fp;"],
+         ["void (*fp)(struct rp *raw *) = rp_rawslot;", "(void)fp;"], "doesn't match the function pointer type")
+    # raw through an integer or an atomic stays raw (b16, b17)
+    RI = "#include <stdint.h>\n" + RAWD + "struct ra { _Atomic(struct rp *raw) top; };\n"
+    via_int = {
+        "uintptr": "struct rp *p = (struct rp *)(uintptr_t)r;",
+        "xor": "struct rp *p = (struct rp *)((uintptr_t)r ^ 0);",
+        "cond": "struct rp *p = (struct rp *)(k ? (uintptr_t)r : (uintptr_t)r);",
+    }
+    for ctx, decl in via_int.items():
+        cell("raw_int", ctx, RI, [decl, "p->n = 1; //!"], [decl, "unsafe p->n = 1;"], "[raw-deref]",
+             bad_params="struct rp *raw r, int k")
+    cell("raw_int", "atomic", RI, ["s->top->n = 1; //!"], ["unsafe s->top->n = 1;"], "[raw-deref]",
+         bad_params="struct ra *s")
+    # into_raw: a cast of an owner to raw gives it up (f30)
+    c = cell("raw_into", "cast", RAWD,
+             ["struct rp *own o = rp_new();", "struct rp *raw r = (struct rp *raw)o;", "rp_keep(r);", "rp_take(o); //!"],
+             ["struct rp *own o = rp_new();", "struct rp *raw r = (struct rp *raw)o;", "rp_keep(r);"],
+             "use of moved value")
+    c.rust = (RRUST, "fn f(o: Box<Rp>) { let r = Box::into_raw(o); let _ = r; drop(o); }",
+              "fn f(o: Box<Rp>) { let r = Box::into_raw(o); let _ = r; }")
+    cell("raw_into", "plain_store", RAWD,
+         ["struct rp *own o = rp_new();", "h->r = o;", "} //!"],
+         ["struct rp *own o = rp_new();", "h->r = o;", "rp_take(o);"], "leaks", bad_params="struct rh *h")
+    # a borrow made of a place behind a raw pointer is checked from there on (h80)
+    RB = RAWD + "struct rl { struct ro *own o; };\nstruct rk { struct rp *own p; };\n"
+    made = {
+        "field": "unsafe struct ro *mut(_) b = l->o;",
+        "deref": "unsafe struct ro *mut(_) b = &*l->o;",
+    }
+    for ctx, decl in made.items():
+        cell("raw_borrow_place", ctx, RB, [decl, "rp_take(b->o);", "} //!"],
+             [decl, "rp_take(b->o);", "b->o = rp_new();"], "moved out of a borrowed struct",
+             bad_params="struct rl *raw l")
+    cell("raw_borrow_place", "slot", RB,
+         ["unsafe struct rp *own *s = &l->p;", "rp_take(*s);", "} //!"],
+         ["unsafe struct rp *own *s = &l->p;", "rp_take(*s);", "*s = rp_new();"], "moved out",
+         bad_params="struct rk *raw l")
+    # a borrow can't be tied to a raw parameter (h82)
+    cell("raw_contract", "tie",
+         RAWD + "const int *ref(p) raw_tie(struct rp *raw p); // expect-error: which is a raw pointer\n",
+         ["(void)raw_tie(NULL);"], ["rp_keep(NULL);"], "which is a raw pointer")
+    # the unsafe statement permits raw use, not other errors (d05); a
+    # block vouches for everything
+    cell("raw_unsafe_narrow", "moved", RAWD,
+         ["rp_take(o);", "unsafe rp_take(o); //!"], ["rp_take(o);", "unsafe { rp_take(o); }"],
+         "use of moved value", bad_params="struct rp *own o")
+    cell("raw_unsafe_narrow", "leak", RAWD,
+         ["struct rp *own o = rp_new();", "unsafe r->n = 1;", "} //!"],
+         ["struct rp *own o = rp_new();", "unsafe r->n = 1;", "rp_take(o);"], "leaks",
+         bad_params="struct rp *raw r")
+    cell("raw_unsafe_narrow", "free_mid", RAWD,
+         ["struct rp *own o = rp_new();", "unsafe free(o);", "unsafe free(o); //!"],
+         ["struct rp *own o = rp_new();", "unsafe free(o);"], "double free")
+    # unsafe in a macro body covers each use (f27)
+    RM = RAWD + "#define SET1(p) unsafe (p)->n = 1\n#define SETB(p) unsafe { (p)->n = 1; }\n"
+    cell("raw_unsafe_macro", "statement", RM, ["SET1(r);", "r->n = 2; //!"], ["SET1(r);", "SET1(r);"],
+         "[raw-deref]", bad_params="struct rp *raw r")
+    cell("raw_unsafe_macro", "block", RM, ["SETB(r);", "r->n = 2; //!"], ["SETB(r);", "if (r)", "  SETB(r);"],
+         "[raw-deref]", bad_params="struct rp *raw r")
+    # a constructor that fills a node only when malloc succeeded (f28)
+    cell("raw_ctor", "null_guard", RAWD,
+         ["struct ro *own q = malloc(sizeof *q);", "if (q)", "  q->k = 0;", "return q; //!"],
+         ["struct ro *own q = malloc(sizeof *q);", "if (q) {", "  q->o = rp_new();", "  q->k = 0;", "}", "return q;"],
+         "uninitialized", ret="struct ro *own")
+
 
 def build():
     own_cells()

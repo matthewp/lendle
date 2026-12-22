@@ -1327,9 +1327,12 @@ says otherwise, at four sizes:</p>
 <dd>A block: no errors are reported inside it, but what it does (moves,
 frees, borrows) still counts afterwards.</dd>
 <dt><code>unsafe</code> <var>statement</var><code>;</code></dt>
-<dd>The same for one statement, in a block or as the body of an
-<code>if</code>, <code>else</code> or loop. A variable it declares stays
-in scope and is checked from there on.</dd>
+<dd>One statement, in a block or as the body of an <code>if</code>,
+<code>else</code> or loop. It may use raw pointers (RAW POINTERS) and do
+what lendle reports it can&rsquo;t follow (UNTRACKED ERRORS), and
+nothing more: any other error in it, such as a leak, a use after free or
+a conflicting borrow, is still reported. A variable it declares stays in
+scope and is checked from there on.</dd>
 <dt><code>unsafe T f(...) { ... }</code></dt>
 <dd>A function: its body isn&rsquo;t checked, and its declaration is
 trusted as written. Its callers are still checked against that
@@ -1388,6 +1391,9 @@ $ lendle uselist.c
 <p>In a normal build the <code>unsafe</code> macro is empty. The pragma
 is unknown to other compilers, which ignore it; with <code>-Wall</code>
 they warn unless given <code>-Wno-unknown-pragmas</code>.</p>
+<p><code>unsafe</code> works inside a macro&rsquo;s body too, before a
+statement or a block of it. Since errors are reported where the macro is
+used, it then covers that whole use, arguments included.</p>
 <p>Use it for what the rules can&rsquo;t express: allocator internals,
 the links of intrusive and doubly linked structures, memory whose
 ownership is decided at run time. Keep it small, and give the trusted code a declaration that
@@ -1540,6 +1546,66 @@ int last(const struct deque *d)
   return t ? t->value : 0;
 }
 </pre>
+<p>The borrow is checked the same way when it is made from what the raw
+pointer reaches, such as <code>n-&gt;next</code> or
+<code>&amp;n-&gt;next</code>: freeing one of its fields twice, or taking
+one and not putting it back, is an error. An unsafe statement allows the
+raw pointer and nothing else, so the rest of what it does is still
+checked. Here the return leaks <code>note</code>:</p>
+<figure><figcaption>note.c</figcaption>
+<pre>
+#include <string.h>
+#include "deque.h"
+
+int last_twice(const struct deque *d)
+{
+  char *own note = strdup("last");
+  if (!note)
+    return 0;
+  unsafe return d->tail->value * 2;
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle note.c -- -Iinclude
+note.c:9:10: error: 'note' leaks: owned pointer is not freed or moved before the end of its scope
+    9 |   unsafe return d->tail->value * 2;
+      |          ^
+note.c:6:13: note: 'note' declared here
+    6 |   char *own note = strdup("last");
+      |             ^
+1 error generated.
+Error while processing note.c.
+</pre>
+<p>A pointer to a raw pointer is not a pointer to an owner or a borrow.
+<code>&amp;d-&gt;tail</code> is a <code>struct node *raw *</code>; used as
+a <code>struct node **</code> it would let the tail be read as a borrow,
+or an owner be stored where it is never freed:</p>
+<figure><figcaption>slot.c</figcaption>
+<pre>
+#include "deque.h"
+
+int tail_value(struct deque *d)
+{
+  struct node **pp = &d->tail;
+  return *pp ? (*pp)->value : 0;
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle slot.c -- -Iinclude
+slot.c:5:22: error: '&d->tail' points to a raw pointer, but is used here as a pointer to a borrowed one: that needs unsafe, since a raw pointer and an owner or a borrow can't be read or stored through each other's slots; write 'unsafe' before the statement, or make the two slot types agree [raw-deref]
+    5 |   struct node **pp = &d->tail;
+      |                      ^
+1 error generated.
+Error while processing slot.c.
+</pre>
+<p>Declare it <code>struct node *raw *pp</code>, and reading through
+<code>*pp</code> needs <code>unsafe</code> like any raw pointer. The same
+holds for arguments (<code>getline(&amp;n-&gt;line, ...)</code> into a
+raw field), results and casts, and the other way round: the address of an
+owner or a borrow is not a <code>T *raw *</code>. A pointer computed from
+a raw one is raw too, through an integer
+(<code>(struct node *)((uintptr_t)p &amp; ~1)</code>) or an
+<code>_Atomic</code> object.</p>
 <p>A raw parameter lends nothing, so a function can take a node next to
 its list, as in <code>deque_remove(d, d-&gt;tail)</code>, where a borrow
 of the node would borrow <code>d</code> twice. To unlink and free it,
@@ -1579,6 +1645,48 @@ void remove_last(struct deque *d)
 </pre></figure>
 <pre class="terminal pass">
 $ lendle remove.c -- -Iinclude
+</pre>
+<p>Storing an owner in a raw field copies it, so that a back link
+doesn&rsquo;t take the node: the owner is still yours to free. Where the
+raw links are the only links, as in a list whose items are all linked raw,
+cast the owner to raw to give it up. <code>(struct item *raw)it</code>
+moves <code>it</code>, and taking it back is one unsafe declaration:</p>
+<figure><figcaption>registry.c</figcaption>
+<pre>
+#include <stdlib.h>
+#include "lendle.h"
+
+struct item {
+  struct item *raw next;
+  int value;
+};
+
+struct registry { struct item *raw first; };
+
+int reg_add(struct registry *r, int value)
+{
+  struct item *own it = malloc(sizeof *it);
+  if (!it)
+    return -1;
+  it->value = value;
+  it->next = r->first;
+  r->first = (struct item *raw)it;
+  return 0;
+}
+
+void reg_clear(struct registry *r)
+{
+  struct item *raw p = r->first;
+  while (p) {
+    unsafe struct item *own it = p;
+    p = it->next;
+    free(it);
+  }
+  r->first = NULL;
+}
+</pre></figure>
+<pre class="terminal pass">
+$ lendle registry.c -- -Iinclude
 </pre>
 <p>What a raw pointer points to is never checked: a tail left pointing at
 a freed node isn&rsquo;t seen. Keep the raw links few, and the code that
@@ -1813,7 +1921,9 @@ one element goes unseen.</li>
 pointer of each place; in <code>char *own *own</code> the elements are
 one summary.</li>
 <li><b>Laundered pointers:</b> a pointer converted to an integer, or
-copied with <code>memcpy</code>, loses its owner or borrow.</li>
+copied with <code>memcpy</code>, loses its owner or borrow. A raw
+pointer kept in an integer variable, copied with <code>memcpy</code> or
+read through a union is no longer raw either.</li>
 <li><b>What a raw pointer points to</b>: a back link left pointing at
 a freed node, or a tail not updated, isn&rsquo;t seen. A cursor kept apart
 from the buffer it points into (in an iterator, or passed by pointer next

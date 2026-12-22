@@ -20,6 +20,10 @@ namespace lendle {
 struct PragmaInfo {
   std::set<clang::FileID> unsafeFiles;            // #pragma lendle unsafe(file)
   std::vector<clang::SourceLocation> unsafeLocs;  // the unsafe / unchecked macros
+  // for each, where the unsafe macro was written when that is inside
+  // another macro's body (`#define SET(n, p) do { unsafe (n)->prev = (p); }
+  // while (0)`: f27), as a spelling location; invalid otherwise
+  std::vector<clang::SourceLocation> unsafeBody;
   // length of the macro name written there, when it isn't unsafe or
   // unchecked itself (#define MY_UNSAFE unsafe: f15)
   std::map<unsigned, unsigned> unsafeLen;

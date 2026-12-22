@@ -7,6 +7,68 @@ replace the old one, <code>lib/</code> included. Annotations may still
 change between versions while Lendle is young; when one does, the notes
 here say how to update your code.</p>
 
+<h2>0.1.1</h2>
+<p><b>December 22, 2026.</b> Raw pointers are checked in more places, and
+<code>unsafe</code> before a statement now permits only what it is for.
+<a href="https://github.com/matthewp/lendle/releases/tag/v0.1.1">Download
+it from GitHub</a>.</p>
+<p>Now caught:</p>
+<ul>
+<li><b>Pointers to raw slots.</b> <code>&amp;l-&gt;tail</code> of a
+<code>T *raw</code> field is a <code>T *raw *</code>, and it no longer
+passes for a <code>T **</code> or a <code>T *own *</code> (or the other
+way round) in a declaration, an argument, a cast, a result or a function
+pointer type. Declare the slot <code>T *raw *</code>, or write
+<code>unsafe</code> before the statement. See
+<a href="/guide#raw-pointers">Raw pointers</a>.</li>
+<li><b>Raw pointers through integers and <code>_Atomic</code>.</b>
+<code>(T *)(uintptr_t)p</code>, arithmetic or bit operations on that
+integer, and a raw pointer kept in an <code>_Atomic</code> field all stay
+raw, so using them needs <code>unsafe</code>.</li>
+<li><b>Borrows made of what a raw pointer reaches.</b>
+<code>unsafe struct node *mut(_) n = h-&gt;next;</code> is checked from
+there on, as a borrow made of the raw pointer itself is: freeing a field
+of <code>n</code> twice, or moving one out and not putting it back, is an
+error.</li>
+<li><b>A tie to a raw parameter</b> (<code>ref(p)</code> with
+<code>T *raw p</code>) is an error: a raw pointer lends nothing to borrow
+from.</li>
+<li><b>An owner thrown away by <code>,</code> or <code>!</code></b>
+(<code>int x = (make(), 3);</code>, <code>if (!make())</code>) leaks, as
+it does as a statement of its own.</li>
+<li><b>Unnamed bit-fields</b> in a struct no longer shift which field an
+initializer fills.</li>
+</ul>
+<p><b><code>unsafe</code> before a statement is narrower.</b> It permits
+using raw pointers and the things <code>lendle</code> can&rsquo;t follow
+(the <code>[raw-deref]</code> and <code>[untracked-*]</code> errors), and
+nothing else: a leak, a double free, a use after free or a conflicting
+borrow in that statement is now reported. Code that used it to vouch for
+something else, such as <code>unsafe free(n);</code> when you know
+<code>n-&gt;next</code> is NULL, needs a block instead:
+<code>unsafe { free(n); }</code>. Blocks, functions and files are
+unchanged. See <a href="/guide#unsafe">Unsafe</a>.</p>
+<p>Now accepted:</p>
+<ul>
+<li><b><code>unsafe</code> in a macro body.</b>
+<code>#define UNLINK(n) unsafe (n)-&gt;prev-&gt;next = (n)-&gt;next</code>
+covers the statement it starts wherever the macro is used, and so does
+<code>unsafe { ... }</code>.</li>
+<li><b>The usual constructor.</b> <code>n = malloc(...); if (n) { ...
+fill it ... } return n;</code> no longer reports the fields as
+uninitialized.</li>
+<li><b>Taking a node out of a chain you walked.</b> Unlinking through a
+<code>T *own *</code> cursor and testing what you took is clean.</li>
+<li><b>Giving an owner to raw links.</b> <code>(T *raw)p</code> of an
+owner gives it up, like Rust&rsquo;s <code>Box::into_raw</code>: the raw
+pointer is all that&rsquo;s left. <code>container_of</code> arithmetic
+gives one pointer, and <code>unsafe T *own it = container_of(...);</code>
+makes it an owner again.</li>
+</ul>
+<p><b>Faster with many <code>unsafe</code> marks.</b> A file with
+thousands of <code>unsafe</code> statements used to take seconds or
+minutes to read; it now takes well under a second.</p>
+
 <h2>0.1.0</h2>
 <p><b>December 21, 2026.</b> The first release.
 <a href="https://github.com/matthewp/lendle/releases/tag/v0.1.0">Download

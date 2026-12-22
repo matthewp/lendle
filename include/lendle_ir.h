@@ -301,7 +301,9 @@ struct lendle_tu {
   uint32_t ndecls;
   const struct lendle_fn *ref(static) fns;
   uint32_t nfns;
-  const bool *ref(static) loc_unchecked; // by location id: inside unsafe { }
+  // by location id: 1 inside unsafe { } (no diagnostics), 2 in an unsafe
+  // statement (only what unsafe permits: lendle_unsafe_permits)
+  const uint8_t *ref(static) loc_unchecked;
   uint32_t nlocs;
   // A function converted to a function pointer type, as triples (location,
   // the function's signature, the pointer type's signature).
@@ -343,6 +345,7 @@ enum lendle_diag_kind {
   LENDLE_D_AnnArg, LENDLE_D_UntrackedFnConv, LENDLE_D_RepointedParam, LENDLE_D_NestDepth,
   LENDLE_D_VariadicOwner, LENDLE_D_UntrackedAtomic, LENDLE_D_ResultNotStored,
   LENDLE_D_OutNotResult, LENDLE_D_RawDeref, LENDLE_D_RawConvert, LENDLE_D_RawMixed,
+  LENDLE_D_RawSlot,
   // notes
   LENDLE_N_MovedHere, LENDLE_N_FreedHere, LENDLE_N_BorrowHere, LENDLE_N_UsedLater, LENDLE_N_DeclaredHere,
   LENDLE_N_AllocHere, LENDLE_N_RegionOpened, LENDLE_N_Info,

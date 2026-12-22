@@ -55,6 +55,7 @@ struct ann {
   bool is_drop;   // T *drop: the callee releases the owned fields it reaches
   bool is_clear;  // T *clear: ...and leaves them null (the struct stays usable)
   uint8_t when;   // enum lendle_when: the effect happens on success / failure only
+  bool slot;      // it points to a (data) pointer, whose kind is inner_kind: a slot
 };
 
 // Lifetime names are string ids of the IR, or one of these.
@@ -190,7 +191,7 @@ struct lifetimes(r) sig {
 };
 
 enum { RET_OK, RET_NO_INPUT, RET_SEVERAL };
-enum tie_err { TE_NONE, TE_NOT_PTR, TE_OWN_OUT, TE_CYCLE, TE_RETURN_INPUT, TE_RETURN_RESULT,
+enum tie_err { TE_NONE, TE_NOT_PTR, TE_RAW, TE_OWN_OUT, TE_CYCLE, TE_RETURN_INPUT, TE_RETURN_RESULT,
                TE_INOUT, TE_FNPTR };
 // RM_FRESH: new memory whose owned fields hold nothing (malloc, alloc_like);
 // RM_ZEROED: new zeroed memory, owned fields NULL (calloc, zalloc_like);
@@ -205,7 +206,7 @@ enum ret_mem { RM_NONE, RM_FRESH, RM_ZEROED, RM_UNLESS_GIVEN };
 struct diags {
   lendle_emit_fn emit;
   void *ref(static) ctx;
-  const bool *ref(static) quiet; // by location: inside unsafe { }
+  const uint8_t *ref(static) quiet; // by location: 1 unsafe { }, 2 an unsafe statement
   uint64_t *own seen;                // open addressing, 0 = empty
   uint32_t nseen, cap;
   bool last;

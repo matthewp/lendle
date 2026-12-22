@@ -40,12 +40,14 @@ static void f(struct sb *own x, struct sb *own y, int c) {
     a = y;
     free(a->data);         // y->data is freed
   }
-  a->data = strdup("new"); // repairs whichever a points to; lendle repairs both
+  a->data = strdup("new"); // repairs whichever a points to
   a->len = 3;
-  // (y->data may be freed too: a may point to x or y, so the repair can't be
-  // credited to either. Rust rejects the first free through a already.)
+  // (y->data is repaired on every path: when it was freed, through a, a still
+  // points to y. x->data's free went through a, but a was then re-pointed,
+  // so the repair can't be credited to x. Rust rejects the first free
+  // through a already.)
   sb_free(x);              // c != 0: x->data was never replaced -> double free // expect-error: cannot move 'x' while 'x->data' is moved out
-  sb_free(y); // expect-error: cannot move 'y' while 'y->data' is moved out
+  sb_free(y);
 }
 
 int main(void) {

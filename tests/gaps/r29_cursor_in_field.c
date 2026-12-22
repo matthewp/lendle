@@ -21,7 +21,7 @@ void del_at(struct node *n, unsigned char *raw *p) {
 }
 
 void del_at_checked(struct node *n, unsigned char *raw *p) {
-  n->entry = bk_delete(n->entry, *p, p); // expect-error: making a borrow of raw pointer
+  n->entry = bk_delete(n->entry, *p, p); // expect-error: making a borrow of raw pointer // expect-error: 'p' points to a raw pointer, but is used here as a pointer to a borrowed one
   n->count--;
 }
 

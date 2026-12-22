@@ -42,7 +42,30 @@ static void prof_print(uint32_t nfns) {
 // Diagnostics
 
 bool diag_unchecked(const struct diags *D, lendle_loc loc) {
-  return loc != 0 && D->quiet[loc];
+  return loc != 0 && D->quiet[loc] == 1;
+}
+
+// What an unsafe statement allows (d05): following and converting raw
+// pointers, and what lendle says it can't follow ([untracked-*]). Every
+// other diagnostic on the statement (a leak, a use after free, a borrow
+// conflict) is still reported; an unsafe block quiets everything.
+static bool unsafe_permits(int kind) {
+  switch (kind) {
+  case LENDLE_D_RawDeref:
+  case LENDLE_D_RawConvert:
+  case LENDLE_D_RawSlot:
+  case LENDLE_D_Untracked:
+  case LENDLE_D_UntrackedStore:
+  case LENDLE_D_UntrackedEffect:
+  case LENDLE_D_UntrackedType:
+  case LENDLE_D_UntrackedFnConv:
+  case LENDLE_D_VariadicOwner:
+  case LENDLE_D_UntrackedAtomic:
+  case LENDLE_D_ResultNotStored:
+    return true;
+  default:
+    return false;
+  }
 }
 
 static void seen_grow(struct diags *D) {
@@ -101,7 +124,7 @@ static bool seen_insert(struct diags *D, lendle_loc loc, int kind, const char *a
 bool diag_error(struct diags *D, lendle_loc loc, int kind, int nargs,
                 const char *a0, const char *a1) {
   D->last = false;
-  if (diag_unchecked(D, loc))
+  if (diag_unchecked(D, loc) || (loc != 0 && D->quiet[loc] == 2 && unsafe_permits(kind)))
     return false;
   if (!seen_insert(D, loc, kind, nargs > 0 ? a0 : NULL, nargs > 1 ? a1 : NULL))
     return false;
@@ -143,6 +166,8 @@ lifetimes(r) struct ann ann_of(const struct LT(tuctx, r) *T, lendle_id type) {
   a.is_drop = t->is_drop;
   a.is_clear = t->is_clear;
   a.when = t->when;
+  a.slot = t->is_ptr && !t->fn_ptr && t->pointee >= 0 && T->tu->types[t->pointee].is_ptr &&
+           !T->tu->types[t->pointee].fn_ptr;
   return a;
 }
 
@@ -341,8 +366,8 @@ lifetimes(r) static lendle_id param_lt(const struct LT(tuctx, r) *T, const struc
       s->tie[k] = m;
       r = param_lt(T, b, s, refname, st, pl, (uint32_t)m);
       struct ann ma = s->params[m];
-      if (!ma.is_ptr || ma.fn_ptr) {
-        tie_error(s, TE_NOT_PTR, (int32_t)k, m);
+      if (!ma.is_ptr || ma.fn_ptr || ann_raw(&ma)) {
+        tie_error(s, ann_raw(&ma) ? TE_RAW : TE_NOT_PTR, (int32_t)k, m);
         r = LT_FAILED;
       }
     } else if (l == T->s_return) {
@@ -371,8 +396,8 @@ lifetimes(r) static lendle_id sub_lt(const struct LT(tuctx, r) *T, const struct 
   if (tie)
     *tie = m;
   struct ann ma = s->params[m];
-  if (!ma.is_ptr || ma.fn_ptr) {
-    tie_error(s, TE_NOT_PTR, (int32_t)slot, m);
+  if (!ma.is_ptr || ma.fn_ptr || ann_raw(&ma)) {
+    tie_error(s, ann_raw(&ma) ? TE_RAW : TE_NOT_PTR, (int32_t)slot, m);
     return LT_FAILED;
   }
   lendle_id r = pl[m];
@@ -870,6 +895,10 @@ lifetimes(r) static void tie_message(const struct LT(tuctx, r) *T, const struct 
   case TE_NOT_PTR:
     snprintf(buf, n, "'%s' borrows from parameter '%s', which isn't a pointer", slot, named);
     break;
+  case TE_RAW:
+    snprintf(buf, n, "'%s' borrows from parameter '%s', which is a raw pointer: it lends "
+                     "nothing to borrow from (take a borrow, or make it raw too)", slot, named);
+    break;
   case TE_OWN_OUT:
     snprintf(buf, n, "the result can't borrow from '%s': the function takes it (own), so nothing "
                      "borrowed from it outlives the call (tie an out-parameter to the result "
@@ -1151,6 +1180,11 @@ lifetimes(r) static void check_fnconv(const struct arena *ref(r) A,
     else if ((a.inner_kind == LENDLE_PK_OWN) != (b.inner_kind == LENDLE_PK_OWN) && !trusted)
       snprintf(msg, 200, "parameter %u points to %s in the function but not in the pointer type",
                i + 1, a.inner_kind == LENDLE_PK_OWN ? "an owned pointer" : "a borrowed pointer");
+    // a slot of raw pointers is not a slot of borrows (h79)
+    else if (a.slot && b.slot && (a.inner_kind == LENDLE_PK_RAW) != (b.inner_kind == LENDLE_PK_RAW) &&
+             !trusted)
+      snprintf(msg, 200, "parameter %u points to %s in the function but not in the pointer type",
+               i + 1, a.inner_kind == LENDLE_PK_RAW ? "a raw pointer" : "an owned or borrowed pointer");
     // drop and uninit change what the caller's struct holds afterwards
     else if (a.is_drop != b.is_drop || a.is_uninit != b.is_uninit || a.is_clear != b.is_clear) {
       const char *what = a.is_drop != b.is_drop ? "a drop" : a.is_clear != b.is_clear ? "a clear" : "an uninit";

@@ -310,3 +310,39 @@ Still open (marker kept, reason in the file):
   used as an array; summaries are index-insensitive by design.
 * `f26` (known-fp): swapping two `mut(a)` fields through a borrowed
   holder needs a "moved out" state for borrow fields (as `h57`).
+
+## Round 6
+
+The sixth review (2026-12-22, report `lendle-rust-gaps-6.md`) added 19
+cases at 6ce92a6, all about raw pointers and the unsafe statement: holes
+`h77`-`h83`, bypasses `b16`-`b18`, known `k12`, `k13`, false positives
+`f27`-`f30`, perf `p09` and by-design `d05`, `d06`. Its finding: the raw
+rule held where a raw pointer is spelled as one, but not through a
+pointer to a raw slot, an integer, an `_Atomic` or a place behind it,
+and the unsafe statement quieted more than raw use. Each file's header
+says what became of it.
+
+Fixed:
+
+* slots: `h77`-`h79` (a pointer to a raw slot and a pointer to an owned
+  or borrowed one don't convert outside unsafe, in any position, nor in
+  function pointer types);
+* raw through other routes: `b16` (integers), `b17` (`_Atomic`), `b18`
+  (the depth bound fails closed), `h80` (a borrow made of a place behind
+  a raw pointer is checked from there on), `h82` (no tie to a raw
+  parameter), `k12` (`container_of` gives one pointer, and an owner
+  again under unsafe);
+* older bugs: `h81` (unnamed bit-fields in initializers), `h83` (an
+  owner discarded by `,` or `!`);
+* false positives: `f27` (`unsafe` in a macro body), `f28` (a
+  constructor that fills a node only when malloc succeeded), `f29` (take
+  from a walked slot, then test), `f30` (`(T *raw)owner` gives the
+  owner up, as `Box::into_raw`);
+* performance: `p09` (16000 unsafe marks: over 120 s, now under 1 s).
+
+Decided: `d05`. The unsafe statement now permits only `[raw-deref]`, the
+`[untracked-*]` errors and an unused result; any other error in it is
+reported. Blocks, functions and files keep reporting nothing inside.
+
+Still open: `k13` (a raw pointer laundered through an integer variable,
+`memcpy` or a union; listed with `h23`) and `d06` (by design, as Rust).

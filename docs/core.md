@@ -337,7 +337,7 @@ ownership state is kept on the place an exact alias chain names
 | `[untracked-fnptr]` | a function pointer value whose function can't be told (a call's result whose type can't be read, a `void *` made into an annotated function pointer type, a function pointer type converted to one of another shape: `void (*)(void)` as a carrier, b15) | convert the function by name |
 | `[repointed-param]` | a parameter with an exit obligation (`uninit`, `drop`, `clear`, an out-parameter) that the body assigns, steps, adds to or indexes | use another variable |
 | `[nesting-depth]` | owned fields nested more than 64 structs deep by value | hold the inner struct by pointer |
-| `[raw-deref]` | a dereference of a raw pointer, or an owner or borrow made of one, outside unsafe code ("Raw pointers") | write `unsafe` before the statement, or keep it raw |
+| `[raw-deref]` | a dereference of a raw pointer, or an owner or borrow made of one (also through an integer: `(T *)(uintptr_t)p`), or a pointer to a raw slot used as a pointer to an owned or borrowed one, or back, outside unsafe code ("Raw pointers") | write `unsafe` before the statement, or keep it raw |
 
 Two things stay untracked by design and are listed as limitations, not
 silences: globals (except stores into annotated ones) and the elements of
@@ -397,12 +397,17 @@ each spelling, make owners and borrows of one in each position, check
 that one holds no loan, moves nothing and has no duties, check the state
 unsafe code leaves (an owner moved in, a borrow made from raw and its
 fields), put the unsafe statement in each position, and cover the
-contract (function pointers, elision, mixing).
+contract (function pointers, elision, mixing, ties). They also convert
+a pointer to a raw slot to an owned or borrowed one and back in each
+position, launder a raw pointer through an integer and an `_Atomic`,
+give an owner up with a raw cast, make borrows of places behind a raw
+pointer, check that an unsafe statement still reports what isn't raw
+use, and use `unsafe` inside macros.
 
 Cells known to be wrong carry a reason (`gap=` on the cell,
 `KNOWN_GAPS`, `fp=`, `KNOWN_FPS`). They become `known-gap` / `known-fp`
 markers, so one that starts working fails the run until its marker is
-flipped. Of 494 cells (73 with a Rust twin), 14 are known gaps today,
+flipped. Of 520 cells (74 with a Rust twin), 14 are known gaps today,
 from two limits the README already lists:
 
 * **globals** (6 cells: use after free/move, double free, overwrite,
@@ -447,10 +452,46 @@ more pointer kind next to `own`, `ref` and `mut`.
   arguments of functions with no signature included, a return, a cast to
   an annotated type) is an error outside unsafe code, tagged
   `[raw-deref]`. A static pass after the local defaults (`check_raw`)
-  finds them; `unsafe` quiets them by location, as it quiets the rest.
+  finds them; `unsafe` permits them by location. A raw value stays raw
+  through integers: `(T *)(uintptr_t)p`, `(T *)((uintptr_t)p ^ k)` and a
+  `?:` or arithmetic on the integer are raw if `p` is, and so is an
+  `_Atomic` raw field read or written.
+* **Slots.** A pointer to a pointer (`T *raw *`, `T *own *`) says what
+  its slot holds. Converting a pointer to a raw slot into a pointer to an
+  owned or borrowed one, or back (an argument, an assignment, a cast, a
+  return), would let checked code read a raw pointer as an owner, or
+  store an owner where nothing frees it, so it is an error outside
+  unsafe code too (`[raw-deref]`, "points to a raw pointer, but is used
+  here as a pointer to an owned one"). Function pointer types compare
+  the slot kinds of their parameters the same way.
+* **Places behind a raw pointer.** A borrow an unsafe statement makes
+  of a place reached through the raw pointer (`n = h->next`,
+  `slot = &p->left`, `in = &p->sub`, `&*p`, `&p[1]`) is checked from
+  there on as one made of the raw value: it names no place of this
+  function (its alias set is unknown), so its owned fields are its own
+  places, with the put-back duty.
+* **Giving an owner up.** A cast of an owner to a raw type
+  (`(struct item *raw)it`, Rust's `Box::into_raw`) moves it: the raw
+  value is all that is left, and the owner can't be freed or used again.
+  Plain stores of an owner into a raw field still copy, so the owner
+  still has to be freed or moved. A raw value cast back with
+  `container_of` arithmetic (`(struct item *)((char *)p - offsetof(...))`)
+  is one pointer, not an array element, and the same
+  `unsafe struct item *own it = ...` makes it an owner again.
+* **A borrow tied to a raw parameter** (`ref(p)` with `T *raw p`) is an
+  error (`[annotation-arg]`): a raw parameter lends nothing to borrow
+  from.
 * **The unsafe statement.** `unsafe` may stand before one statement of a
   block or of an `if`/`else` branch or loop body, besides a block or a
-  function: `unsafe n->prev->next = n->next;`. A declaration it makes
+  function: `unsafe n->prev->next = n->next;`. It permits what it is
+  for: the `[raw-deref]` errors and the `[untracked-*]` ones (a place or
+  effect lendle can't follow), plus an unused result. Every other error
+  in the statement (a leak, a double free, a use after move, a borrow
+  conflict) is still reported; vouching for those takes an `unsafe { }`
+  block, an `unsafe` function or an unsafe file, which report nothing
+  inside. In a macro body (`#define UNLINK(n) unsafe (n)->prev->next =
+  (n)->next`), `unsafe` covers the statement it starts in each use of the
+  macro, wherever it is used. A declaration it makes
   stays in scope, which is the step from raw to checked code:
   `unsafe struct node *mut(_) n = r;`. Such a borrow holds no loan (it
   may live as long as the code says, as `&mut *p` in Rust), and from

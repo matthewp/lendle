@@ -86,7 +86,10 @@ result on the way out.</dd>
 <dd>A pointer that is neither an owner nor a borrow (a back link, a
 list&rsquo;s tail). Storing and copying one is always allowed; reading
 through it, or making an owner or a borrow of it, needs
-<code>unsafe</code>.</dd>
+<code>unsafe</code>. A pointer to one (<code>T *raw *</code>) is a
+different type from a pointer to an owner or a borrow, either way round.
+<code>(T *raw)p</code> of an owner gives it up to raw links: it is
+moved.</dd>
 <dt><code>ok_if(K)</code>, <code>ok_unless(K)</code></dt>
 <dd>Before a function: it succeeds when its result is (isn&rsquo;t)
 <code>K</code>. A pointer result succeeds when it isn&rsquo;t NULL.</dd>
@@ -105,10 +108,14 @@ function makes calling it open a region; <code>region_release</code>
 closes one and every region opened after it.</dd>
 <dt><code>unsafe</code></dt>
 <dd>Before a block: no diagnostics inside, though its moves and frees
-still count. Before a statement: the same for that statement; a variable
-it declares is checked from there on. Before a function: its body
-isn&rsquo;t checked and its signature is trusted. <code>#pragma lendle
-unsafe(file)</code>: the whole file.</dd>
+still count. Before a statement: the statement may use raw pointers and
+do what lendle says it can&rsquo;t follow (the
+<code>[raw-deref]</code> and <code>[untracked-*]</code> errors); every
+other error on it is still reported, and a variable it declares is
+checked from there on. Before a function: its body isn&rsquo;t checked
+and its signature is trusted. <code>#pragma lendle unsafe(file)</code>:
+the whole file. Inside a macro&rsquo;s body, <code>unsafe</code> covers
+the whole use of the macro.</dd>
 </dl>
 
 <h2>DEFAULTS</h2>
@@ -181,8 +188,10 @@ reassigns, steps or indexes.</dd>
 <dt>[nesting-depth]</dt>
 <dd>Owned fields nested more than 64 structs deep by value.</dd>
 <dt>[raw-deref]</dt>
-<dd>Reading or writing through a raw pointer, or making an owner or a
-borrow of one, outside <code>unsafe</code>.</dd>
+<dd>Reading or writing through a raw pointer, making an owner or a
+borrow of one, or using a pointer to a raw pointer as a pointer to an
+owner or a borrow (or the other way round), outside
+<code>unsafe</code>.</dd>
 </dl>
 <p>Naming the owner as a plain variable or field is usually the way out;
 otherwise, <code>unsafe</code>. A function the analysis can&rsquo;t
