@@ -74,6 +74,11 @@ GitHub Release (`.github/workflows/release.yaml`):
 git tag v0.1.0 && git push origin v0.1.0    # a tag with a hyphen is a pre-release
 ```
 
+Once the release is up, set `PLAY_VERSION` in `site/src/main.c` to the new
+version and push: the site's playground (`/playground`) runs that release's
+`lendle-wasm32-wasi` build, which the site fetches when it is built (see
+`site/README.md`).
+
 Each archive, `lendle-<os>-<arch>.tar.gz` (checksums in `SHA256SUMS`), holds
 `bin/lendle`, Clang's own headers in `lib/clang/20/include` (lendle finds
 them next to itself), `include/lendle.h`, this README and the license.

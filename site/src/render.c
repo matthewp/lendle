@@ -10,7 +10,7 @@ static bool starts(const char *s, const char *prefix) {
 }
 
 // "SEE ALSO" -> "see-also"
-static void slug(cg_res *res, const char *s, size_t n) {
+void slug(cg_res *res, const char *s, size_t n) {
 	char out[64];
 	size_t len = 0;
 	for (size_t i = 0; i < n && len < sizeof out; i++) {

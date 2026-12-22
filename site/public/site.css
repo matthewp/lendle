@@ -312,6 +312,94 @@ dl.terms.words dt { font: 600 1rem/1.5 var(--sans); }
 dl.terms.words dt code { font-size: 0.875em; }
 
 
+/* --- The playground ----------------------------------------------------- */
+
+.play-bar { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin: 0 0 0.75rem; }
+.play-bar select, .play-bar button {
+	font: 400 0.8125rem/1.4 var(--mono);
+	color: var(--ink);
+	background: var(--paper);
+	border: 1px solid var(--well-edge);
+	border-radius: 6px;
+	padding: 0.45rem 0.6rem;
+}
+.play-bar select { flex: 1 1 14rem; min-width: 0; max-width: 100%; }
+.play-bar button { font-weight: 600; padding: 0.45rem 1rem; cursor: pointer; background: var(--well); }
+.play-bar button:hover { border-color: var(--accent); color: var(--accent); }
+.play-bar #check { background: var(--accent); border-color: var(--accent); color: var(--paper); }
+.play-bar #check:hover { filter: brightness(1.08); color: var(--paper); }
+.play-bar #check:disabled { opacity: 0.5; cursor: default; filter: none; }
+.play-bar :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* The editor: a textarea with transparent text over a highlighted copy of
+   it, in one grid cell, so the copy sets the size and both scroll as one. */
+.editor {
+	display: flex;
+	align-items: flex-start;
+	max-height: min(36rem, 72vh);
+	overflow: auto;
+	background: var(--well);
+	border: 1px solid var(--well-edge);
+	border-radius: 7px;
+	font: 400 0.8125rem/1.6 var(--mono);
+	-webkit-overflow-scrolling: touch;
+}
+.editor:focus-within { border-color: var(--muted); }
+.editor pre { margin: 0; padding: 0; background: none; border: 0; border-radius: 0; font: inherit; overflow: visible; }
+.editor .lines {
+	position: sticky;
+	left: 0;
+	z-index: 1;
+	flex: none;
+	min-width: 4ch;
+	padding: 0.95rem 0.55rem 0.95rem 0.7rem;
+	text-align: right;
+	color: var(--muted);
+	background: var(--well);
+	border-right: 1px solid var(--well-edge);
+	user-select: none;
+}
+.editor .lines .err { color: var(--accent); font-weight: 600; }
+.editor .lines .note { color: var(--ink); font-weight: 600; }
+.editor .code { display: grid; flex: 1 0 auto; min-width: 0; }
+.editor .code > * {
+	grid-area: 1 / 1;
+	margin: 0;
+	padding: 0.95rem 1.1rem 0.95rem 0.8rem;
+	font: inherit;
+	letter-spacing: normal;
+	white-space: pre;
+	tab-size: 4;
+}
+.editor textarea {
+	display: block;
+	width: 100%;
+	resize: none;
+	overflow: hidden;
+	border: 0;
+	outline: 0;
+	background: transparent;
+	color: transparent;
+	-webkit-text-fill-color: transparent;
+	caret-color: var(--ink);
+}
+.editor textarea::selection { background: var(--accent-soft); }
+/* iOS zooms in on text boxes set smaller than 16px. */
+@supports (-webkit-touch-callout: none) { .editor { font-size: 16px; } }
+
+.play-note { font-size: 0.8125rem; color: var(--muted); margin: 0.45rem 0 0.6rem; max-width: none; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.25rem 1rem; }
+.play-note kbd { font: 400 0.75rem var(--mono); border: 1px solid var(--well-edge); border-bottom-width: 2px; border-radius: 4px; padding: 0 0.3em; }
+@media (pointer: coarse) { .play-note .keys { display: none; } }
+.play-status { font: 400 0.8125rem/1.5 var(--mono); color: var(--ink-2); margin: 0 0 0.5rem; display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.75rem; max-width: none; }
+.play-status progress { width: 12rem; max-width: 100%; height: 0.45rem; accent-color: var(--accent); }
+pre.play-out { margin-top: 0.5rem; }
+@media (max-width: 30rem) {
+	.play-bar select { flex-basis: 100%; }
+	.play-bar button { flex: 1; }
+}
+pre.play-out a.loc { text-decoration: underline; text-decoration-style: dotted; text-decoration-color: var(--muted); }
+pre.play-out a.loc:hover { color: var(--accent); text-decoration-color: var(--accent); }
+
 /* --- Colophon ----------------------------------------------------------- */
 
 .colophon { font-size: 0.8125rem; color: var(--muted); margin: 0.9rem 0 0; max-width: none; }

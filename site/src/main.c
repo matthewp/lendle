@@ -1,8 +1,8 @@
-// The Lendle site, served by cgull. Four pages: the project page at /,
-// the guide at /guide, the manual page at /lendle.1 and the release notes
-// at /releases. Their text is
-// HTML in pages/, built in with C23's #embed; this file wraps it in the
-// layout.
+// The Lendle site, served by cgull. Five pages: the project page at /,
+// the guide at /guide, the manual page at /lendle.1, the release notes
+// at /releases and the playground at /playground. Their text is HTML in
+// pages/, built in with C23's #embed; this file wraps it in the layout.
+// The playground is the one page with a script (public/play/).
 
 #include <string.h>
 
@@ -22,7 +22,7 @@ static const char text_releases[] = {
 	, 0};
 
 // Bump when public/site.css changes, so browsers fetch the new one.
-#define STYLE_VERSION "3"
+#define STYLE_VERSION "5"
 
 // The latest release, as the running head and foot show it; both link to
 // the release notes.
@@ -30,13 +30,21 @@ static const char text_releases[] = {
 #define EDITION "<a href=/releases>Lendle " VERSION "</a>"
 #define DATE "December 2026"
 
+// The lendle the playground runs: the lendle-wasm32-wasi.tar.gz of this
+// release, which play-wasm.mjs fetches at build time. Bump it once that
+// release's downloads are up (see README.md).
+#define PLAY_VERSION "0.1.2"
+// Bump when public/play/play.js or worker.js changes.
+#define PLAY_SCRIPT_VERSION "1"
+
 #define DESCRIPTION                                                          \
 	"Lendle is a borrow checker for C. It finds use after free, double "  \
 	"frees, leaks and dangling pointers before the program runs, with "    \
 	"annotations that vanish in a normal build."
 
 // head: the man-page running head, left, middle and right. current: which
-// page this is in the nav ("home", "guide", "man", "releases", or "").
+// page this is in the nav ("home", "guide", "man", "play", "releases", or
+// "").
 static void page_start(cg_res *res, const char *current, const char *title,
                        const char *description, const char *head_l, const char *head_m,
                        const char *head_r) {
@@ -59,6 +67,7 @@ static void page_start(cg_res *res, const char *current, const char *title,
 	          "<a href=/#getting-started>start</a>"
 	          "<a href=/guide%s>guide</a>"
 	          "<a href=/lendle.1%s>lendle(1)</a>"
+	          "<a href=/playground%s>playground</a>"
 	          "<a href=/#status>status</a>"
 	          "<a href=/releases%s>releases</a>"
 	          "</nav>\n"
@@ -67,18 +76,24 @@ static void page_start(cg_res *res, const char *current, const char *title,
 	          strcmp(current, "home") == 0 ? " aria-current=page" : "",
 	          strcmp(current, "guide") == 0 ? " aria-current=page" : "",
 	          strcmp(current, "man") == 0 ? " aria-current=page" : "",
+	          strcmp(current, "play") == 0 ? " aria-current=page" : "",
 	          strcmp(current, "releases") == 0 ? " aria-current=page" : "");
 }
 
-static void page_end(cg_res *res, const char *foot_r) {
+// script: what the colophon says about JavaScript.
+static void page_end_with(cg_res *res, const char *foot_r, const char *script) {
 	cg_printf(res,
 	          "</main>\n<footer class=running><span>" EDITION "</span>"
 	          "<span class=mid>" DATE "</span><span>%s</span></footer>\n"
 	          "<p class=colophon>This page is a C program, built with "
 	          "<a href=\"https://cgull.org\">cgull</a> %s, and its C passes "
-	          "<code>lendle</code>. Set in IBM Plex. No JavaScript, no trackers.</p>\n"
+	          "<code>lendle</code>. Set in IBM Plex. %s</p>\n"
 	          "</html>\n",
-	          foot_r, CGULL_VERSION);
+	          foot_r, CGULL_VERSION, script);
+}
+
+static void page_end(cg_res *res, const char *foot_r) {
+	page_end_with(res, foot_r, "No JavaScript, no trackers.");
 }
 
 static void home(cg_req *req, cg_res *res) {
@@ -115,6 +130,69 @@ static void releases(cg_req *req, cg_res *res) {
 	           "LENDLE", "Release Notes", "RELEASES");
 	render_text(res, text_releases);
 	page_end(res, "RELEASES");
+}
+
+// The playground: an editor, the examples from the other pages, and
+// lendle itself, compiled to WebAssembly and run by public/play/play.js.
+static void playground(cg_req *req, cg_res *res) {
+	static const char *const pages[] = {text_home, text_guide};
+	static const char *const urls[] = {"/", "/guide"};
+	static const char *const groups[] = {"Home page", NULL};
+	page_start(res, "play", "Lendle playground: check C in your browser",
+	           "Try lendle, a borrow checker for C, in your browser: write or "
+	           "paste C, or pick an example, and see what it reports.",
+	           "LENDLE", "Playground", "PLAYGROUND");
+	cg_puts(res,
+	        "<section id=playground><h2><a href=#playground>PLAYGROUND</a></h2>"
+	        "<div class=body>\n"
+	        "<p>Write C here, or pick an example, and check it with "
+	        "<code>lendle</code>. It runs in your browser: what you write "
+	        "isn&rsquo;t sent anywhere.</p>\n"
+	        "<div class=play-bar>");
+	play_examples(res, pages, urls, groups, 2, "catches.c");
+	cg_puts(res,
+	        "<button id=check type=button disabled>Check</button>"
+	        "<button id=share type=button>Share</button>"
+	        "</div>\n"
+	        "<div class=editor id=editor><pre class=lines aria-hidden=true></pre>"
+	        "<div class=code><pre class=hl aria-hidden=true></pre>"
+	        "<textarea id=source wrap=off spellcheck=false autocapitalize=off "
+	        "autocomplete=off autocorrect=off aria-label=\"C source\"></textarea>"
+	        "</div></div>\n"
+	        "<p class=play-note><span id=from></span>"
+	        "<span class=keys><kbd>Ctrl</kbd>+<kbd>Enter</kbd> checks</span></p>\n"
+	        "<p class=play-status id=status role=status>"
+	        "<span id=status-text>Loading lendle&hellip;</span> "
+	        "<progress id=progress hidden></progress></p>\n"
+	        "<pre class=\"terminal play-out\" id=output aria-live=polite hidden></pre>\n"
+	        "<noscript><p class=play-status>The playground needs JavaScript "
+	        "and WebAssembly. Without them, <a href=/guide>the guide</a> has "
+	        "every example with its output.</p></noscript>\n"
+	        "</div></section>\n");
+	cg_puts(res,
+	        "<section id=about><h2><a href=#about>ABOUT</a></h2><div class=body>\n"
+	        "<p>This is <code>lendle</code> " PLAY_VERSION ", built for "
+	        "WebAssembly: the <code>lendle-wasm32-wasi</code> download from "
+	        "<a href=/releases>the releases</a>, which gives the same "
+	        "diagnostics as the native builds. Each check runs it on one file, "
+	        "with the flags <code>-- -Iinclude</code>:</p>\n"
+	        "<ul><li>The C library&rsquo;s headers (<code>&lt;stdio.h&gt;</code>, "
+	        "<code>&lt;stdlib.h&gt;</code>, <code>&lt;string.h&gt;</code> and the "
+	        "rest) are built in, and so is "
+	        "<a href=\"https://github.com/matthewp/lendle/blob/main/include/lendle.h\">"
+	        "<code>lendle.h</code></a>, for <code>#include \"lendle.h\"</code>.</li>\n"
+	        "<li>The first visit downloads about 8&nbsp;MB; after that, your "
+	        "browser keeps it.</li>\n"
+	        "<li><b>Share</b> copies a link with your code in it, compressed, "
+	        "after the <code>#</code>. Nothing is stored anywhere else.</li></ul>\n"
+	        "<p>To check your own project, <a href=/#getting-started>install "
+	        "it</a>.</p>\n"
+	        "</div></section>\n");
+	cg_puts(res, "<script type=module src=\"/play/play.js?v=" PLAY_SCRIPT_VERSION
+	             "\" data-version=\"" PLAY_VERSION "\" data-worker=\"/play/worker.js?v="
+	             PLAY_SCRIPT_VERSION "\"></script>\n");
+	page_end_with(res, "PLAYGROUND",
+	              "Its one script runs <code>lendle</code> in your browser. No trackers.");
 }
 
 static void not_found(cg_req *req, cg_res *res) {
@@ -154,6 +232,7 @@ int main(void) {
 	cg_get("/guide", guide);
 	cg_get("/lendle.1", man);
 	cg_get("/releases", releases);
+	cg_get("/playground", playground);
 	cg_get("/man", to_man);
 	cg_not_found(not_found);
 	return cg_run();

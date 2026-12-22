@@ -1,4 +1,4 @@
-// The Lendle site: three pages of HTML in pages/, built into the program
+// The Lendle site: pages of HTML in pages/, built into the program
 // with C23's #embed, laid out by main.c and rendered by render.c.
 
 #ifndef SITE_H
@@ -30,6 +30,17 @@ void highlight(cg_res *res, const char *s, size_t n);
 
 // Writes n bytes of C, escaped and highlighted.
 void highlight_c(cg_res *res, const char *s, size_t n);
+
+// Writes the id render_text gives a heading: "SEE ALSO" -> "see-also".
+void slug(cg_res *res, const char *s, size_t n);
+
+// Writes the playground's examples menu: an <option> for every listing of
+// a whole .c file on the given pages that needs no header but lendle.h,
+// and a <template id=example-N> holding each one's text. Options are
+// grouped under groups[i], or by section where that is NULL, and link to
+// their section at urls[i]. The file named selected is chosen.
+void play_examples(cg_res *res, const char *const pages[], const char *const urls[],
+                   const char *const groups[], size_t n, const char *selected);
 
 // Writes n bytes escaped for HTML.
 void escape(cg_res *res, const char *s, size_t n);

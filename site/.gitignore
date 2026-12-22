@@ -4,3 +4,5 @@ dist/
 .cloudflare/
 .dev.vars
 .env
+# Fetched by play-wasm.mjs at build time
+public/play/lendle-*
