@@ -1,11 +1,31 @@
 <h2>RELEASES</h2>
 <p>What changed in each version of Lendle, newest first. Every release is
 also on <a href="https://github.com/matthewp/lendle/releases">GitHub</a>,
-with binaries for Linux, macOS and FreeBSD, a WebAssembly build, and a <code>SHA256SUMS</code>
-file to check them against. To upgrade, download the new archive and
-replace the old one, <code>lib/</code> included. Annotations may still
+with binaries for Linux, macOS and FreeBSD, <code>.deb</code> and
+<code>.rpm</code> packages, a WebAssembly build, and a <code>SHA256SUMS</code>
+file to check them against. To upgrade, run <code>brew upgrade lendle</code>,
+install the new package the way you installed the first, or download the
+new archive and replace the old one, <code>lib/</code> included. Annotations may still
 change between versions while Lendle is young; when one does, the notes
 here say how to update your code.</p>
+
+<h2>0.1.3</h2>
+<p><b>December 23, 2026.</b> Lendle now installs with Homebrew, and as a
+package on Debian, Ubuntu and Fedora.
+<a href="https://github.com/matthewp/lendle/releases/tag/v0.1.3">Download
+it from GitHub</a>.</p>
+<ul>
+<li><b>Homebrew.</b> <code>brew install matthewp/cgull/lendle</code> on
+macOS&nbsp;14 or newer (Apple silicon) or Linux. <code>lendle.h</code> is
+in <code>$(brew --prefix)/include</code>.</li>
+<li><b><code>.deb</code> and <code>.rpm</code> packages</b> for x86_64
+and arm64, for Debian&nbsp;12, Ubuntu&nbsp;22.04, Fedora and newer. They
+put <code>lendle</code> on your <code>PATH</code> and
+<code>lendle.h</code> in <code>/usr/include</code>. Each release has them
+under the same names, so the commands in
+<a href="/guide#installing">Installing</a> always get the latest.</li>
+</ul>
+<p>Checking itself is unchanged from 0.1.2.</p>
 
 <h2>0.1.2</h2>
 <p><b>December 22, 2026.</b> Lendle now comes as WebAssembly too.
