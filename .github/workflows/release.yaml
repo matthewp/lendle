@@ -152,9 +152,11 @@ jobs:
           python3 tools/wasm/difftest.py -j 1 unpacked/lendle-linux-amd64/bin/lendle unpacked/lendle-wasm32-wasi/lendle-wasm
 
   # .deb and .rpm packages of the Linux builds (tools/pkg), installed and
-  # checked in each distribution they support.
+  # checked in each distribution they support. They need only the Linux
+  # archives, so they're built even if another platform's build didn't run.
   packages:
     needs: build
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
