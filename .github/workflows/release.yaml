@@ -2,13 +2,17 @@ name: Release
 
 # Pushing a version tag (v0.1.0, v0.2.0-rc.1, ...) builds lendle for each
 # platform (and as WebAssembly: .github/workflows/wasm.yaml), packages the
-# Linux builds as .deb and .rpm, and publishes a GitHub Release with the
-# archives, the packages and SHA256SUMS. Then it updates the Homebrew
-# formula in the tap (matthewp/homebrew-cgull) and installs it on macOS
-# and Linux.
-# Tags with a hyphen are marked as pre-releases and leave the tap alone.
-# Running the workflow by hand builds, packages and tests everything
-# without releasing, and checks the formula the tap has now.
+# Linux builds as .deb and .rpm and the FreeBSD ones as .pkg, and
+# publishes a GitHub Release with the archives, the packages and
+# SHA256SUMS. Then it updates the Homebrew formula in the tap
+# (matthewp/homebrew-cgull) and installs it on macOS and Linux, and has
+# matthewp/cgull-packages publish the packages in the apt, dnf and FreeBSD
+# repositories at pkg.cgull.org, waits until they're there and installs
+# them from there.
+# Tags with a hyphen are marked as pre-releases and leave the tap and the
+# repositories alone. Running the workflow by hand builds, packages and
+# tests everything without releasing, and checks what the tap and the
+# repositories have now.
 on:
   push:
     tags: ['v*']
@@ -84,7 +88,20 @@ jobs:
           name: ${{ matrix.name }}
           path: dist/${{ matrix.name }}.tar.gz
 
+  # FreeBSD's llvm20 package has LLVM only as libLLVM.so, so this build
+  # links it dynamically: it needs `pkg install llvm20`. Each FreeBSD
+  # major version gets its own package (pkg records the ABI it was made
+  # on); the archive comes from 14.
   build-freebsd:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - release: "14.3"
+            major: 14
+            archive: true
+          - release: "15.0"
+            major: 15
     runs-on: ubuntu-latest
     env:
       NAME: lendle-freebsd-amd64
@@ -96,10 +113,10 @@ jobs:
           if [ "$GITHUB_REF_TYPE" = tag ]; then v=${GITHUB_REF_NAME#v}; else v=dev-${GITHUB_SHA::7}; fi
           echo "VERSION=$v" >> "$GITHUB_ENV"
 
-      - name: Build on FreeBSD
+      - name: Build on FreeBSD ${{ matrix.release }}
         uses: vmactions/freebsd-vm@v1
         with:
-          release: "14.3"
+          release: ${{ matrix.release }}
           usesh: true
           envs: 'VERSION NAME'
           prepare: |
@@ -107,17 +124,22 @@ jobs:
           run: |
             set -e
             export CMAKE_GENERATOR=Ninja
-            # FreeBSD's llvm20 package has LLVM only as libLLVM.so, so this
-            # build links it dynamically: it needs `pkg install llvm20`
             LENDLE_STATIC=OFF tools/dist.sh /usr/local/llvm20 "$VERSION" "$NAME"
             mkdir unpacked
             tar -C unpacked -xzf "dist/$NAME.tar.gz"
             ALLOW_LLVM_DEPS=1 tools/smoke.sh "unpacked/$NAME"
+            tools/pkg/freebsd.sh "$VERSION" "dist/$NAME.tar.gz" pkg
 
       - uses: actions/upload-artifact@v4
+        if: matrix.archive
         with:
           name: lendle-freebsd-amd64
           path: dist/lendle-freebsd-amd64.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lendle-freebsd${{ matrix.major }}-pkg
+          path: pkg/*.pkg
 
   wasm:
     uses: ./.github/workflows/wasm.yaml
@@ -226,7 +248,7 @@ jobs:
           merge-multiple: true
 
       - name: Checksums
-        run: sha256sum lendle-*.tar.gz lendle*.deb lendle*.rpm > SHA256SUMS && cat SHA256SUMS
+        run: sha256sum lendle-*.tar.gz lendle*.deb lendle*.rpm lendle-*.pkg > SHA256SUMS && cat SHA256SUMS
 
       - name: Create release
         uses: softprops/action-gh-release@v2
@@ -236,6 +258,7 @@ jobs:
             lendle-*.tar.gz
             lendle*.deb
             lendle*.rpm
+            lendle-*.pkg
             SHA256SUMS
 
   # Point the Homebrew formula at the new release. The tap is shared with
@@ -317,3 +340,152 @@ jobs:
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             lendle --version | grep "^lendle ${GITHUB_REF_NAME#v} "
           fi
+
+  # Publish the release in the apt, dnf and FreeBSD repositories at
+  # pkg.cgull.org: they're built by matthewp/cgull-packages from the
+  # release its projects/lendle names, and a push there starts a publish.
+  # The repository is shared with other projects, so this changes only
+  # that file, and starts again from the new state if someone else pushed
+  # first.
+  pkg-publish:
+    if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
+    needs: release
+    runs-on: ubuntu-latest
+    environment: release
+    env:
+      PACKAGES: matthewp/cgull-packages
+    steps:
+      - name: Push the new tag to cgull-packages
+        env:
+          DEPLOY_KEY: ${{ secrets.CGULL_PACKAGES_DEPLOY_KEY }}
+        run: |
+          set -eu
+          key=$RUNNER_TEMP/packages-key
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$DEPLOY_KEY" > "$key")
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$RUNNER_TEMP/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts"
+          git clone -q "git@github.com:$PACKAGES.git" "$RUNNER_TEMP/packages"
+          cd "$RUNNER_TEMP/packages"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for try in 1 2 3 4 5; do
+            git fetch -q origin main
+            git reset -q --hard origin/main
+            sed -i "s/^tag:.*/tag: $GITHUB_REF_NAME/" projects/lendle
+            grep -q "^tag: $GITHUB_REF_NAME\$" projects/lendle
+            git add projects/lendle
+            if git diff --cached --quiet; then
+              echo "projects/lendle already names $GITHUB_REF_NAME"
+              exit 0
+            fi
+            git commit -q -m "lendle $GITHUB_REF_NAME"
+            if git push -q origin HEAD:main; then
+              echo "pushed lendle $GITHUB_REF_NAME to $PACKAGES"
+              exit 0
+            fi
+            sleep $((try * 10))
+          done
+          echo "couldn't push to $PACKAGES"
+          exit 1
+
+  # Wait until pkg.cgull.org serves the new version in every repository
+  # (cgull-packages' tools/versions.py reads the live indexes and checks
+  # their signatures), or fail the run. Run by hand, it checks what's
+  # there now.
+  pkg-check:
+    needs: pkg-publish
+    if: ${{ !cancelled() && (needs.pkg-publish.result == 'success' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: matthewp/cgull-packages
+          path: cgull-packages
+
+      - name: Wait for the new version
+        run: |
+          set -u
+          if [ "$GITHUB_REF_TYPE" != tag ]; then
+            python3 cgull-packages/tools/versions.py
+            exit
+          fi
+          v=${GITHUB_REF_NAME#v}
+          want="apt amd64 $v-1
+          apt arm64 $v-1
+          dnf x86_64 $v-1
+          dnf aarch64 $v-1
+          pkg FreeBSD:14:amd64 $v
+          pkg FreeBSD:15:amd64 $v"
+          deadline=$(( $(date +%s) + 60 * 60 ))
+          while :; do
+            have=$(python3 cgull-packages/tools/versions.py 2>&1 | awk '$3 == "lendle" { print $1, $2, $4 }') || true
+            missing=$(echo "$want" | sed 's/^ *//' | grep -vxF -f <(echo "$have") || true)
+            if [ -z "$missing" ]; then
+              echo "pkg.cgull.org serves lendle $v:"
+              echo "$have"
+              exit 0
+            fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::pkg.cgull.org still doesn't serve lendle $v after an hour"
+              echo "missing:"; echo "$missing"
+              echo "serving:"; echo "$have"
+              gh run list -R matthewp/cgull-packages -L 5 || true
+              exit 1
+            fi
+            sleep 30
+          done
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  # Then install it from the repositories the way the README says, and
+  # check it, on each system they're for.
+  pkg-install:
+    needs: pkg-check
+    if: ${{ !cancelled() && needs.pkg-check.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install from pkg.cgull.org
+        run: |
+          [ "$GITHUB_REF_TYPE" = tag ] && v=${GITHUB_REF_NAME#v} || v=
+          for img in ubuntu:22.04 ubuntu:24.04 debian:12; do
+            echo "::group::$img"
+            docker run --rm -v "$PWD:/w" -w /w -e DEBIAN_FRONTEND=noninteractive "$img" sh -c \
+              "apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null &&
+               tools/pkg/repo-install.sh $v"
+            echo "::endgroup::"
+          done
+          echo "::group::fedora"
+          docker run --rm -v "$PWD:/w" -w /w fedora:latest tools/pkg/repo-install.sh $v
+          echo "::endgroup::"
+
+  pkg-install-freebsd:
+    needs: pkg-check
+    if: ${{ !cancelled() && needs.pkg-check.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ["14.3", "15.0"]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        run: |
+          [ "$GITHUB_REF_TYPE" = tag ] && v=${GITHUB_REF_NAME#v} || v=
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+
+      - name: Install from pkg.cgull.org on FreeBSD ${{ matrix.release }}
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: ${{ matrix.release }}
+          usesh: true
+          envs: 'VERSION'
+          run: tools/pkg/repo-install.sh $VERSION

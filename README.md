@@ -43,24 +43,58 @@ Linux:
 brew install matthewp/cgull/lendle
 ```
 
-On Debian 12 or newer and Ubuntu 22.04 or newer (use `arm64` for
-arm64):
+On Debian 12 or newer and Ubuntu 22.04 or newer (amd64 and arm64), add
+the cgull package repository once and install from it; `apt upgrade` then
+keeps lendle up to date:
+
+```sh
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo curl -fsSLo /etc/apt/keyrings/cgull.gpg https://pkg.cgull.org/cgull.gpg
+sudo curl -fsSLo /etc/apt/sources.list.d/cgull.sources https://pkg.cgull.org/cgull.sources
+sudo apt update
+sudo apt install lendle
+```
+
+On Fedora (x86_64 and aarch64), the same with dnf, which asks you to accept
+the key the first time:
+
+```sh
+sudo curl -fsSLo /etc/yum.repos.d/cgull.repo https://pkg.cgull.org/cgull.repo
+sudo dnf install lendle
+```
+
+On FreeBSD 14 or 15 (amd64), as root; `pkg` installs `llvm20` from
+FreeBSD's own repository, and `pkg upgrade` keeps lendle up to date:
+
+```sh
+mkdir -p /usr/local/etc/pkg/repos /usr/local/etc/pkg/keys
+fetch -o /usr/local/etc/pkg/keys/cgull.pub https://pkg.cgull.org/freebsd/cgull.pub
+fetch -o /usr/local/etc/pkg/repos/cgull.conf https://pkg.cgull.org/freebsd/cgull.conf
+pkg update
+pkg install lendle
+```
+
+The apt and dnf repositories are signed with the OpenPGP key `0D5A 88B5
+EEA9 AC16 4F71 CD82 3A52 87F2 AD59 D82C` (cgull packages), and the FreeBSD
+one with an RSA key; both keys, and the files these commands fetch, are in
+[matthewp/cgull-packages](https://github.com/matthewp/cgull-packages).
+
+To install one package by hand instead, download it from the latest
+release (`lendle_arm64.deb` and `lendle.aarch64.rpm` for arm64); install a
+newer one the same way to upgrade:
 
 ```sh
 curl -LO https://github.com/matthewp/lendle/releases/latest/download/lendle_amd64.deb
 sudo apt install ./lendle_amd64.deb
-```
-
-On Fedora (`aarch64` for arm64):
-
-```sh
 sudo dnf install https://github.com/matthewp/lendle/releases/latest/download/lendle.x86_64.rpm
 ```
 
-The packages put `lendle` on your `PATH` and `lendle.h` in `/usr/include`
-(Homebrew: `$(brew --prefix)/include`, so pass `-I$(brew --prefix)/include`
-after `--`, or copy the header into your project). They need glibc 2.35 or
-newer on Linux, and your system's C library headers (the packages pull in
+The packages put `lendle` on your `PATH` and `lendle.h` in `/usr/include`.
+On FreeBSD it's in `/usr/local/include` and with Homebrew in
+`$(brew --prefix)/include`, which compilers don't search by themselves:
+pass `-I/usr/local/include` (or `-I$(brew --prefix)/include`) after `--`,
+or copy the header into your project. They need glibc 2.35 or newer on
+Linux, and your system's C library headers (the packages pull in
 `libc6-dev` or `glibc-devel`; Xcode's command line tools on macOS). For
 other systems there are archives for Linux, macOS and FreeBSD and a
 WebAssembly build on the [releases
@@ -125,6 +159,23 @@ formula from `tools/pkg/lendle.rb.in` and the release's `SHA256SUMS`
 [matthewp/homebrew-cgull](https://github.com/matthewp/homebrew-cgull), and
 then installs and tests it with Homebrew on macOS and Linux.
 
+The FreeBSD build runs on FreeBSD 14.3 and 15.0, and each makes a `.pkg`
+for its major version (`tools/pkg/freebsd.sh`: `/usr/local/bin/lendle`,
+`/usr/local/include/lendle.h`, depending on `llvm20`), attached as
+`lendle-<version>-freebsd14-amd64.pkg` and `-freebsd15-amd64.pkg`.
+After a release, the `pkg-publish` job commits the new tag to
+`projects/lendle` in
+[matthewp/cgull-packages](https://github.com/matthewp/cgull-packages)
+(with the deploy key in the `release` environment's
+`CGULL_PACKAGES_DEPLOY_KEY`), whose workflow then rebuilds and uploads the
+apt, dnf and FreeBSD repositories at pkg.cgull.org from the release's
+packages. `pkg-check` waits, for up to an hour, until every repository's
+signed index lists the new version, and fails the run if one doesn't;
+then `pkg-install` and `pkg-install-freebsd` install it from the
+repositories as Installing says (`tools/pkg/repo-install.sh`) in Ubuntu
+22.04 and 24.04, Debian 12 and Fedora on x86_64 and arm64, and on FreeBSD
+14.3 and 15.0, and check it.
+
 Once the release is up, set `PLAY_VERSION` in `site/src/main.c` to the new
 version and push: the site's playground (`/playground`) runs that release's
 `lendle-wasm32-wasi` build, which the site fetches when it is built (see
@@ -148,8 +199,8 @@ needs, `tools/dist.sh /opt/llvm 0.1.0 lendle-linux-amd64` builds
 `dist/lendle-linux-amd64.tar.gz` (`-DLENDLE_STATIC=ON`; it needs zlib and
 zstd development files), and `tools/smoke.sh dist/lendle-linux-amd64`
 checks it. Running the workflow by hand (Actions, "Run workflow") builds,
-packages and tests every platform without releasing, and installs the
-formula the tap has now.
+packages and tests every platform without releasing, installs the
+formula the tap has now, and installs what pkg.cgull.org serves now.
 
 ### WebAssembly build
 
@@ -2246,7 +2297,7 @@ docs/core.md            the contract and the primitives the core is built from
 demos/<name>/           the demo programs and their run fixtures
 site/                   the project page, a cgull program (site/README.md)
 tools/wasm/             the WebAssembly build (README: WebAssembly build)
-tools/pkg/              .deb/.rpm packages and the Homebrew formula (README: Release builds)
+tools/pkg/              .deb/.rpm/FreeBSD packages, repository install check and the Homebrew formula (README: Release builds)
 ```
 
 ## License

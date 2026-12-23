@@ -83,24 +83,55 @@ Linux:</p>
 $ brew install matthewp/cgull/lendle
 </pre>
 <p><b>Debian and Ubuntu</b> (Debian&nbsp;12 or newer, Ubuntu&nbsp;22.04 or
-newer). For arm64, use <code>lendle_arm64.deb</code>:</p>
+newer; amd64 and arm64). Add the cgull package repository once, then
+install from it; <code>apt upgrade</code> keeps lendle up to date:</p>
+<pre class=terminal>
+$ sudo install -d -m 0755 /etc/apt/keyrings
+$ sudo curl -fsSLo /etc/apt/keyrings/cgull.gpg https://pkg.cgull.org/cgull.gpg
+$ sudo curl -fsSLo /etc/apt/sources.list.d/cgull.sources https://pkg.cgull.org/cgull.sources
+$ sudo apt update
+$ sudo apt install lendle
+</pre>
+<p><b>Fedora</b> (x86_64 and aarch64). dnf asks you to accept the key the
+first time:</p>
+<pre class=terminal>
+$ sudo curl -fsSLo /etc/yum.repos.d/cgull.repo https://pkg.cgull.org/cgull.repo
+$ sudo dnf install lendle
+</pre>
+<p><b>FreeBSD</b> 14 or 15 (amd64), as root. <code>pkg</code> installs
+<code>llvm20</code> from FreeBSD&rsquo;s own repository, and
+<code>pkg upgrade</code> keeps lendle up to date:</p>
+<pre class=terminal>
+# mkdir -p /usr/local/etc/pkg/repos /usr/local/etc/pkg/keys
+# fetch -o /usr/local/etc/pkg/keys/cgull.pub https://pkg.cgull.org/freebsd/cgull.pub
+# fetch -o /usr/local/etc/pkg/repos/cgull.conf https://pkg.cgull.org/freebsd/cgull.conf
+# pkg update
+# pkg install lendle
+</pre>
+<p>The apt and dnf repositories are signed with the OpenPGP key
+<code>0D5A&nbsp;88B5&nbsp;EEA9&nbsp;AC16&nbsp;4F71&nbsp;CD82&nbsp;3A52&nbsp;87F2&nbsp;AD59&nbsp;D82C</code>
+(cgull packages), and the FreeBSD one with an RSA key. Both keys, and the
+files these commands fetch, are in
+<a href="https://github.com/matthewp/cgull-packages">matthewp/cgull-packages</a>.</p>
+<p>Each puts <code>lendle</code> on your <code>PATH</code> and
+<code>lendle.h</code> where your compiler can find it with
+<code>#include &lt;lendle.h&gt;</code>: <code>/usr/include</code> on Linux,
+where the packages also install your C library&rsquo;s headers. On FreeBSD
+it is in <code>/usr/local/include</code>, and with Homebrew in
+<code>$(brew --prefix)/include</code>, which compilers don&rsquo;t search by
+themselves: add <code>-I/usr/local/include</code> (or
+<code>-I$(brew --prefix)/include</code>) after <code>--</code>, or copy the
+header into your project. On macOS, the command line tools provide the
+system headers. The Linux builds need glibc&nbsp;2.35 or newer.</p>
+<p><b>One package.</b> To install a package without the repository,
+download it from the latest release (<code>lendle_arm64.deb</code> and
+<code>lendle.aarch64.rpm</code> for arm64). To upgrade, install the new one
+the same way.</p>
 <pre class=terminal>
 $ curl -LO https://github.com/matthewp/lendle/releases/latest/download/lendle_amd64.deb
 $ sudo apt install ./lendle_amd64.deb
-</pre>
-<p><b>Fedora</b>. For arm64, use <code>lendle.aarch64.rpm</code>:</p>
-<pre class=terminal>
 $ sudo dnf install https://github.com/matthewp/lendle/releases/latest/download/lendle.x86_64.rpm
 </pre>
-<p>Each puts <code>lendle</code> on your <code>PATH</code> and
-<code>lendle.h</code> where your compiler can find it with
-<code>#include &lt;lendle.h&gt;</code>: <code>/usr/include</code> for the
-packages, which also install your C library&rsquo;s headers. With
-Homebrew it is in <code>$(brew --prefix)/include</code>: add
-<code>-I$(brew --prefix)/include</code> after <code>--</code>, or copy the
-header into your project. On macOS, the command line tools provide the
-system headers. The Linux builds need glibc&nbsp;2.35 or newer. To
-upgrade a package, install the new one the same way.</p>
 <p><b>Archives.</b> For other systems, download the archive for yours from the
 <a href="https://github.com/matthewp/lendle/releases">releases page</a>:
 <code>lendle-linux-amd64</code>, <code>lendle-linux-arm64</code>,
