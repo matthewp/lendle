@@ -159,7 +159,8 @@ formula from `tools/pkg/lendle.rb.in` and the release's `SHA256SUMS`
 [matthewp/homebrew-cgull](https://github.com/matthewp/homebrew-cgull), and
 then installs and tests it with Homebrew on macOS and Linux.
 
-The FreeBSD build runs on FreeBSD 14.3 and 15.0, and each makes a `.pkg`
+The FreeBSD build runs on FreeBSD 14.4 and 15.1 (the releases FreeBSD's
+own packages are built for), and each makes a `.pkg`
 for its major version (`tools/pkg/freebsd.sh`: `/usr/local/bin/lendle`,
 `/usr/local/include/lendle.h`, depending on `llvm20`), attached as
 `lendle-<version>-freebsd14-amd64.pkg` and `-freebsd15-amd64.pkg`.
@@ -174,7 +175,7 @@ signed index lists the new version, and fails the run if one doesn't;
 then `pkg-install` and `pkg-install-freebsd` install it from the
 repositories as Installing says (`tools/pkg/repo-install.sh`) in Ubuntu
 22.04 and 24.04, Debian 12 and Fedora on x86_64 and arm64, and on FreeBSD
-14.3 and 15.0, and check it.
+14.4 and 15.1, and check it.
 
 Once the release is up, set `PLAY_VERSION` in `site/src/main.c` to the new
 version and push: the site's playground (`/playground`) runs that release's
