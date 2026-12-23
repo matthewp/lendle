@@ -33,7 +33,7 @@ static const char text_releases[] = {
 // The lendle the playground runs: the lendle-wasm32-wasi.tar.gz of this
 // release, which play-wasm.mjs fetches at build time. Bump it once that
 // release's downloads are up (see README.md).
-#define PLAY_VERSION "0.1.3"
+#define PLAY_VERSION "0.1.4"
 // Bump when public/play/play.js or worker.js changes.
 #define PLAY_SCRIPT_VERSION "1"
 
