@@ -1,10 +1,14 @@
 name: Release
 
 # Pushing a version tag (v0.1.0, v0.2.0-rc.1, ...) builds lendle for each
-# platform (and as WebAssembly: .github/workflows/wasm.yaml) and publishes
-# a GitHub Release with the archives and SHA256SUMS.
-# Tags with a hyphen are marked as pre-releases. Running the workflow by
-# hand builds and tests everything without releasing.
+# platform (and as WebAssembly: .github/workflows/wasm.yaml), packages the
+# Linux builds as .deb and .rpm, and publishes a GitHub Release with the
+# archives, the packages and SHA256SUMS. Then it updates the Homebrew
+# formula in the tap (matthewp/homebrew-cgull) and installs it on macOS
+# and Linux.
+# Tags with a hyphen are marked as pre-releases and leave the tap alone.
+# Running the workflow by hand builds, packages and tests everything
+# without releasing, and checks the formula the tap has now.
 on:
   push:
     tags: ['v*']
@@ -147,9 +151,72 @@ jobs:
           python3 tools/matrix.py --out build/matrix
           python3 tools/wasm/difftest.py -j 1 unpacked/lendle-linux-amd64/bin/lendle unpacked/lendle-wasm32-wasi/lendle-wasm
 
+  # .deb and .rpm packages of the Linux builds (tools/pkg), installed and
+  # checked in each distribution they support.
+  packages:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            rpm: x86_64
+            os: ubuntu-24.04
+          - arch: arm64
+            rpm: aarch64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    env:
+      NFPM_VERSION: 2.49.2
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then v=${GITHUB_REF_NAME#v}; else v=dev-${GITHUB_SHA::7}; fi
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: lendle-linux-${{ matrix.arch }}
+
+      - name: Install nfpm
+        run: |
+          case ${{ matrix.arch }} in amd64) a=x86_64 ;; arm64) a=arm64 ;; esac
+          f=nfpm_${NFPM_VERSION}_Linux_$a.tar.gz
+          mkdir "$RUNNER_TEMP/nfpm" && cd "$RUNNER_TEMP/nfpm"
+          base=https://github.com/goreleaser/nfpm/releases/download/v$NFPM_VERSION
+          curl -fsSLO --retry 3 "$base/$f"
+          curl -fsSLO --retry 3 "$base/checksums.txt"
+          grep " $f\$" checksums.txt | sha256sum -c
+          tar -xzf "$f" nfpm
+          echo "$RUNNER_TEMP/nfpm" >> "$GITHUB_PATH"
+
+      - name: Build the packages
+        run: tools/pkg/packages.sh "$VERSION" ${{ matrix.arch }} lendle-linux-${{ matrix.arch }}.tar.gz pkg
+
+      - name: Install and check them
+        run: |
+          for img in ubuntu:22.04 ubuntu:24.04 debian:12; do
+            echo "::group::$img"
+            docker run --rm -v "$PWD:/w" -w /w -e DEBIAN_FRONTEND=noninteractive "$img" sh -c \
+              "apt-get update -qq && apt-get install -y -qq ./pkg/lendle_${{ matrix.arch }}.deb >/dev/null &&
+               tools/pkg/check.sh '$VERSION'"
+            echo "::endgroup::"
+          done
+          echo "::group::fedora"
+          docker run --rm -v "$PWD:/w" -w /w fedora:latest sh -c \
+            "dnf install -y -q ./pkg/lendle.${{ matrix.rpm }}.rpm && tools/pkg/check.sh '$VERSION'"
+          echo "::endgroup::"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lendle-packages-${{ matrix.arch }}
+          path: pkg/*
+
   release:
     if: github.ref_type == 'tag'
-    needs: [build, build-freebsd, wasm, wasm-compare]
+    needs: [build, build-freebsd, wasm, wasm-compare, packages]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -157,7 +224,7 @@ jobs:
           merge-multiple: true
 
       - name: Checksums
-        run: sha256sum lendle-*.tar.gz > SHA256SUMS && cat SHA256SUMS
+        run: sha256sum lendle-*.tar.gz lendle*.deb lendle*.rpm > SHA256SUMS && cat SHA256SUMS
 
       - name: Create release
         uses: softprops/action-gh-release@v2
@@ -165,4 +232,86 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             lendle-*.tar.gz
+            lendle*.deb
+            lendle*.rpm
             SHA256SUMS
+
+  # Point the Homebrew formula at the new release. The tap is shared with
+  # other projects, so this changes only Formula/lendle.rb, and starts
+  # again from the tap's new state if someone else pushed first.
+  homebrew:
+    if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
+    needs: release
+    runs-on: ubuntu-latest
+    environment: release
+    env:
+      TAP: matthewp/homebrew-cgull
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Write the formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" -p SHA256SUMS -D "$RUNNER_TEMP"
+          tools/pkg/formula.sh "${GITHUB_REF_NAME#v}" "$RUNNER_TEMP/SHA256SUMS" > "$RUNNER_TEMP/lendle.rb"
+          cat "$RUNNER_TEMP/lendle.rb"
+
+      - name: Push it to the tap
+        env:
+          DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+        run: |
+          set -eu
+          v=${GITHUB_REF_NAME#v}
+          key=$RUNNER_TEMP/tap-key
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$DEPLOY_KEY" > "$key")
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$RUNNER_TEMP/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts"
+          git clone -q "git@github.com:$TAP.git" "$RUNNER_TEMP/tap"
+          cd "$RUNNER_TEMP/tap"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for try in 1 2 3 4 5; do
+            git fetch -q origin main
+            git reset -q --hard origin/main
+            mkdir -p Formula
+            cp "$RUNNER_TEMP/lendle.rb" Formula/lendle.rb
+            git add Formula/lendle.rb
+            if git diff --cached --quiet; then
+              echo "Formula/lendle.rb is already at $v"
+              exit 0
+            fi
+            git commit -q -m "lendle $v"
+            if git push -q origin HEAD:main; then
+              echo "pushed lendle $v to $TAP"
+              exit 0
+            fi
+            sleep $((try * 10))
+          done
+          echo "couldn't push to $TAP"
+          exit 1
+
+  # Install lendle from the tap and run the formula's test: after a release
+  # it must be the new version; run by hand, whatever the tap has now.
+  brew-check:
+    needs: homebrew
+    if: ${{ !cancelled() && (needs.homebrew.result == 'success' || github.event_name == 'workflow_dispatch') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    env:
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_ENV_HINTS: 1
+    steps:
+      - name: Install from the tap
+        run: |
+          [ -x /home/linuxbrew/.linuxbrew/bin/brew ] && eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          brew install matthewp/cgull/lendle
+          brew test matthewp/cgull/lendle
+          lendle --version
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            lendle --version | grep "^lendle ${GITHUB_REF_NAME#v} "
+          fi

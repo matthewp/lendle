@@ -34,6 +34,39 @@ demos/wc/wc.c:122:59: note: borrow later used here
       |                                                           ^
 ```
 
+## Installing
+
+With [Homebrew](https://brew.sh), on macOS 14 or newer (Apple silicon) or
+Linux:
+
+```sh
+brew install matthewp/cgull/lendle
+```
+
+On Debian 12 or newer and Ubuntu 22.04 or newer (use `arm64` for
+arm64):
+
+```sh
+curl -LO https://github.com/matthewp/lendle/releases/latest/download/lendle_amd64.deb
+sudo apt install ./lendle_amd64.deb
+```
+
+On Fedora (`aarch64` for arm64):
+
+```sh
+sudo dnf install https://github.com/matthewp/lendle/releases/latest/download/lendle.x86_64.rpm
+```
+
+The packages put `lendle` on your `PATH` and `lendle.h` in `/usr/include`
+(Homebrew: `$(brew --prefix)/include`, so pass `-I$(brew --prefix)/include`
+after `--`, or copy the header into your project). They need glibc 2.35 or
+newer on Linux, and your system's C library headers (the packages pull in
+`libc6-dev` or `glibc-devel`; Xcode's command line tools on macOS). For
+other systems there are archives for Linux, macOS and FreeBSD and a
+WebAssembly build on the [releases
+page](https://github.com/matthewp/lendle/releases) (see Release builds
+below), or build from source.
+
 ## Building and running
 
 It needs an LLVM/Clang 20 release with headers and `libclang-cpp`. homelab2
@@ -67,12 +100,30 @@ checker core (see "How it works") instead of checking.
 ### Release builds
 
 Pushing a version tag builds lendle for Linux (x86_64, arm64), macOS
-(arm64) and FreeBSD (x86_64), and as WebAssembly (below), and publishes a
-GitHub Release (`.github/workflows/release.yaml`):
+(arm64) and FreeBSD (x86_64), and as WebAssembly (below), packages the
+Linux builds as `.deb` and `.rpm`, and publishes a GitHub Release
+(`.github/workflows/release.yaml`):
 
 ```sh
 git tag v0.1.0 && git push origin v0.1.0    # a tag with a hyphen is a pre-release
 ```
+
+The packages are built with [nfpm](https://nfpm.goreleaser.com) from the
+Linux archives (`tools/pkg/nfpm.yaml`, `tools/pkg/packages.sh`), and each is
+installed and checked (`tools/pkg/check.sh`) in Ubuntu 22.04 and 24.04,
+Debian 12 and Fedora before the release. They install the archive's
+`bin/` and `lib/` together in `/usr/lib/lendle`, with `/usr/bin/lendle` a
+symlink, so lendle finds Clang's headers next to itself. Each release has
+them under their versioned names (`lendle_0.1.3-1_amd64.deb`,
+`lendle-0.1.3-1.x86_64.rpm`) and as `lendle_amd64.deb`, `lendle_arm64.deb`,
+`lendle.x86_64.rpm` and `lendle.aarch64.rpm`, which `releases/latest/download/`
+always finds.
+
+After a release (not a pre-release), the workflow writes the Homebrew
+formula from `tools/pkg/lendle.rb.in` and the release's `SHA256SUMS`
+(`tools/pkg/formula.sh`), pushes it to the tap,
+[matthewp/homebrew-cgull](https://github.com/matthewp/homebrew-cgull), and
+then installs and tests it with Homebrew on macOS and Linux.
 
 Once the release is up, set `PLAY_VERSION` in `site/src/main.c` to the new
 version and push: the site's playground (`/playground`) runs that release's
@@ -96,8 +147,9 @@ LLVM-20.1.8-Linux-X64 /opt/llvm` fetches the parts of the LLVM release it
 needs, `tools/dist.sh /opt/llvm 0.1.0 lendle-linux-amd64` builds
 `dist/lendle-linux-amd64.tar.gz` (`-DLENDLE_STATIC=ON`; it needs zlib and
 zstd development files), and `tools/smoke.sh dist/lendle-linux-amd64`
-checks it. Running the workflow by hand (Actions, "Run workflow") builds
-and tests every platform without releasing.
+checks it. Running the workflow by hand (Actions, "Run workflow") builds,
+packages and tests every platform without releasing, and installs the
+formula the tap has now.
 
 ### WebAssembly build
 
@@ -2194,6 +2246,7 @@ docs/core.md            the contract and the primitives the core is built from
 demos/<name>/           the demo programs and their run fixtures
 site/                   the project page, a cgull program (site/README.md)
 tools/wasm/             the WebAssembly build (README: WebAssembly build)
+tools/pkg/              .deb/.rpm packages and the Homebrew formula (README: Release builds)
 ```
 
 ## License

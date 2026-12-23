@@ -77,7 +77,31 @@ Error while processing catches.c.
 </pre>
 
 <h2>INSTALLING</h2>
-<p>Download the archive for your system from the
+<p><b>Homebrew</b>, on macOS&nbsp;14 or newer (Apple silicon) or
+Linux:</p>
+<pre class=terminal>
+$ brew install matthewp/cgull/lendle
+</pre>
+<p><b>Debian and Ubuntu</b> (Debian&nbsp;12 or newer, Ubuntu&nbsp;22.04 or
+newer). For arm64, use <code>lendle_arm64.deb</code>:</p>
+<pre class=terminal>
+$ curl -LO https://github.com/matthewp/lendle/releases/latest/download/lendle_amd64.deb
+$ sudo apt install ./lendle_amd64.deb
+</pre>
+<p><b>Fedora</b>. For arm64, use <code>lendle.aarch64.rpm</code>:</p>
+<pre class=terminal>
+$ sudo dnf install https://github.com/matthewp/lendle/releases/latest/download/lendle.x86_64.rpm
+</pre>
+<p>Each puts <code>lendle</code> on your <code>PATH</code> and
+<code>lendle.h</code> where your compiler can find it with
+<code>#include &lt;lendle.h&gt;</code>: <code>/usr/include</code> for the
+packages, which also install your C library&rsquo;s headers. With
+Homebrew it is in <code>$(brew --prefix)/include</code>: add
+<code>-I$(brew --prefix)/include</code> after <code>--</code>, or copy the
+header into your project. On macOS, the command line tools provide the
+system headers. The Linux builds need glibc&nbsp;2.35 or newer. To
+upgrade a package, install the new one the same way.</p>
+<p><b>Archives.</b> For other systems, download the archive for yours from the
 <a href="https://github.com/matthewp/lendle/releases">releases page</a>:
 <code>lendle-linux-amd64</code>, <code>lendle-linux-arm64</code>,
 <code>lendle-macos-arm64</code> or <code>lendle-freebsd-amd64</code>.

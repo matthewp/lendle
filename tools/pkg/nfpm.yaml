@@ -1,0 +1,69 @@
+# .deb and .rpm packages of a Linux release archive, built by
+# tools/pkg/packages.sh (which sets VERSION and ARCH and unpacks the
+# archive into ./unpacked). See https://nfpm.goreleaser.com.
+#
+# lendle finds Clang's headers next to the real path of its binary
+# (bin/../lib/clang/20), so the archive's bin/ and lib/ stay together in
+# /usr/lib/lendle and /usr/bin/lendle is a symlink.
+name: lendle
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+version_schema: semver
+release: 1
+section: devel
+priority: optional
+maintainer: Matthew Phillips <matthew@matthewphillips.info>
+description: |-
+  Borrow checker for C
+   Lendle checks ownership and borrowing annotations in C code: use after
+   free, double free, leaks and conflicting borrows, before the code runs.
+vendor: Lendle
+homepage: https://lendle.cgull.org
+license: BSD-3-Clause
+
+contents:
+  - dst: /usr/lib/lendle
+    type: dir
+  - src: unpacked/bin
+    dst: /usr/lib/lendle/bin
+    type: tree
+  - src: unpacked/lib
+    dst: /usr/lib/lendle/lib
+    type: tree
+  - src: /usr/lib/lendle/bin/lendle
+    dst: /usr/bin/lendle
+    type: symlink
+  - src: unpacked/include/lendle.h
+    dst: /usr/include/lendle.h
+  - dst: /usr/share/doc/lendle
+    type: dir
+  - src: unpacked/README.md
+    dst: /usr/share/doc/lendle/README.md
+  - src: unpacked/LICENSE
+    dst: /usr/share/doc/lendle/copyright
+    packager: deb
+  - dst: /usr/share/licenses/lendle
+    type: dir
+    packager: rpm
+  - src: unpacked/LICENSE
+    dst: /usr/share/licenses/lendle/LICENSE
+    type: license
+    packager: rpm
+
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.35)
+      - libc6-dev | libc-dev
+  rpm:
+    depends:
+      - glibc >= 2.35
+      - glibc-devel
+
+deb:
+  compression: xz
+rpm:
+  summary: Borrow checker for C
+  compression: xz
+  group: Development/Tools
