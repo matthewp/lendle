@@ -8,10 +8,12 @@ name: Release
 # (matthewp/homebrew-cgull) and installs it on macOS and Linux, and has
 # matthewp/cgull-packages publish the packages in the apt, dnf and FreeBSD
 # repositories at pkg.cgull.org, waits until they're there and installs
-# them from there, and publishes the Arch Linux package lendle-bin in the
-# AUR (.github/workflows/aur.yaml) and installs it from there.
+# them from there, publishes the Arch Linux package lendle-bin in the
+# AUR (.github/workflows/aur.yaml) and installs it from there, and
+# publishes the npm packages (.github/workflows/npm.yaml) and installs them
+# from npm.
 # Tags with a hyphen are marked as pre-releases and leave the tap, the
-# repositories and the AUR alone. Running the workflow by hand builds,
+# repositories, the AUR and npm alone. Running the workflow by hand builds,
 # packages and tests everything without releasing, and checks what the
 # tap, the repositories and the AUR have now.
 on:
@@ -512,3 +514,20 @@ jobs:
       tag: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
       publish: ${{ github.ref_type == 'tag' }}
     secrets: inherit
+
+  # The npm packages (.github/workflows/npm.yaml): after a release, pack
+  # them from its archives, install and check the tarballs on each system,
+  # publish them to npm with trusted publishing, and install them from
+  # there. npm's trusted publishers name this file, release.yaml, as the
+  # workflow: npm checks the calling workflow, not npm.yaml. Publishing is
+  # off until the repository variable NPM_TRUSTED is `true`.
+  npm:
+    needs: release
+    if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/npm.yaml
+    with:
+      tag: ${{ github.ref_name }}
+      publish: true

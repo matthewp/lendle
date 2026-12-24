@@ -1,0 +1,326 @@
+name: npm
+
+# lendle's npm packages (tools/npm): `lendle`, the command, and its optional
+# dependencies lendle-linux-x64-gnu, lendle-linux-arm64-gnu,
+# lendle-darwin-arm64, lendle-freebsd-x64 and lendle-wasm32-wasi, made from
+# a release's archives. The release workflow calls this after each release
+# (tags without a hyphen). It packs them, installs the tarballs from a local
+# registry on each kind of system (and with pnpm and Yarn) and checks them,
+# then publishes them to npm, platform packages first, and installs them
+# from npm on fresh runners.
+#
+# Publishing uses npm trusted publishing (OIDC, no token; provenance comes
+# with it). npm checks the CALLING workflow, so each package's trusted
+# publisher names release.yaml in matthewp/lendle, with no environment.
+# Until those exist, publishing stays off: it runs only once the
+# repository variable NPM_TRUSTED is `true`. Versions already on npm are
+# skipped, so a rerun is safe.
+#
+# Running this by hand packs the latest release (or the one given), and
+# installs and checks the tarballs; it never publishes.
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: The release to package (v0.1.6)
+        type: string
+        required: true
+      publish:
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release to package (default the latest)
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Download the release's archives
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -eu
+          tag=${TAG:-$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName)}
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" -p 'lendle-*.tar.gz' -p SHA256SUMS -D assets
+          (cd assets && sha256sum -c --ignore-missing SHA256SUMS)
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Pack
+        run: tools/npm/build.sh "${{ steps.version.outputs.version }}" assets npm
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-packages
+          path: |
+            npm/*.tgz
+            npm/ORDER
+
+  # Install the tarballs from a local registry (tools/npm/registry.mjs), so
+  # npm, pnpm and Yarn pick the optional dependencies as they will from
+  # npmjs.com, and check that the right build runs. Each job also keeps
+  # lendle's output on the demos, which `compare` holds to Linux x64's.
+  test:
+    needs: pack
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x64
+            os: ubuntu-24.04
+            expect: native
+          - label: linux-x64-glibc-2.35
+            os: ubuntu-22.04
+            expect: native
+          - label: linux-arm64
+            os: ubuntu-24.04-arm
+            expect: native
+          - label: macos-arm64
+            os: macos-26
+            expect: native
+          - label: windows-x64
+            os: windows-latest
+            expect: wasm
+          - label: alpine
+            os: ubuntu-24.04
+            docker: node:24-alpine
+            expect: wasm
+          - label: linux-x64-pnpm
+            os: ubuntu-24.04
+            client: pnpm
+            expect: native
+          - label: linux-x64-yarn
+            os: ubuntu-24.04
+            client: yarn
+            expect: native
+          - label: alpine-yarn
+            os: ubuntu-24.04
+            docker: node:24-alpine
+            client: yarn
+            expect: wasm
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.pack.outputs.version }}
+      EXPECT: ${{ matrix.expect }}
+      NPM_CLIENT: ${{ matrix.client || 'npm' }}
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: 0
+    steps:
+      - name: Keep line endings (Windows)
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        if: ${{ !matrix.docker }}
+        with:
+          node-version: 24
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-packages
+          path: npm
+
+      - name: Install and check (${{ matrix.label }})
+        run: |
+          set -eu
+          pm="corepack enable && corepack prepare pnpm@10 --activate >/dev/null && corepack prepare yarn@4 --activate >/dev/null"
+          [ "$NPM_CLIENT" = npm ] && pm=true
+          if [ -n "${{ matrix.docker }}" ]; then
+            docker run --rm -v "$PWD:/w" -w /w -e VERSION -e EXPECT -e NPM_CLIENT -e COREPACK_ENABLE_DOWNLOAD_PROMPT \
+              -e OUT=out ${{ matrix.docker }} sh -c "$pm && tools/npm/test.sh \"\$VERSION\" npm"
+          else
+            sh -c "$pm"
+            OUT=out tools/npm/test.sh "$VERSION" npm
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-out-${{ matrix.label }}
+          path: out
+
+  # FreeBSD: the native build needs FreeBSD's llvm20 package. Without it the
+  # command falls back to the WebAssembly build and says how to get llvm20.
+  test-freebsd:
+    needs: pack
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.pack.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-packages
+          path: npm
+
+      - name: Install and check on FreeBSD 14.4
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: "14.4"
+          usesh: true
+          envs: 'VERSION'
+          prepare: |
+            pkg install -y node24 npm-node24
+          run: |
+            set -e
+            EXPECT=wasm EXPECT_STDERR='pkg install llvm20' tools/npm/test.sh "$VERSION" npm
+            pkg install -y llvm20
+            EXPECT=native OUT=out tools/npm/test.sh "$VERSION" npm
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-out-freebsd-x64
+          path: out
+
+  # Every build, native or WebAssembly, says the same about the demos.
+  compare:
+    needs: [test, test-freebsd]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: npm-out-*
+          path: out
+
+      - name: Compare with Linux x64
+        run: |
+          set -u
+          ls out
+          [ -d out/npm-out-linux-x64 ] || { echo "::error::no output from linux-x64"; exit 1; }
+          bad=0
+          for d in out/npm-out-*; do
+            if diff -r out/npm-out-linux-x64 "$d"; then echo "${d#out/npm-out-}: the same"; else bad=1; fi
+          done
+          exit $bad
+
+  publish:
+    needs: [pack, test, test-freebsd, compare]
+    if: inputs.publish && vars.NPM_TRUSTED == 'true' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.pack.outputs.version }}
+    steps:
+      # no registry-url: the token setup-node would configure gets in the
+      # way of trusted publishing
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: npm with trusted publishing (11.5.1 or newer)
+        run: npm install -g npm@latest && npm --version
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-packages
+          path: npm
+
+      - name: Publish
+        run: |
+          set -eu
+          case $VERSION in *-*) tag="--tag next" ;; *) tag= ;; esac
+          while read -r t; do
+            name=${t%-"$VERSION".tgz}
+            if [ "$(npm view "$name@$VERSION" version 2>/dev/null)" = "$VERSION" ]; then
+              echo "$name@$VERSION is already on npm"
+              continue
+            fi
+            npm publish "npm/$t" --access public --provenance $tag
+          done < npm/ORDER
+
+  publish-off:
+    needs: [compare]
+    if: inputs.publish && vars.NPM_TRUSTED != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Not publishing
+        run: |
+          echo "::warning title=npm::Not published to npm: trusted publishing isn't set up. Once every package has a trusted publisher for release.yaml (tools/npm/publish-first.sh prints the commands), set the repository variable NPM_TRUSTED to true and rerun this job's workflow."
+
+  # Wait until npm serves the new version of every package.
+  npm-wait:
+    needs: [pack, publish]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.pack.outputs.version }}
+    steps:
+      - name: Wait for npm
+        run: |
+          set -u
+          for try in $(seq 1 40); do
+            missing=
+            for p in lendle-linux-x64-gnu lendle-linux-arm64-gnu lendle-darwin-arm64 lendle-freebsd-x64 lendle-wasm32-wasi lendle; do
+              [ "$(npm view "$p@$VERSION" version --prefer-online 2>/dev/null)" = "$VERSION" ] || missing="$missing $p"
+            done
+            [ -z "$missing" ] && { echo "npm serves all six at $VERSION"; exit 0; }
+            echo "not yet:$missing"
+            sleep 15
+          done
+          echo "::error::npm doesn't serve$missing at $VERSION"
+          exit 1
+
+  # Then install lendle from npm, as people will, and check it.
+  npm-check:
+    needs: [pack, npm-wait]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            expect: native
+          - os: ubuntu-24.04-arm
+            expect: native
+          - os: macos-26
+            expect: native
+          - os: windows-latest
+            expect: wasm
+          - os: ubuntu-24.04
+            docker: node:24-alpine
+            expect: wasm
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.pack.outputs.version }}
+      EXPECT: ${{ matrix.expect }}
+    steps:
+      - name: Keep line endings (Windows)
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        if: ${{ !matrix.docker }}
+        with:
+          node-version: 24
+
+      - name: Install from npm and check
+        run: |
+          if [ -n "${{ matrix.docker }}" ]; then
+            docker run --rm -v "$PWD:/w" -w /w -e VERSION -e EXPECT ${{ matrix.docker }} sh -c 'tools/npm/test.sh "$VERSION"'
+          else
+            tools/npm/test.sh "$VERSION"
+          fi
