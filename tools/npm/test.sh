@@ -49,6 +49,8 @@ cd "$proj"
 echo '{ "name": "lendle-npm-test", "version": "1.0.0", "private": true }' > package.json
 export npm_config_userconfig="$tmp/npmrc" npm_config_cache="$tmp/npm-cache"
 export npm_config_registry="$registry" npm_config_update_notifier=false
+# npx's notices ("npm notice run ...", on stderr) aren't lendle's output
+export npm_config_loglevel=warn
 printf 'registry=%s\n' "$registry" > "$tmp/npmrc"
 echo "== installing lendle@$version with $client from $registry"
 case $client in
