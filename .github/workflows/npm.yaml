@@ -1,6 +1,6 @@
 name: npm
 
-# lendle's npm packages (tools/npm): `lendle`, the command, and its optional
+# lendle's npm packages (tools/npm): `@matthewp/lendle`, the command, and its optional
 # dependencies lendle-linux-x64-gnu, lendle-linux-arm64-gnu,
 # lendle-darwin-arm64, lendle-freebsd-x64 and lendle-wasm32-wasi, made from
 # a release's archives. The release workflow calls this after each release
@@ -244,7 +244,7 @@ jobs:
           set -eu
           case $VERSION in *-*) tag="--tag next" ;; *) tag= ;; esac
           while read -r t; do
-            name=${t%-"$VERSION".tgz}
+            name=$(tar -xzOf "npm/$t" package/package.json | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).name')
             if [ "$(npm view "$name@$VERSION" version 2>/dev/null)" = "$VERSION" ]; then
               echo "$name@$VERSION is already on npm"
               continue
@@ -273,7 +273,7 @@ jobs:
           set -u
           for try in $(seq 1 40); do
             missing=
-            for p in lendle-linux-x64-gnu lendle-linux-arm64-gnu lendle-darwin-arm64 lendle-freebsd-x64 lendle-wasm32-wasi lendle; do
+            for p in lendle-linux-x64-gnu lendle-linux-arm64-gnu lendle-darwin-arm64 lendle-freebsd-x64 lendle-wasm32-wasi @matthewp/lendle; do
               [ "$(npm view "$p@$VERSION" version --prefer-online 2>/dev/null)" = "$VERSION" ] || missing="$missing $p"
             done
             [ -z "$missing" ] && { echo "npm serves all six at $VERSION"; exit 0; }
@@ -283,7 +283,7 @@ jobs:
           echo "::error::npm doesn't serve$missing at $VERSION"
           exit 1
 
-  # Then install lendle from npm, as people will, and check it.
+  # Then install lendle (@matthewp/lendle) from npm, as people will, and check it.
   npm-check:
     needs: [pack, npm-wait]
     strategy:

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install lendle from npm into a new project and check it: --version,
+# Install lendle (@matthewp/lendle) from npm into a new project and check it: --version,
 # --help, exit statuses, a clean file with lendle.h, a planted double free.
 #
 #   tools/npm/test.sh VERSION [TARBALL_DIR]
@@ -21,6 +21,7 @@ set -eu
 [ $# -ge 1 ] || { echo "usage: $0 VERSION [TARBALL_DIR]" >&2; exit 2; }
 version=$1
 client=${NPM_CLIENT:-npm}
+pkg=@matthewp/lendle # the command; its platform packages are unscoped
 root=$(pwd)
 [ -f "$root/tools/npm/registry.mjs" ] || { echo "run this from the repository's root" >&2; exit 2; }
 [ -z "${OUT:-}" ] || { mkdir -p "$OUT" && OUT=$(cd "$OUT" && pwd); }
@@ -52,14 +53,14 @@ export npm_config_registry="$registry" npm_config_update_notifier=false
 # npx's notices ("npm notice run ...", on stderr) aren't lendle's output
 export npm_config_loglevel=warn
 printf 'registry=%s\n' "$registry" > "$tmp/npmrc"
-echo "== installing lendle@$version with $client from $registry"
+echo "== installing $pkg@$version with $client from $registry"
 case $client in
   npm)
-    npm install --save-dev --no-audit --no-fund "lendle@$version"
+    npm install --save-dev --no-audit --no-fund "$pkg@$version"
     run() { npx --no-install lendle "$@"; }
     nodex() { node "$@"; } ;;
   pnpm)
-    pnpm add --save-dev --store-dir "$tmp/pnpm-store" "lendle@$version"
+    pnpm add --save-dev --store-dir "$tmp/pnpm-store" "$pkg@$version"
     run() { pnpm exec lendle "$@"; }
     nodex() { node "$@"; } ;;
   yarn)
@@ -75,7 +76,7 @@ npmMinimalAgeGate: 0
 EOF
     touch yarn.lock
     yarn --version
-    yarn add --dev "lendle@$version"
+    yarn add --dev "$pkg@$version"
     [ -f .pnp.cjs ] || fail "yarn didn't use Plug'n'Play"
     run() { yarn lendle "$@"; }
     nodex() { yarn node "$@"; } ;;
@@ -83,7 +84,7 @@ EOF
 esac
 [ $# -lt 2 ] || { echo "served:"; sed 's/^/  /' "$tmp/registry.log"; }
 
-inc=$(nodex -p 'require("path").join(require("path").dirname(require.resolve("lendle/package.json")), "include")')
+inc=$(nodex -p 'require("path").join(require("path").dirname(require.resolve("@matthewp/lendle/package.json")), "include")')
 echo "lendle.h is in $inc"
 
 # --version, --help
@@ -141,8 +142,8 @@ status ok.c -- -I"$inc"
 [ "$s" = 0 ] || { cat "$tmp/out"; fail "ok.c exited $s"; }
 # a path relative to the project, and an absolute one, as written
 if [ "$client" != yarn ]; then
-  status ok.c -- -Inode_modules/lendle/include
-  [ "$s" = 0 ] || { cat "$tmp/out"; fail "ok.c with -Inode_modules/lendle/include exited $s"; }
+  status ok.c -- -Inode_modules/@matthewp/lendle/include
+  [ "$s" = 0 ] || { cat "$tmp/out"; fail "ok.c with -Inode_modules/@matthewp/lendle/include exited $s"; }
 fi
 abs=$(nodex -p 'require("path").resolve("ok.c")')
 status "$abs" -- -I"$inc"

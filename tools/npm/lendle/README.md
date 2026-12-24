@@ -9,7 +9,7 @@ build, so annotated code still compiles with any C compiler.
 Website, guide and playground: https://lendle.cgull.org
 
 ```sh
-npm i -D lendle
+npm i -D @matthewp/lendle
 npx lendle src/main.c src/parse.c -- -Iinclude -DNDEBUG
 ```
 
@@ -17,8 +17,8 @@ Give `lendle` the files to check, then `--` and the flags you compile them
 with. It exits 0 when the code passes, 1 when it finds errors and 2 for a
 usage error. `npx lendle --help` lists the options.
 
-`lendle.h` is in this package, in `node_modules/lendle/include`: add
-`-Inode_modules/lendle/include` after `--`, or copy the header into your
+`lendle.h` is in this package, in `node_modules/@matthewp/lendle/include`: add
+`-Inode_modules/@matthewp/lendle/include` after `--`, or copy the header into your
 project.
 
 ```c

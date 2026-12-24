@@ -83,7 +83,7 @@ async function wasm() {
   const runner = locate('lendle-wasm32-wasi', 'lendle-wasm.mjs');
   if (!runner)
     fail(`no build of lendle for ${process.platform}-${process.arch} is installed. They come as optional ` +
-         `dependencies (${pkg ? `${pkg} or ` : ''}lendle-wasm32-wasi): reinstall lendle without --omit=optional or --no-optional.`);
+         `dependencies (${pkg ? `${pkg} or ` : ''}lendle-wasm32-wasi): reinstall without --omit=optional or --no-optional.`);
   if (Number(process.versions.node.split('.')[0]) < 22)
     fail(`the WebAssembly build of lendle needs Node 22 or newer; this is Node ${process.versions.node}`);
   process.stderr.write(hint);

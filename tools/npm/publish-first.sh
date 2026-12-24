@@ -1,6 +1,6 @@
 #!/bin/sh
 # Publish lendle's npm packages by hand, from tools/npm/build.sh's tarballs:
-# the platform packages first, lendle last. For the first release on npm,
+# the platform packages first, @matthewp/lendle (the command) last. For the first release on npm,
 # before trusted publishing can be set up (npm only lets you add a trusted
 # publisher to a package that exists); after that, the release workflow
 # publishes (.github/workflows/npm.yaml).
@@ -18,10 +18,12 @@ set -eu
 version=$1
 dir=$2
 repo=matthewp/lendle
-packages="lendle-linux-x64-gnu lendle-linux-arm64-gnu lendle-darwin-arm64 lendle-freebsd-x64 lendle-wasm32-wasi lendle"
+packages="lendle-linux-x64-gnu lendle-linux-arm64-gnu lendle-darwin-arm64 lendle-freebsd-x64 lendle-wasm32-wasi @matthewp/lendle"
+# npm pack names @scope/name's tarball scope-name-VERSION.tgz
+tgz() { echo "$dir/$(echo "${1#@}" | tr / -)-$version.tgz"; }
 
 for p in $packages; do
-  [ -f "$dir/$p-$version.tgz" ] || { echo "missing $dir/$p-$version.tgz (tools/npm/build.sh makes it)" >&2; exit 1; }
+  [ -f "$(tgz "$p")" ] || { echo "missing $(tgz "$p") (tools/npm/build.sh makes it)" >&2; exit 1; }
 done
 user=$(npm whoami 2>/dev/null) || { echo "not logged in to npm: npm login --auth-type=web" >&2; exit 1; }
 echo "publishing lendle $version as $user"
@@ -38,7 +40,7 @@ for p in $packages; do
   echo "$p@$version: publishing"
   set +e
   # shellcheck disable=SC2086
-  npm publish "$dir/$p-$version.tgz" --access public $tag --otp="$OTP" > "$dir/publish.log" 2>&1
+  npm publish "$(tgz "$p")" --access public $tag --otp="$OTP" > "$dir/publish.log" 2>&1
   s=$?
   set -e
   cat "$dir/publish.log"

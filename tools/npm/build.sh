@@ -5,9 +5,10 @@
 #
 # ASSETS_DIR holds the release's lendle-*.tar.gz (linux-amd64, linux-arm64,
 # macos-arm64, freebsd-amd64, wasm32-wasi). Writes each package's directory
-# to OUTDIR/pkg/<name> and its tarball (npm pack) to OUTDIR/<name>-VERSION.tgz:
+# to OUTDIR/pkg/<name> and its tarball (npm pack) to OUTDIR/<name>-VERSION.tgz
+# (@matthewp/lendle's: pkg/lendle and matthewp-lendle-VERSION.tgz):
 #
-#   lendle                  the command: bin/lendle.js (tools/npm/lendle),
+#   @matthewp/lendle        the command: bin/lendle.js (tools/npm/lendle),
 #                           include/lendle.h; optionalDependencies on all
 #                           of the others, at exactly VERSION
 #   lendle-linux-x64-gnu    bin/lendle and lib/clang (Clang's headers), as
@@ -19,7 +20,7 @@
 #
 # The runner is tools/wasm/lendle-wasm.mjs from this checkout (the same
 # file the wasm archive carries, perhaps newer). Platform packages go to
-# npm first, lendle last: OUTDIR/ORDER lists the tarballs in that order.
+# npm first, @matthewp/lendle last: OUTDIR/ORDER lists the tarballs in that order.
 set -eu
 
 [ $# -eq 3 ] || { echo "usage: $0 VERSION ASSETS_DIR OUTDIR" >&2; exit 2; }
@@ -53,12 +54,12 @@ readme() { # name what
   cat <<EOF
 # $1
 
-$2 of [lendle](https://www.npmjs.com/package/lendle), the borrow
-checker for C. Install \`lendle\` rather than this: it depends on this
-package and runs it.
+$2 of [lendle](https://www.npmjs.com/package/@matthewp/lendle), the
+borrow checker for C. Install \`@matthewp/lendle\` rather than this: it
+depends on this package and runs it.
 
 \`\`\`sh
-npm i -D lendle
+npm i -D @matthewp/lendle
 npx lendle file.c
 \`\`\`
 
@@ -67,7 +68,7 @@ EOF
 }
 
 rm -rf "$out/pkg"
-rm -f "$out"/lendle*-"$version".tgz "$out/ORDER"
+rm -f "$out"/lendle*-"$version".tgz "$out/matthewp-lendle-$version.tgz" "$out/ORDER"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
@@ -139,7 +140,7 @@ for p in lendle-linux-x64-gnu lendle-linux-arm64-gnu lendle-darwin-arm64 lendle-
 done
 {
   echo "{"
-  echo "  \"name\": \"lendle\","
+  echo "  \"name\": \"@matthewp/lendle\","
   common "A borrow checker for C: Rust-style ownership and borrowing rules, checked by Clang"
   cat <<JSON
   "keywords": ["c", "borrow-checker", "ownership", "lifetimes", "static-analysis", "clang", "linter"],
@@ -160,7 +161,10 @@ JSON
 for p in lendle-linux-x64-gnu lendle-linux-arm64-gnu lendle-darwin-arm64 lendle-freebsd-x64 lendle-wasm32-wasi lendle; do
   node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$out/pkg/$p/package.json"
   (cd "$out/pkg/$p" && npm pack --ignore-scripts --silent --pack-destination "$out" > /dev/null)
-  echo "$p-$version.tgz" >> "$out/ORDER"
+  t=$p-$version.tgz
+  [ "$p" = lendle ] && t=matthewp-$t # npm pack names @scope/name scope-name-VERSION.tgz
+  [ -f "$out/$t" ] || { echo "npm pack didn't write $t" >&2; exit 1; }
+  echo "$t" >> "$out/ORDER"
 done
 cd "$out"
 while read -r t; do
