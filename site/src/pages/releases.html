@@ -12,6 +12,28 @@ installed the first, or download the new archive and replace the old one,
 change between versions while Lendle is young; when one does, the notes
 here say how to update your code.</p>
 
+<h2>0.1.5</h2>
+<p><b>December 24, 2026.</b> A manual page, a proper <code>--help</code>,
+and a plainer <code>--version</code>.
+<a href="https://github.com/matthewp/lendle/releases/tag/v0.1.5">Download
+it from GitHub</a>.</p>
+<ul>
+<li><b>Manual page.</b> <code>man lendle</code> works after installing with
+apt, dnf, pkg or Homebrew; the archives carry it in
+<code>share/man/man1/lendle.1</code>. It is the same as
+<a href="/lendle.1">lendle(1)</a> here.</li>
+<li><b><code>lendle --help</code></b> lists every option, the exit statuses
+and examples. Wrong arguments (an unknown option before <code>--</code>, or
+no files) now exit with status 2 and a short usage message; an unknown
+option used to be taken for a file name. <code>-D NAME</code> and
+<code>-I DIR</code> also work as two arguments.</li>
+<li><b><code>lendle --version</code></b> prints only the version number,
+such as <code>0.1.5</code>. Scripts that read the old
+<code>lendle 0.1.4 (LLVM 20.1.8)</code> need updating; the LLVM version is
+now on the last line of <code>--help</code>.</li>
+</ul>
+<p>Checking itself is unchanged from 0.1.4.</p>
+
 <h2>0.1.4</h2>
 <p><b>December 23, 2026.</b> Lendle now installs from package
 repositories on Debian, Ubuntu, Fedora and FreeBSD, so your package
