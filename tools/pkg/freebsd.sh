@@ -5,7 +5,8 @@
 #   tools/pkg/freebsd.sh VERSION ARCHIVE OUTDIR
 #
 # Writes OUTDIR/lendle-VERSION-freebsd<major>-<arch>.pkg. The package
-# holds bin/lendle, include/lendle.h and the docs under /usr/local, and
+# holds bin/lendle, include/lendle.h, the manual page and the docs under
+# /usr/local, and
 # depends on llvm20, whose libraries and Clang headers the binary uses (the
 # version recorded is the installed one). A VERSION that isn't a release
 # number (dev-1a2b3c4) becomes 0.0.0.dev.1a2b3c4: pkg versions can't hold
@@ -28,14 +29,18 @@ tar -C "$work" -xzf "$archive"
 src=$(echo "$work"/lendle-freebsd-*)
 
 stage=$work/stage
-install -d "$stage/usr/local/bin" "$stage/usr/local/include" "$stage/usr/local/share/doc/lendle"
+install -d "$stage/usr/local/bin" "$stage/usr/local/include" "$stage/usr/local/share/doc/lendle" \
+  "$stage/usr/local/share/man/man1"
 install -m 755 "$src/bin/lendle" "$stage/usr/local/bin/lendle"
 install -m 644 "$src/include/lendle.h" "$stage/usr/local/include/lendle.h"
 install -m 644 "$src/README.md" "$src/LICENSE" "$stage/usr/local/share/doc/lendle/"
+gzip -9n < "$src/share/man/man1/lendle.1" > "$stage/usr/local/share/man/man1/lendle.1.gz"
+chmod 644 "$stage/usr/local/share/man/man1/lendle.1.gz"
 
 cat > "$work/plist" <<'PLIST'
 bin/lendle
 include/lendle.h
+share/man/man1/lendle.1.gz
 share/doc/lendle/README.md
 share/doc/lendle/LICENSE
 PLIST

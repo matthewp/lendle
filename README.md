@@ -122,14 +122,25 @@ a system header (clang's `isInSystemHeader`: the `<...>` headers in the
 system directories, `-isystem` paths, and anything with `#pragma clang
 system_header`). System headers are trusted, not checked. Errors use the normal clang format, with notes pointing at the
 borrow or move involved. A file that doesn't compile gets only its compile
-errors; the borrow checker skips it. The exit status is non-zero if there were errors.
+errors; the borrow checker skips it. The exit status is 0 without errors
+(warnings don't count), 1 with errors, and 2 for a usage error (an unknown
+option before `--`, or no files).
 Every error is reported: lendle passes `-ferror-limit=0` (a later
 `-ferror-limit=N` among the flags still wins), and two errors at one place
 are both reported when they name different variables (two leaks at one
 `}`).
 `--debug` dumps the dataflow state per CFG block, `--profile` prints where
 the time went, and `--dump-ir` prints the IR the front end hands to the
-checker core (see "How it works") instead of checking.
+checker core (see "How it works") instead of checking. `-DNAME` and `-IDIR`
+may also come before `--`. `lendle --help` summarizes the options;
+`lendle --version` prints just the version number (`0.1.5`, or `dev` for a
+build that wasn't given one).
+
+The manual page, `man/lendle.1`, is made from the site's
+`site/src/pages/lendle.1.html` by `tools/man.py`: edit the HTML and run
+it. `make test` checks that the two match and that the manual lists the
+options `--help` does. Release archives carry it as
+`share/man/man1/lendle.1`, and every package installs it.
 
 ### Release builds
 
@@ -184,15 +195,16 @@ version and push: the site's playground (`/playground`) runs that release's
 
 Each archive, `lendle-<os>-<arch>.tar.gz` (checksums in `SHA256SUMS`), holds
 `bin/lendle`, Clang's own headers in `lib/clang/20/include` (lendle finds
-them next to itself), `include/lendle.h`, this README and the license.
+them next to itself), `include/lendle.h`, the manual page in
+`share/man/man1/lendle.1`, this README and the license.
 Unpack it anywhere and put `bin` on your `PATH`. Linux and macOS builds link
 Clang and LLVM statically (and libc++ on Linux), so nothing else is needed
 but your system's C library headers (`libc6-dev` or similar; Xcode's command
 line tools on macOS 14 or newer, where lendle asks `xcrun` for the SDK
 unless `SDKROOT` or `-isysroot` says); the Linux build needs glibc 2.35 or
 newer. The FreeBSD build links the `llvm20` package's libraries, so it needs
-`pkg install llvm20`. `lendle --version` prints the version and the LLVM it
-was built with.
+`pkg install llvm20`. `lendle --version` prints the version; the last line
+of `lendle --help` names the LLVM it was built with.
 
 The same build works by hand: `tools/fetch-llvm.sh 20.1.8
 LLVM-20.1.8-Linux-X64 /opt/llvm` fetches the parts of the LLVM release it

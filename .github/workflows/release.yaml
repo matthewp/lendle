@@ -221,18 +221,22 @@ jobs:
       - name: Build the packages
         run: tools/pkg/packages.sh "$VERSION" ${{ matrix.arch }} lendle-linux-${{ matrix.arch }}.tar.gz pkg
 
+      # with man-db, to check `man lendle`. Ubuntu's images leave out manual
+      # pages and replace man with a note saying so: undo both first.
       - name: Install and check them
         run: |
           for img in ubuntu:22.04 ubuntu:24.04 debian:12; do
             echo "::group::$img"
             docker run --rm -v "$PWD:/w" -w /w -e DEBIAN_FRONTEND=noninteractive "$img" sh -c \
-              "apt-get update -qq && apt-get install -y -qq ./pkg/lendle_${{ matrix.arch }}.deb >/dev/null &&
+              "rm -f /etc/dpkg/dpkg.cfg.d/excludes && apt-get update -qq &&
+               apt-get install -y -qq ./pkg/lendle_${{ matrix.arch }}.deb man-db >/dev/null &&
+               if [ -e /usr/bin/man.REAL ]; then rm /usr/bin/man && dpkg-divert --quiet --remove --rename /usr/bin/man; fi &&
                tools/pkg/check.sh '$VERSION'"
             echo "::endgroup::"
           done
           echo "::group::fedora"
           docker run --rm -v "$PWD:/w" -w /w fedora:latest sh -c \
-            "dnf install -y -q ./pkg/lendle.${{ matrix.rpm }}.rpm && tools/pkg/check.sh '$VERSION'"
+            "dnf install -y -q ./pkg/lendle.${{ matrix.rpm }}.rpm man-db util-linux && tools/pkg/check.sh '$VERSION'"
           echo "::endgroup::"
 
       - uses: actions/upload-artifact@v4
@@ -340,7 +344,9 @@ jobs:
           brew test matthewp/cgull/lendle
           lendle --version
           if [ "$GITHUB_REF_TYPE" = tag ]; then
-            lendle --version | grep "^lendle ${GITHUB_REF_NAME#v} "
+            [ "$(lendle --version)" = "${GITHUB_REF_NAME#v}" ]
+            ls "$(brew --prefix)/share/man/man1/lendle.1"
+            if command -v man >/dev/null; then man -w lendle; fi
           fi
 
   # Publish the release in the apt, dnf and FreeBSD repositories at

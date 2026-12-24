@@ -1,6 +1,7 @@
 #!/bin/sh
 # Check an unpacked release archive: the binary runs, finds Clang's headers,
-# catches a planted bug, and links nothing from an LLVM install.
+# catches a planted bug, and links nothing from an LLVM install; the
+# manual page is there.
 #
 #   tools/smoke.sh dist/lendle-linux-amd64
 set -eu
@@ -9,6 +10,8 @@ dir=$1
 lendle=$dir/bin/lendle
 
 "$lendle" --version
+"$lendle" --version | grep -Eqx '([0-9]+\.[0-9]+\.[0-9]+.*|dev.*)' || { echo "--version should print only the version"; exit 1; }
+[ -f "$dir/share/man/man1/lendle.1" ] || { echo "no share/man/man1/lendle.1"; exit 1; }
 case "$(uname -s)" in Darwin) otool -L "$lendle" ;; *) ldd "$lendle" ;; esac
 
 case "$(uname -s)" in

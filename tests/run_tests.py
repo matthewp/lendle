@@ -306,6 +306,35 @@ def self_check():
            blocks <= UNSAFE_BUDGET)
 
 
+def cli_check():
+    """The command line: --help and --version on stdout with status 0,
+    usage errors on stderr with status 2, and the manual in step."""
+    def run(*args):
+        return subprocess.run([LENDLE, *args], capture_output=True, text=True, timeout=60)
+    p = run("--version")
+    record("cli/--version", p.returncode == 0 and not p.stderr
+           and re.fullmatch(r"(\d+\.\d+\.\d+\S*|dev\S*)\n", p.stdout),
+           repr(p.stdout + p.stderr))
+    for flag in ("--help", "-h"):
+        p = run(flag)
+        record(f"cli/{flag}", p.returncode == 0 and not p.stderr
+               and p.stdout.startswith("lendle: ") and "--version" in p.stdout,
+               repr(p.stdout[:200] + p.stderr))
+    for args in ([], ["-Wall", "x.c"], ["-D"], ["--nope"]):
+        p = run(*args)
+        record(f"cli/usage {' '.join(args) or '(none)'}", p.returncode == 2 and not p.stdout
+               and "usage: lendle" in p.stderr and "lendle --help" in p.stderr,
+               f"exit {p.returncode}: {p.stdout + p.stderr!r}")
+    p = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "man.py"), "--check"],
+                       capture_output=True, text=True, env={**os.environ, "LENDLE": LENDLE})
+    record("cli/man page matches lendle.1.html and --help", p.returncode == 0,
+           (p.stdout + p.stderr).strip())
+    if subprocess.run(["sh", "-c", "command -v groff"], capture_output=True).returncode == 0:
+        p = subprocess.run(["groff", "-man", "-ww", "-z", os.path.join(ROOT, "man", "lendle.1")],
+                           capture_output=True, text=True)
+        record("cli/man page lints (groff)", p.returncode == 0 and not p.stderr, p.stderr.strip())
+
+
 def main():
     if not os.path.exists(LENDLE):
         sys.exit("build lendle first (make)")
@@ -345,6 +374,9 @@ def main():
         check_file(os.path.join(d, name + ".c"), name)
         if os.path.exists(os.path.join(d, "same-code")):
             same_code(d, name)
+    if not only or "cli" in only:
+        print("command line (cli)")
+        cli_check()
     if not only or "self" in only:
         print("self-check (core/)")
         self_check()

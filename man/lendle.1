@@ -1,0 +1,322 @@
+.\" Made from site/src/pages/lendle.1.html by tools/man.py; edit that.
+.TH LENDLE 1 2026-12-24 Lendle "General Commands Manual"
+.SH NAME
+lendle \- check C for ownership and borrowing errors
+.SH SYNOPSIS
+\fBlendle\fR [\fB\-\-debug\fR] [\fB\-\-profile\fR] [\fB\-\-dump\-ir\fR]
+[\fB\-D\fIname\fR[=\fIvalue\fR]] [\fB\-I\fIdir\fR] \fIfile.c\fR\ ...
+[\fB\-\-\fR\ \fIcompiler\ flags\fR]
+.br
+\fBlendle\fR \fB\-\-version\fR
+.br
+\fBlendle\fR \fB\-\-help\fR
+.SH DESCRIPTION
+\fBlendle\fR checks each \fIfile\fR for ownership and borrowing errors: use
+after free, double free, leaks, pointers that outlive what they point to, and
+memory changed or freed while another pointer still uses it.
+Every pointer is either an \fIowner\fR, which must free its memory or hand it
+on, or a \fIborrow\fR of memory someone else owns.
+Errors are printed in Clang's format, with notes pointing at the borrow, move or
+free involved.
+Flags after \fB\-\-\fR go to the compiler (\fB\-Iinclude\fR, \fB\-DFOO\fR).
+.PP
+Each file is parsed as C23, with \fB\-std=c23 \-D__LENDLE__\fR added by
+\fBlendle\fR.
+Every file named is checked, and so is every header it includes that isn't a
+system header.
+System headers are trusted, not checked.
+A file that doesn't compile gets only its compile errors.
+Every error is reported: \fBlendle\fR passes \fB\-ferror\-limit=0\fR unless the
+flags say otherwise.
+.SH OPTIONS
+Options may come before or after the files, up to \fB\-\-\fR.
+.TP
+\fB\-D\fIname\fR[\fB=\fIvalue\fR]
+Define a macro, as \fB\-D\fR after \fB\-\-\fR would.
+.TP
+\fB\-I\fIdir\fR
+Search \fIdir\fR for included headers, as \fB\-I\fR after \fB\-\-\fR would.
+.TP
+\fB\-\-\fR
+Pass every argument after it to the compiler, Clang, as it is: \fB\-I\fR,
+\fB\-D\fR, \fB\-isystem\fR, \fB\-\-target\fR and the like.
+Use the flags the code is built with.
+.TP
+\fB\-\-debug\fR
+Print the dataflow state at the start and end of each block of each function's
+control-flow graph, to standard error.
+.TP
+\fB\-\-profile\fR
+Print where the time went, to standard error.
+.TP
+\fB\-\-dump\-ir\fR
+Print the IR the front end hands to the checker core, instead of checking.
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print a summary of the options and exit.
+.TP
+\fB\-\-version\fR
+Print the version number, such as \fB0.1.5\fR, and exit.
+.PP
+Any other argument starting with \fB\-\fR before \fB\-\-\fR is an error.
+.SH ANNOTATIONS
+Macros from \fBlendle.h\fR, empty outside the checker.
+Type annotations go right after the \fB*\fR they qualify (\fBchar *own p\fR);
+function attributes go in front of the declaration.
+.TP
+\fBT *own p\fR
+\fBp\fR owns what it points to.
+Assigning or passing it moves it.
+It must be freed or moved before its scope ends.
+.TP
+\fBconst T *ref(a) s\fR
+A shared borrow with lifetime \fBa\fR: read-only, any number at once.
+.TP
+\fBT *mut(a) s\fR
+An exclusive borrow with lifetime \fBa\fR: no other access while it's alive.
+.TP
+\fBref(_)\fR, \fBref(static)\fR
+An unnamed lifetime, valid for the call only; one that lives forever (string
+literals, globals).
+.TP
+\fBlifetimes(a, b)\fR
+Before a function: the lifetime names it uses.
+Between \fBstruct\fR and the tag: the struct's lifetime parameters.
+\fBstruct LT(iter, a) it\fR passes them.
+.TP
+\fBT *uninit p\fR
+A mutable borrow of memory not set up yet: the function must fill in every owned
+field before returning (an init function).
+.TP
+\fBT *drop p\fR
+A struct the caller owns, whose owned fields the function releases; afterwards
+the caller's fields are moved out (a destructor).
+.TP
+\fBT *clear p\fR
+The function frees every owned field and leaves it NULL, so the struct stays
+valid and empty (a reset).
+.TP
+\fBT *own *out\fR
+An owned out-parameter: \fB*out\fR holds an owner or NULL before the call and
+after it.
+.TP
+\fBT *own *uninit out\fR
+An out-only owned out-parameter: set on every path, never read.
+.TP
+\fBconst T *ref(a) *out\fR
+An out-parameter that hands back a borrow under \fBa\fR.
+.TP
+\fBT *ref(p) x\fR, \fBT *mut(p) x\fR
+\fBx\fR borrows from what parameter \fBp\fR points to, also when \fBp\fR is
+\fBown\fR (a cursor into a buffer the call takes).
+.TP
+\fBT *ref(return) *uninit out\fR
+An out-parameter set to a borrow of the result (a cursor into the buffer
+returned).
+.TP
+\fBT *ref(p, return) *io\fR
+A cursor in and out: into \fBp\fR on the way in, into the result on the way out.
+.TP
+\fBT *raw p\fR
+A pointer that is neither an owner nor a borrow (a back link, a list's tail).
+Storing and copying one is always allowed; reading through it, or making an
+owner or a borrow of it, needs \fBunsafe\fR.
+A pointer to one (\fBT *raw *\fR) is a different type from a pointer to an owner
+or a borrow, either way round.
+\fB(T *raw)p\fR of an owner gives it up to raw links: it is moved.
+.TP
+\fBok_if(K)\fR, \fBok_unless(K)\fR
+Before a function: it succeeds when its result is (isn't) \fBK\fR.
+A pointer result succeeds when it isn't NULL.
+.TP
+\fBon_ok\fR, \fBon_err\fR
+After a parameter's other annotations: its effect happens only when the call
+succeeds (fails); otherwise the argument is as it was.
+.TP
+\fBalloc_like\fR, \fBzalloc_like\fR, \fBrealloc_like\fR, \fBdealloc_like\fR
+Before a function: it behaves like \fBmalloc\fR, \fBcalloc\fR, \fBrealloc\fR or
+\fBfree\fR, whatever else it takes.
+.TP
+\fBref(region)\fR, \fBmut(region)\fR
+Belongs to the innermost open region.
+\fBregion_mark\fR on a function makes calling it open a region;
+\fBregion_release\fR closes one and every region opened after it.
+.TP
+\fBunsafe\fR
+Before a block: no diagnostics inside, though its moves and frees still count.
+Before a statement: the statement may use raw pointers and do what lendle says
+it can't follow (the \fB[raw\-deref]\fR and \fB[untracked\-*]\fR errors); every
+other error on it is still reported, and a variable it declares is checked from
+there on.
+Before a function: its body isn't checked and its signature is trusted.
+\fB#pragma lendle unsafe(file)\fR: the whole file.
+Inside a macro's body, \fBunsafe\fR covers the whole use of the macro.
+.SH DEFAULTS
+An unannotated pointer means:
+.TP
+\fBconst T *\fR parameter
+\fBref(_)\fR, a shared borrow.
+.TP
+\fBT *\fR parameter
+\fBmut(_)\fR, a mutable borrow.
+.TP
+returned pointer
+A borrow of the one pointer parameter: shared if it points to \fBconst\fR.
+With none or several, an error asks for an annotation.
+.TP
+\fBT **\fR parameter
+The pointer it points to has an unnamed lifetime of its own.
+.TP
+\fBmalloc\fR's result
+\fBown\fR, and likewise \fBcalloc\fR, \fBrealloc\fR, \fBstrdup\fR and the rest.
+.TP
+local
+Inferred: \fBown\fR if a call returning \fBown\fR is stored in it, otherwise a
+borrow of what it is given, shared unless it is written through, passed to a
+\fBT *\fR parameter, stored or returned.
+.TP
+struct with lifetimes
+In a signature or a local, unnamed lifetimes; in a field, an error asking for
+\fBLT(name, a)\fR.
+.TP
+struct field
+Needs \fBown\fR, \fBref(a)\fR or \fBmut(a)\fR; an error otherwise.
+.TP
+global
+Not tracked, unless it is declared \fBown\fR.
+.TP
+\fBmain\fR's parameters
+Plain pointers, borrowed from no one.
+.TP
+system headers, \fBunsafe\fR declarations
+Trusted: a call borrows its pointer arguments for the call, and a returned
+pointer may borrow from all of them.
+The C library's allocation, string and stdio functions have built-in rules.
+.SH DIAGNOSTICS
+Each error is one line, \fIfile\fR:\fIline\fR:\fIcolumn\fR: \fBerror:\fR
+\fImessage\fR, followed by notes with their own locations: where the borrow was
+created, where it is used later, where the value was moved, freed or declared.
+Compile errors and warnings from Clang are printed as usual.
+.PP
+What \fBlendle\fR can't follow, it refuses rather than skips, with a tag at the
+end of the message:
+.TP
+[untracked\-place]
+An owner freed, moved or assigned through storage a call returned, through one
+of two places, or read with \fBva_arg\fR.
+.TP
+[untracked\-effect]
+An \fBuninit\fR, \fBdrop\fR or \fBclear\fR effect on such a place; an owner
+passed in the \fB...\fR of a function not known only to lend it; an
+\fB__atomic\fR builtin on a pointer.
+.TP
+[untracked\-fnptr]
+A function pointer whose function can't be told.
+.TP
+[untracked\-type]
+A pointer type spelled in a way \fBlendle\fR can't read.
+.TP
+[annotation\-arg]
+An \fBok_if\fR or \fBok_unless\fR argument that isn't an integer constant or
+NULL; \fBraw\fR together with another annotation.
+.TP
+[repointed\-param]
+A parameter with a duty at return (\fBuninit\fR, \fBdrop\fR, \fBclear\fR, an
+out-parameter) that the body reassigns, steps or indexes.
+.TP
+[nesting\-depth]
+Owned fields nested more than 64 structs deep by value.
+.TP
+[raw\-deref]
+Reading or writing through a raw pointer, making an owner or a borrow of one, or
+using a pointer to a raw pointer as a pointer to an owner or a borrow (or the
+other way round), outside \fBunsafe\fR.
+.PP
+Naming the owner as a plain variable or field is usually the way out; otherwise,
+\fBunsafe\fR.
+A function the analysis can't settle gets \(lqlendle gave up on '\fIf\fR'\(rq.
+.SH ENVIRONMENT
+.TP
+\fBSDKROOT\fR
+On macOS, the SDK whose C library headers are used.
+If it is unset and the flags have no \fB\-isysroot\fR or \fB\-\-sysroot\fR,
+\fBlendle\fR asks \fBxcrun \-\-show\-sdk\-path\fR.
+.SH "EXIT STATUS"
+.TP
+0
+No errors were reported.
+Warnings don't count.
+.TP
+1
+Errors were reported, or a file couldn't be read or compiled.
+.TP
+2
+The arguments were wrong: an unknown option, or no files.
+.SH FILES
+.TP
+\fBlendle.h\fR
+The annotation macros.
+Empty unless \fB__LENDLE__\fR is defined, so annotated code builds with any C
+compiler, to the same machine code.
+.SH EXAMPLES
+Check a program with the flags it is compiled with:
+.PP
+.RS 4
+.EX
+$ lendle src/*.c \-\- \-Iinclude \-DNDEBUG
+.EE
+.RE
+.PP
+A borrow still in use when its buffer may be reallocated:
+.PP
+\fIwords.c\fR:
+.RS 4
+.EX
+#include <stdio.h>
+#include "lendle.h"
+
+struct buf { char *own data; size_t len, cap; };
+
+const char *last_word(const struct buf *b);
+void append(struct buf *b, const char *s);
+
+void greet(struct buf *b)
+{
+  const char *w = last_word(b);
+  append(b, " world");
+  puts(w);
+}
+.EE
+.RE
+.PP
+.RS 4
+.EX
+$ lendle words.c \-\- \-Iinclude
+words.c:12:10: error: cannot borrow '*b' as mutable because it is also borrowed as shared
+   12 |   append(b, " world");
+      |          ^
+words.c:11:29: note: borrow of '*b' created here
+   11 |   const char *w = last_word(b);
+      |                             ^
+words.c:13:8: note: borrow later used here
+   13 |   puts(w);
+      |        ^
+1 error generated.
+Error while processing words.c.
+.EE
+.RE
+.SH BUGS
+Checking is one function at a time: callees are trusted to keep the promises in
+their declarations.
+Ownership is tracked for the outermost pointer of each place, so \fBchar *own
+*own\fR isn't tracked per element, and the elements of an array are one place.
+Globals aren't tracked.
+Two named lifetimes are unrelated.
+What a raw pointer points to isn't checked.
+Unions, \fBsetjmp\fR and threads aren't supported.
+The guide lists the rest.
+.PP
+Report bugs at https://github.com/matthewp/lendle/issues.
+.SH "SEE ALSO"
+The Lendle guide <https://lendle.cgull.org/guide>, the project page
+<https://lendle.cgull.org/>, \fBclang(1)\fR, \fBclang\-tidy(1)\fR.

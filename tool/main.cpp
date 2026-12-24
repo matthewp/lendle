@@ -1,7 +1,10 @@
 // lendle: command line driver.
 //
-//   lendle [--debug] [--profile] [--dump-ir] file.c... [-- extra compiler flags]
-//   lendle --version
+//   lendle [options] file.c... [-- compiler flags]
+//   lendle --version | --help
+//
+// The options are described in usage() below and in man/lendle.1 (made
+// from site/src/pages/lendle.1.html by tools/man.py); keep them in step.
 //
 // Each file is parsed as C23 with __LENDLE__ defined, so lendle.h turns
 // the annotations into clang attributes.
@@ -57,9 +60,50 @@ struct Factory : tooling::FrontendActionFactory {
 };
 } // namespace
 
+#define SYNOPSIS "usage: lendle [options] file.c... [-- compiler-flags]\n"
+
 static void usage() {
-  llvm::errs() << "usage: lendle [--debug] [--profile] [--dump-ir] file.c... [-- compiler flags]\n"
-                  "       lendle --version\n";
+  llvm::outs() << "lendle: check C for ownership and borrowing errors\n"
+                  "\n" SYNOPSIS
+                  "       lendle --version\n"
+                  "       lendle --help\n"
+                  "\n"
+                  "Checks each file, and each header it includes that isn't a system\n"
+                  "header, parsed as C23 with __LENDLE__ defined (lendle.h's annotations).\n"
+                  "\n"
+                  "Options:\n"
+                  "  -Dname[=value]  define a macro for the compiler, as after --\n"
+                  "  -Idir           add an include directory, as after --\n"
+                  "  --              pass the rest of the arguments to the compiler (Clang)\n"
+                  "  --debug         print the dataflow state of each block to stderr\n"
+                  "  --profile       print where the time went to stderr\n"
+                  "  --dump-ir       print the IR the checker sees, instead of checking\n"
+                  "  -h, --help      print this help and exit\n"
+                  "  --version       print the version number and exit\n"
+                  "\n"
+                  "Exit status:\n"
+                  "  0  no errors (warnings don't count)\n"
+                  "  1  errors were reported, or a file couldn't be read or compiled\n"
+                  "  2  usage error\n"
+                  "\n"
+                  "Examples:\n"
+                  "  lendle words.c\n"
+                  "  lendle src/*.c -- -Iinclude -DNDEBUG\n"
+                  "\n"
+                  "See man lendle, or the guide at https://lendle.cgull.org/guide.\n"
+                  "lendle " LENDLE_VERSION ", built with LLVM " LENDLE_LLVM_VERSION
+#ifdef __wasi__
+                  " for wasm32-wasi"
+#endif
+                  "\n";
+}
+
+// A usage error: what was wrong, the synopsis and where to look, on
+// stderr; exits 2.
+static int badUsage(const std::string &why) {
+  llvm::errs() << "lendle: " << why << "\n" SYNOPSIS
+               << "Try 'lendle --help' for more information.\n";
+  return 2;
 }
 
 // Clang's own headers (stddef.h, stdarg.h, ...). An installed lendle keeps
@@ -155,28 +199,28 @@ int main(int argc, char **argv) {
     } else if (!strcmp(argv[i], "--profile")) {
       opts.profile = true;
     } else if (!strcmp(argv[i], "--version")) {
-      llvm::outs() << "lendle " << LENDLE_VERSION << " (LLVM "
-                   << LENDLE_LLVM_VERSION
-#ifdef __wasi__
-                   << ", wasm32-wasi"
-#endif
-                   << ")\n";
+      llvm::outs() << LENDLE_VERSION "\n";
       return 0;
     } else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
       usage();
       return 0;
-    } else if (argv[i][0] == '-' && argv[i][1] == 'D') {
-      flags.push_back(argv[i]); // convenience: -DNAME before --
-    } else if (argv[i][0] == '-' && argv[i][1] == 'I') {
+    } else if (!strcmp(argv[i], "-D") || !strcmp(argv[i], "-I")) {
+      // convenience: -D NAME and -I DIR before --, as two arguments
+      if (i + 1 == argc)
+        return badUsage(std::string("option '") + argv[i] + "' needs an argument");
       flags.push_back(argv[i]);
+      flags.push_back(argv[++i]);
+    } else if (argv[i][0] == '-' && (argv[i][1] == 'D' || argv[i][1] == 'I')) {
+      flags.push_back(argv[i]); // convenience: -DNAME, -IDIR before --
+    } else if (argv[i][0] == '-') {
+      return badUsage(std::string("unknown option '") + argv[i] +
+                      "' (compiler flags go after --)");
     } else {
       files.push_back(argv[i]);
     }
   }
-  if (files.empty()) {
-    usage();
-    return 2;
-  }
+  if (files.empty())
+    return badUsage("no input files");
   std::vector<std::string> args = {"-std=c23", "-D__LENDLE__",
                                    "-Wno-unknown-pragmas",
                                    "-fno-color-diagnostics",

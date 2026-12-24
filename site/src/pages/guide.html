@@ -122,7 +122,9 @@ it is in <code>/usr/local/include</code>, and with Homebrew in
 themselves: add <code>-I/usr/local/include</code> (or
 <code>-I$(brew --prefix)/include</code>) after <code>--</code>, or copy the
 header into your project. On macOS, the command line tools provide the
-system headers. The Linux builds need glibc&nbsp;2.35 or newer.</p>
+system headers. The Linux builds need glibc&nbsp;2.35 or newer. Each also
+installs the manual page: <code>man lendle</code>, the same as
+<a href=/lendle.1>lendle(1)</a> here.</p>
 <p><b>One package.</b> To install a package without the repository,
 download it from the latest release (<code>lendle_arm64.deb</code> and
 <code>lendle.aarch64.rpm</code> for arm64). To upgrade, install the new one
@@ -138,11 +140,12 @@ $ sudo dnf install https://github.com/matthewp/lendle/releases/latest/download/l
 <code>lendle-macos-arm64</code> or <code>lendle-freebsd-amd64</code>.
 Each holds <code>bin/lendle</code>, Clang&rsquo;s own headers in
 <code>lib/</code> (keep them next to <code>bin/</code>; <code>lendle</code>
-finds them from where it is) and <code>include/lendle.h</code>.</p>
+finds them from where it is), <code>include/lendle.h</code> and the
+manual page, <code>share/man/man1/lendle.1</code>.</p>
 <pre class=terminal>
 $ tar xzf lendle-linux-amd64.tar.gz
 $ lendle-linux-amd64/bin/lendle --version
-lendle 0.1.3 (LLVM 20.1.8)
+0.1.5
 </pre>
 <p>The Linux binaries need glibc&nbsp;2.35 or newer and nothing else; the
 macOS one needs macOS&nbsp;14 and the command line tools, for the system

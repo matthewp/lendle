@@ -54,7 +54,8 @@ for rt in $runtimes; do
   echo "== $rt"
   export LENDLE_WASM_RUNTIME=$rt
   "$dir/lendle-wasm" --version
-  "$dir/lendle-wasm" --version | grep -q 'wasm32-wasi'
+  "$dir/lendle-wasm" --version | grep -Eqx '([0-9]+\.[0-9]+\.[0-9]+.*|dev.*)'
+  "$dir/lendle-wasm" --help | tail -1 | grep -q 'for wasm32-wasi$'
   (cd "$tmp/src" && "$dir/lendle-wasm" ok.c -- -Iinc)
   (cd "$tmp" && "$dir/lendle-wasm" "$tmp/src/ok.c" -- -I"$tmp/src/inc")
   if (cd "$tmp/src" && "$dir/lendle-wasm" moved.c -- -Iinc) > "$tmp/out" 2>&1; then

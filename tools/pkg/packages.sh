@@ -27,6 +27,8 @@ trap 'rm -rf "$work"' EXIT
 
 tar -C "$work" -xzf "$archive"
 mv "$work"/lendle-linux-* "$work/unpacked"
+# Debian wants manual pages compressed, with no name or time in the gzip header
+gzip -9n < "$work/unpacked/share/man/man1/lendle.1" > "$work/lendle.1.gz"
 mkdir "$work/deb" "$work/rpm"
 cd "$work"
 VERSION=$version ARCH=$arch nfpm package -f "$config" -p deb -t deb/

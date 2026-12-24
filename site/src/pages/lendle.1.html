@@ -2,7 +2,9 @@
 <p><code>lendle</code> &mdash; check C for ownership and borrowing errors</p>
 
 <h2>SYNOPSIS</h2>
-<p class=synopsis><b>lendle</b> <span>[<b>--debug</b>]</span> <span>[<b>--profile</b>]</span> <span>[<b>--dump-ir</b>]</span> <span><i>file.c</i>&nbsp;...</span> <span>[<b>--</b>&nbsp;<i>compiler&nbsp;flags</i>]</span></p>
+<p class=synopsis><b>lendle</b> <span>[<b>--debug</b>]</span> <span>[<b>--profile</b>]</span> <span>[<b>--dump-ir</b>]</span> <span>[<b>-D</b><i>name</i>[=<i>value</i>]]</span> <span>[<b>-I</b><i>dir</i>]</span> <span><i>file.c</i>&nbsp;...</span> <span>[<b>--</b>&nbsp;<i>compiler&nbsp;flags</i>]</span></p>
+<p class=synopsis><b>lendle</b> <b>--version</b></p>
+<p class=synopsis><b>lendle</b> <b>--help</b></p>
 
 <h2>DESCRIPTION</h2>
 <p><code>lendle</code> checks each <i>file</i> for ownership and borrowing
@@ -22,16 +24,33 @@ is reported: <code>lendle</code> passes <code>-ferror-limit=0</code>
 unless the flags say otherwise.</p>
 
 <h2>OPTIONS</h2>
+<p>Options may come before or after the files, up to <code>--</code>.</p>
 <dl class=terms>
+<dt><code>-D</code><i>name</i>[<code>=</code><i>value</i>]</dt>
+<dd>Define a macro, as <code>-D</code> after <code>--</code> would.</dd>
+<dt><code>-I</code><i>dir</i></dt>
+<dd>Search <i>dir</i> for included headers, as <code>-I</code> after
+<code>--</code> would.</dd>
+<dt><code>--</code></dt>
+<dd>Pass every argument after it to the compiler, Clang, as it is:
+<code>-I</code>, <code>-D</code>, <code>-isystem</code>,
+<code>--target</code> and the like. Use the flags the code is built
+with.</dd>
 <dt><code>--debug</code></dt>
-<dd>Dump the dataflow state for each block of the control-flow
-graph.</dd>
+<dd>Print the dataflow state at the start and end of each block of each
+function&rsquo;s control-flow graph, to standard error.</dd>
 <dt><code>--profile</code></dt>
-<dd>Print where the time went.</dd>
+<dd>Print where the time went, to standard error.</dd>
 <dt><code>--dump-ir</code></dt>
 <dd>Print the IR the front end hands to the checker core, instead of
 checking.</dd>
+<dt><code>-h</code>, <code>--help</code></dt>
+<dd>Print a summary of the options and exit.</dd>
+<dt><code>--version</code></dt>
+<dd>Print the version number, such as <code>0.1.5</code>, and exit.</dd>
 </dl>
+<p>Any other argument starting with <code>-</code> before
+<code>--</code> is an error.</p>
 
 <h2>ANNOTATIONS</h2>
 <p>Macros from <code>lendle.h</code>, empty outside the checker. Type
@@ -197,8 +216,24 @@ owner or a borrow (or the other way round), outside
 otherwise, <code>unsafe</code>. A function the analysis can&rsquo;t
 settle gets &ldquo;lendle gave up on '<i>f</i>'&rdquo;.</p>
 
+<h2>ENVIRONMENT</h2>
+<dl class=terms>
+<dt><code>SDKROOT</code></dt>
+<dd>On macOS, the SDK whose C library headers are used. If it is unset
+and the flags have no <code>-isysroot</code> or <code>--sysroot</code>,
+<code>lendle</code> asks <code>xcrun --show-sdk-path</code>.</dd>
+</dl>
+
 <h2>EXIT STATUS</h2>
-<p>0 if no errors were reported, non-zero otherwise.</p>
+<dl class=terms>
+<dt>0</dt>
+<dd>No errors were reported. Warnings don&rsquo;t count.</dd>
+<dt>1</dt>
+<dd>Errors were reported, or a file couldn&rsquo;t be read or
+compiled.</dd>
+<dt>2</dt>
+<dd>The arguments were wrong: an unknown option, or no files.</dd>
+</dl>
 
 <h2>FILES</h2>
 <dl class=terms>
@@ -255,6 +290,7 @@ place. Globals aren&rsquo;t tracked. Two named lifetimes are unrelated.
 What a raw pointer points to isn&rsquo;t checked.
 Unions, <code>setjmp</code> and threads aren&rsquo;t supported. The
 guide lists the rest.</p>
+<p>Report bugs at <a href="https://github.com/matthewp/lendle/issues">https://github.com/matthewp/lendle/issues</a>.</p>
 
 <h2>SEE ALSO</h2>
 <p><a href=/guide>The Lendle guide</a>, <a href=/>the project page</a>,
