@@ -88,6 +88,20 @@ cd lendle-bin
 makepkg -si
 ```
 
+With npm, in a project (pnpm and Yarn work too):
+
+```sh
+npm i -D @matthewp/lendle
+npx lendle file.c -- -Inode_modules/@matthewp/lendle/include
+```
+
+npm installs the native build for Linux (x64 and arm64, glibc 2.35 or
+newer), macOS (Apple silicon) or FreeBSD (with `pkg install llvm20`).
+Machines without a native build (Windows, Alpine and other musl systems,
+older glibc, Intel Macs) use the WebAssembly build, which needs Node 22 or
+newer and is slower to start. `lendle.h` is in
+`node_modules/@matthewp/lendle/include`.
+
 The apt and dnf repositories are signed with the OpenPGP key `0D5A 88B5
 EEA9 AC16 4F71 CD82 3A52 87F2 AD59 D82C` (cgull packages), and the FreeBSD
 one with an RSA key; both keys, and the files these commands fetch, are in
@@ -213,6 +227,24 @@ AUR with the SSH key in the `release` environment's `AUR_SSH_KEY`. Then
 normal user and checks that it's the new version. The package installs
 the same files as the `.deb`.
 
+Then the `npm` job (`.github/workflows/npm.yaml`) makes the npm packages
+from the release's archives (`tools/npm/build.sh`): `@matthewp/lendle`, the command
+(`tools/npm/lendle/bin/lendle.js`), and its optional dependencies
+`lendle-linux-x64-gnu`, `lendle-linux-arm64-gnu`, `lendle-darwin-arm64`,
+`lendle-freebsd-x64` and `lendle-wasm32-wasi`, all at the same version. The
+command runs the native build if there's one for the system, and
+otherwise the WebAssembly build in Node. The job installs the tarballs from
+a local registry (`tools/npm/test.sh`, `tools/npm/registry.mjs`) on Linux
+x64 and arm64, macOS, Windows, Alpine and FreeBSD, and with pnpm and Yarn,
+and checks them; then it publishes them to npm, platform packages first,
+with trusted publishing (no token: each package's trusted publisher names
+`release.yaml`, the calling workflow, with no environment), waits for
+npm to serve them and installs them from npm on fresh runners. Publishing
+only happens while the repository variable `NPM_TRUSTED` is `true`;
+versions already on npm are skipped. The first release on npm was
+published by hand with `tools/npm/publish-first.sh`, which also prints the
+commands that add the trusted publishers.
+
 Once the release is up, set `PLAY_VERSION` in `site/src/main.c` to the new
 version and push: the site's playground (`/playground`) runs that release's
 `lendle-wasm32-wasi` build, which the site fetches when it is built (see
@@ -242,7 +274,9 @@ formula the tap has now, installs what pkg.cgull.org serves now, and
 builds the AUR package from the run's Linux archive and installs what the
 AUR has now, without pushing anything. The AUR workflow can also be run by
 hand for a release tag, which builds and checks its package without
-publishing it.
+publishing it, and the npm workflow for a release (the latest by
+default), which packs, installs and checks the npm packages without
+publishing them.
 
 ### WebAssembly build
 

@@ -137,6 +137,19 @@ header into your project. On macOS, the command line tools provide the
 system headers. The Linux builds need glibc&nbsp;2.35 or newer. Each also
 installs the manual page: <code>man lendle</code>, the same as
 <a href=/lendle.1>lendle(1)</a> here.</p>
+<p><b>npm</b>, in a project (pnpm and Yarn work too):</p>
+<pre class=terminal>
+$ npm i -D @matthewp/lendle
+$ npx lendle file.c -- -Inode_modules/@matthewp/lendle/include
+</pre>
+<p>npm installs the native build for Linux (x64 and arm64, glibc&nbsp;2.35
+or newer), macOS (Apple silicon) or FreeBSD (with
+<code>pkg install llvm20</code>). Machines without a native build
+(Windows, Alpine and other musl systems, older glibc, Intel Macs) use the
+WebAssembly build, which needs Node&nbsp;22 or newer and is slower to
+start. <code>lendle.h</code> is in <code>node_modules/@matthewp/lendle/include</code>:
+add <code>-Inode_modules/@matthewp/lendle/include</code> after <code>--</code>, or
+copy the header into your project.</p>
 <p><b>One package.</b> To install a package without the repository,
 download it from the latest release (<code>lendle_arm64.deb</code> and
 <code>lendle.aarch64.rpm</code> for arm64). To upgrade, install the new one
