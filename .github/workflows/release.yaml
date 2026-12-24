@@ -8,11 +8,12 @@ name: Release
 # (matthewp/homebrew-cgull) and installs it on macOS and Linux, and has
 # matthewp/cgull-packages publish the packages in the apt, dnf and FreeBSD
 # repositories at pkg.cgull.org, waits until they're there and installs
-# them from there.
-# Tags with a hyphen are marked as pre-releases and leave the tap and the
-# repositories alone. Running the workflow by hand builds, packages and
-# tests everything without releasing, and checks what the tap and the
-# repositories have now.
+# them from there, and publishes the Arch Linux package lendle-bin in the
+# AUR (.github/workflows/aur.yaml) and installs it from there.
+# Tags with a hyphen are marked as pre-releases and leave the tap, the
+# repositories and the AUR alone. Running the workflow by hand builds,
+# packages and tests everything without releasing, and checks what the
+# tap, the repositories and the AUR have now.
 on:
   push:
     tags: ['v*']
@@ -497,3 +498,17 @@ jobs:
           usesh: true
           envs: 'VERSION'
           run: tools/pkg/repo-install.sh $VERSION
+
+  # The AUR package lendle-bin (.github/workflows/aur.yaml): after a
+  # release, build it for the release, push it to the AUR (environment
+  # `release`, secret AUR_SSH_KEY) and install it from there (aur-check).
+  # Run by hand, it builds the package from this run's Linux archives and
+  # installs what the AUR has now, and pushes nothing.
+  aur:
+    needs: [packages, release]
+    if: ${{ !cancelled() && ((github.ref_type == 'tag' && !contains(github.ref_name, '-') && needs.release.result == 'success') || (github.event_name == 'workflow_dispatch' && needs.packages.result == 'success')) }}
+    uses: ./.github/workflows/aur.yaml
+    with:
+      tag: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+      publish: ${{ github.ref_type == 'tag' }}
+    secrets: inherit

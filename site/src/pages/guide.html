@@ -98,6 +98,18 @@ first time:</p>
 $ sudo curl -fsSLo /etc/yum.repos.d/cgull.repo https://pkg.cgull.org/cgull.repo
 $ sudo dnf install lendle
 </pre>
+<p><b>Arch Linux</b> (x86_64 and aarch64). Install
+<a href="https://aur.archlinux.org/packages/lendle-bin">lendle-bin</a> from
+the AUR with any AUR helper:</p>
+<pre class=terminal>
+$ yay -S lendle-bin
+</pre>
+<p>or build it yourself with makepkg:</p>
+<pre class=terminal>
+$ git clone https://aur.archlinux.org/lendle-bin.git
+$ cd lendle-bin
+$ makepkg -si
+</pre>
 <p><b>FreeBSD</b> 14 or 15 (amd64), as root. <code>pkg</code> installs
 <code>llvm20</code> from FreeBSD&rsquo;s own repository, and
 <code>pkg upgrade</code> keeps lendle up to date:</p>

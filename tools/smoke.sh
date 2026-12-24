@@ -22,6 +22,10 @@ esac
 if [ -n "$deps" ] && [ "${ALLOW_LLVM_DEPS:-0}" != 1 ]; then
   echo "unexpected libraries:"; echo "$deps"; exit 1
 fi
+if [ "$(uname -s)" = Linux ] && command -v readelf >/dev/null &&
+   readelf -d "$lendle" | grep -E '\((RPATH|RUNPATH)\)'; then
+  echo "the binary shouldn't have a library search path built in"; exit 1
+fi
 
 tmp=$(mktemp -d)
 cat > "$tmp/moved.c" <<'EOF'

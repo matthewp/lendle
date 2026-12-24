@@ -1,0 +1,203 @@
+name: AUR
+
+# The Arch Linux package lendle-bin in the AUR
+# (https://aur.archlinux.org/packages/lendle-bin), made from a release's
+# Linux archives by tools/pkg/aur. The release workflow calls this after
+# each release: it renders the PKGBUILD and .SRCINFO for the release,
+# builds and installs the package here, pushes it to the AUR, then
+# installs it from the AUR the way people do and checks it.
+#
+# Without `publish` nothing is pushed: it builds and checks the package
+# for the release (or, called with no tag, for the calling run's own Linux
+# archives), then checks what the AUR has now. Pushing needs the `release`
+# environment, which only tags may use.
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: The release to package; empty = this run's lendle-linux-* artifacts
+        type: string
+        default: ''
+      publish:
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release to package (v0.1.5)
+        type: string
+        required: true
+      publish:
+        description: Push it to the AUR
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  PKGNAME: lendle-bin
+
+jobs:
+  # Render the package and build, install and check it in Arch Linux.
+  package:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Set up Arch Linux
+        run: |
+          # the image leaves out manual pages; check.sh reads lendle's
+          sed -i '/^NoExtract *= *usr\/share\/man/d' /etc/pacman.conf
+          pacman -Syu --noconfirm --needed git namcap man-db patchelf
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        if: inputs.tag == ''
+        with:
+          pattern: lendle-linux-*64
+          merge-multiple: true
+          path: archives
+
+      - name: Render the PKGBUILD
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -eu
+          case $TAG in *-*) echo "::error::pre-releases don't go to the AUR: $TAG"; exit 1 ;; esac
+          chown -R builder: .
+          if [ -n "$TAG" ]; then
+            v=${TAG#v}
+            curl -fsSL --retry 3 -o SHA256SUMS "https://github.com/matthewp/lendle/releases/download/$TAG/SHA256SUMS"
+          else
+            # this run's own archives, as if they were release 0.0.0
+            v=0.0.0
+            (cd archives && sha256sum lendle-linux-amd64.tar.gz lendle-linux-arm64.tar.gz) > SHA256SUMS
+          fi
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+          sudo -u builder tools/pkg/aur/render.sh "$v" SHA256SUMS aur
+          if [ -z "$TAG" ]; then
+            cp archives/lendle-linux-amd64.tar.gz "aur/lendle-$v-linux-amd64.tar.gz"
+            chown builder: aur/*.tar.gz
+          fi
+          cat aur/PKGBUILD aur/.SRCINFO
+          namcap aur/PKGBUILD
+
+      - name: Build, install and check it
+        run: |
+          [ "$VERSION" = 0.0.0 ] && want= || want=$VERSION
+          sudo -u builder tools/pkg/aur/install.sh aur $want
+          namcap aur/$PKGNAME-*.pkg.tar.zst
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aur-${{ env.PKGNAME }}
+          path: |
+            aur/PKGBUILD
+            aur/.SRCINFO
+          include-hidden-files: true
+
+  # Commit the PKGBUILD and .SRCINFO to the AUR's git repository for the
+  # package. The first push creates the package; a release that's already
+  # there is left alone.
+  aur:
+    needs: package
+    if: inputs.publish && inputs.tag != ''
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: aur-${{ env.PKGNAME }}
+          path: ${{ runner.temp }}/rendered
+
+      - name: Push it to the AUR
+        env:
+          AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -eu
+          v=${TAG#v}
+          grep -Eqx "\s*pkgver = $v" "$RUNNER_TEMP/rendered/.SRCINFO"
+          key=$RUNNER_TEMP/aur-key
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$AUR_SSH_KEY" > "$key")
+          # aur.archlinux.org's ED25519 key, SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4
+          # as published on https://aur.archlinux.org
+          echo "aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN" > "$RUNNER_TEMP/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts"
+          url=ssh://aur@aur.archlinux.org/$PKGNAME.git
+          # an empty repository until the first push
+          git -c init.defaultBranch=master clone -q "$url" "$RUNNER_TEMP/aur"
+          cd "$RUNNER_TEMP/aur"
+          git config user.name "lendle release"
+          git config user.email "noreply@lendle.cgull.org"
+          for try in 1 2 3 4 5; do
+            if git ls-remote --exit-code -q origin refs/heads/master >/dev/null; then
+              git fetch -q origin master
+              git checkout -q -B master FETCH_HEAD
+            else
+              git symbolic-ref HEAD refs/heads/master
+            fi
+            cp "$RUNNER_TEMP/rendered/PKGBUILD" "$RUNNER_TEMP/rendered/.SRCINFO" .
+            git add PKGBUILD .SRCINFO
+            if git rev-parse -q --verify HEAD >/dev/null && git diff --cached --quiet; then
+              echo "$PKGNAME is already at $v"
+              exit 0
+            fi
+            git commit -q -m "lendle-bin $v"
+            if git push -q origin HEAD:master; then
+              echo "pushed $PKGNAME $v to the AUR"
+              exit 0
+            fi
+            sleep $((try * 10))
+          done
+          echo "couldn't push to $url"
+          exit 1
+
+  # Install lendle-bin from the AUR in a fresh Arch Linux, as a normal
+  # user, and check it: after a push it must be the new release (the AUR
+  # updates at once, but give it a few minutes); otherwise whatever the
+  # AUR has now. x86_64 only: Arch's official images are x86_64.
+  aur-check:
+    needs: aur
+    if: ${{ !cancelled() && (needs.aur.result == 'success' || !inputs.publish) }}
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Set up Arch Linux
+        run: |
+          sed -i '/^NoExtract *= *usr\/share\/man/d' /etc/pacman.conf
+          pacman -Syu --noconfirm --needed git man-db jq
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+
+      - uses: actions/checkout@v4
+
+      - name: Wait for the release on the AUR
+        if: inputs.publish
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          want=${TAG#v}-1
+          for try in $(seq 1 20); do
+            have=$(curl -fsS "https://aur.archlinux.org/rpc/v5/info?arg[]=$PKGNAME" | jq -r '.results[0].Version // empty') || true
+            echo "AUR has $PKGNAME ${have:-(nothing)}"
+            [ "$have" = "$want" ] && exit 0
+            sleep 30
+          done
+          echo "::error::the AUR doesn't have $PKGNAME $want"
+          exit 1
+
+      - name: Install from the AUR and check it
+        env:
+          TAG: ${{ inputs.publish && inputs.tag || '' }}
+        run: |
+          set -eu
+          chown -R builder: .
+          sudo -u builder git clone -q "https://aur.archlinux.org/$PKGNAME.git" aur
+          [ -f aur/PKGBUILD ] || { echo "::error::the AUR has no $PKGNAME"; exit 1; }
+          grep -E '^\s*pkg(ver|rel) =' aur/.SRCINFO
+          sudo -u builder tools/pkg/aur/install.sh aur ${TAG#v}

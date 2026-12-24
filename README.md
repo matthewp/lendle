@@ -74,6 +74,20 @@ pkg update
 pkg install lendle
 ```
 
+On Arch Linux (x86_64 and aarch64), install
+[`lendle-bin`](https://aur.archlinux.org/packages/lendle-bin) from the AUR
+with any AUR helper, or build it yourself with makepkg:
+
+```sh
+yay -S lendle-bin
+```
+
+```sh
+git clone https://aur.archlinux.org/lendle-bin.git
+cd lendle-bin
+makepkg -si
+```
+
 The apt and dnf repositories are signed with the OpenPGP key `0D5A 88B5
 EEA9 AC16 4F71 CD82 3A52 87F2 AD59 D82C` (cgull packages), and the FreeBSD
 one with an RSA key; both keys, and the files these commands fetch, are in
@@ -188,6 +202,17 @@ repositories as Installing says (`tools/pkg/repo-install.sh`) in Ubuntu
 22.04 and 24.04, Debian 12 and Fedora on x86_64 and arm64, and on FreeBSD
 14.4 and 15.1, and check it.
 
+After a release, the workflow also updates the Arch Linux package
+[`lendle-bin`](https://aur.archlinux.org/packages/lendle-bin) in the AUR
+(`.github/workflows/aur.yaml`): in an Arch Linux container it writes the
+PKGBUILD from `tools/pkg/aur/PKGBUILD.in` and the release's `SHA256SUMS`
+and the `.SRCINFO` (`tools/pkg/aur/render.sh`), builds, installs and checks
+the package (`tools/pkg/aur/install.sh`), and pushes both files to the
+AUR with the SSH key in the `release` environment's `AUR_SSH_KEY`. Then
+`aur-check` installs `lendle-bin` from the AUR in a fresh Arch Linux as a
+normal user and checks that it's the new version. The package installs
+the same files as the `.deb`.
+
 Once the release is up, set `PLAY_VERSION` in `site/src/main.c` to the new
 version and push: the site's playground (`/playground`) runs that release's
 `lendle-wasm32-wasi` build, which the site fetches when it is built (see
@@ -213,7 +238,11 @@ needs, `tools/dist.sh /opt/llvm 0.1.0 lendle-linux-amd64` builds
 zstd development files), and `tools/smoke.sh dist/lendle-linux-amd64`
 checks it. Running the workflow by hand (Actions, "Run workflow") builds,
 packages and tests every platform without releasing, installs the
-formula the tap has now, and installs what pkg.cgull.org serves now.
+formula the tap has now, installs what pkg.cgull.org serves now, and
+builds the AUR package from the run's Linux archive and installs what the
+AUR has now, without pushing anything. The AUR workflow can also be run by
+hand for a release tag, which builds and checks its package without
+publishing it.
 
 ### WebAssembly build
 

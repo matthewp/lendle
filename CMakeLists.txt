@@ -73,9 +73,13 @@ if(LENDLE_STATIC)
     clangBasic)
   if(NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
     # libc++.a and libc++abi.a from the LLVM release; unwinding from libgcc
-    target_link_options(lendle PRIVATE -static-libstdc++ -static-libgcc)
+    target_link_options(lendle PRIVATE -static-libstdc++ -static-libgcc
+      -Wl,-z,relro,-z,now)
     target_link_libraries(lendle PRIVATE ${LIBCXX_DIR}/libc++abi.a)
   endif()
+  # nothing to find at run time but the C library, so no RUNPATH pointing
+  # into the build machine's LLVM
+  set_target_properties(lendle PROPERTIES SKIP_BUILD_RPATH ON)
 else()
   target_link_libraries(lendle PRIVATE clang-cpp)
   if(TARGET LLVM)
