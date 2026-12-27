@@ -141,6 +141,23 @@ def run_checker(path, variant):
     return errs, p.stdout + p.stderr
 
 
+def out_of_order(raw, where):
+    """Errors come out in source order within each file, whatever order the
+    checker found them in (it follows the CFG, which shifts with how system
+    headers' macros expand)."""
+    last = {}
+    for line in raw.splitlines():
+        m = DIAG_RE.match(line)
+        if not m:
+            continue
+        f, pos = os.path.realpath(m.group(1)), (int(m.group(2)), int(m.group(3)))
+        if f in last and pos < last[f]:
+            return [f"{where(f, pos[0])}: reported after {where(f, last[f][0])}: "
+                    "errors should come in source order"]
+        last[f] = pos
+    return []
+
+
 def verify(path, variant, expected):
     got, raw = run_checker(path, variant)
     missing = []
@@ -166,6 +183,7 @@ def verify(path, variant, expected):
                 missing.append(f"{where(f, line)}: known false positive '{text}' is gone: "
                                "delete the known-fp marker")
     problems = missing + [f"{where(f, l)}: unexpected '{t}'" for f, l, t in unmatched]
+    problems += out_of_order(raw, where)
     real = len(got) - sum(1 for e in expected if e[3] == "known-fp" and
                           any(g[0] == e[0] and g[1] == e[1] and e[2] in g[2] for g in got))
     return problems, raw, real, gaps, fps

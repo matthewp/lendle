@@ -220,3 +220,14 @@ int macros(int c, const char *s, size_t i) {
   t += isdigit(s[i]); // expect-error: indexing 's' needs a slice type
   return t;
 }
+
+// Errors come out in source order (the runner checks), however the
+// checker meets them: a ?: puts the blocks after it first, as musl's
+// isdigit does to macros() above.
+#define DIGIT(a) (0 ? 0 : ((unsigned)(a) - '0') < 10)
+int macro_order(const char *s, size_t i) {
+  int t = AT(s, i); // expect-error: indexing 's' needs a slice type
+  t += DIGIT(s[i]); // expect-error: indexing 's' needs a slice type
+  t += i ? s[1] : 0; // expect-error: indexing 's' needs a slice type
+  return t;
+}

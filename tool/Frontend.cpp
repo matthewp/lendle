@@ -2332,21 +2332,67 @@ private:
   }
 };
 
+// The core reports in the order it analyses things (CFG blocks), which
+// shifts with how macros expand, system headers' too: musl's isdigit has a
+// ?: in it and glibc's doesn't. So diagnostics are collected and printed
+// in source order once the check is done, each error with its notes.
+struct PendingDiag {
+  int kind;
+  lendle_loc loc;
+  int nargs;
+  std::string a0, a1;
+};
+
 struct EmitCtx {
   DiagnosticsEngine &DE;
   TUBuilder &T;
   unsigned ids[LENDLE_D_Count];
+  std::vector<PendingDiag> pending;
+
+  SourceLocation at(lendle_loc loc) const {
+    return SourceLocation::getFromRawEncoding(T.locRaw[loc]);
+  }
+
+  void flush() {
+    // Groups: an error (or warning) and the notes that follow it.
+    std::vector<std::pair<size_t, size_t>> groups; // [begin, end) in pending
+    for (size_t i = 0; i < pending.size(); i++) {
+      bool note = pending[i].kind >= LENDLE_N_MovedHere;
+      if (note && !groups.empty())
+        groups.back().second = i + 1;
+      else
+        groups.push_back({i, i + 1});
+    }
+    SourceManager &SM = T.SM;
+    auto before = [&](const std::pair<size_t, size_t> &x, const std::pair<size_t, size_t> &y) {
+      const PendingDiag &a = pending[x.first], &b = pending[y.first];
+      SourceLocation la = at(a.loc), lb = at(b.loc);
+      if (la != lb) {
+        if (la.isInvalid() || lb.isInvalid())
+          return la.isInvalid();
+        return SM.isBeforeInTranslationUnit(la, lb);
+      }
+      return std::tie(a.kind, a.a0, a.a1) < std::tie(b.kind, b.a0, b.a1);
+    };
+    std::stable_sort(groups.begin(), groups.end(), before);
+    for (auto [b, e] : groups)
+      for (size_t i = b; i < e; i++) {
+        const PendingDiag &d = pending[i];
+        auto DB = DE.Report(at(d.loc), ids[d.kind]);
+        if (d.nargs > 0)
+          DB << d.a0;
+        if (d.nargs > 1)
+          DB << d.a1;
+      }
+    pending.clear();
+  }
 };
 
 extern "C" void emitDiag(void *ctx, int kind, lendle_loc loc, int nargs,
                          const char *a0, const char *a1) {
   auto *E = static_cast<EmitCtx *>(ctx);
-  SourceLocation L = SourceLocation::getFromRawEncoding(E->T.locRaw[loc]);
-  auto DB = E->DE.Report(L, E->ids[kind]);
-  if (nargs > 0)
-    DB << std::string(a0);
-  if (nargs > 1)
-    DB << std::string(a1);
+  E->pending.push_back({kind, loc, nargs, nargs > 0 ? std::string(a0) : std::string(),
+                        nargs > 1 ? std::string(a1) : std::string()});
 }
 
 // Functions whose body, or a function it calls in this translation unit,
@@ -2798,6 +2844,7 @@ public:
       llvm::errs() << llvm::format("lendle frontend: cfg build %.3fs, lowering %.3fs\n",
                                    cfgTime, lowerTime - cfgTime);
     lendle_check(&T.tu, &o);
+    E.flush();
   }
 };
 
