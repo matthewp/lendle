@@ -140,8 +140,9 @@ function makes calling it open a region; <code>region_release</code>
 closes one and every region opened after it.</dd>
 <dt><code>struct buf { T *ptr; size_t len; } slice(ptr, len);</code></dt>
 <dd>A slice type: <code>ptr</code> points to <code>len</code>
-elements. Only the type&rsquo;s own functions may index, offset or
-dereference <code>ptr</code>, or set <code>ptr</code> and
+elements (or is an array field holding them: a fixed-size buffer, or a
+flexible array member). Only the type&rsquo;s own functions may index,
+offset or dereference <code>ptr</code>, or set <code>ptr</code> and
 <code>len</code>, so the length its getters check against stays
 true.</dd>
 <dt><code>slice_impl(buf)</code></dt>

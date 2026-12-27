@@ -155,7 +155,8 @@ Belongs to the innermost open region.
 \fBregion_release\fR closes one and every region opened after it.
 .TP
 \fBstruct buf { T *ptr; size_t len; } slice(ptr, len);\fR
-A slice type: \fBptr\fR points to \fBlen\fR elements.
+A slice type: \fBptr\fR points to \fBlen\fR elements (or is an array field
+holding them: a fixed-size buffer, or a flexible array member).
 Only the type's own functions may index, offset or dereference \fBptr\fR, or set
 \fBptr\fR and \fBlen\fR, so the length its getters check against stays true.
 .TP

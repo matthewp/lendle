@@ -239,6 +239,12 @@ caller's memory: a local's address or region memory opened here is
 refused there (`check_store_inexact`, k10; fail closed, though the field
 lifetime is lost on such a path).
 
+A borrowed parameter's struct gives an implied bound, as in Rust: with
+`struct LT(view, r) *ref(a) v`, `'r` outlives `'a`, so a borrow of `'r`
+may be returned under `'a` (`arg_outlives_any` in `check_escape`; a slice
+type's getter returning `&v->ptr[i]`). At a call, a result under `'a`
+carries what was lent under `'r` as well (`lt_get_implied`).
+
 A callee's implicit `'region` is the caller's current region. It counts
 for results, out-parameters, struct arguments it may fill (h42), and
 globals it may store into (h56). A set holding more than a few loans of
@@ -565,7 +571,8 @@ dereferencing something only unsafe code does. It adds no runtime code:
 a check is the program's own, in a function lendle trusts.
 
 * **A slice type** is a struct annotated `slice(ptr, len)`: `ptr` points
-  to the elements, `len` counts them (`record.slice_ptr`,
+  to the elements (or is an array field holding them: a fixed-size
+  buffer, a flexible array member), `len` counts them (`record.slice_ptr`,
   `record.slice_len`; a field that isn't there or has the wrong type is
   `[annotation-arg]`, `slice_err`). It is an ordinary struct otherwise:
   ownership, borrows and lifetimes of its fields are the same as any

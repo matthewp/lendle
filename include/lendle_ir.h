@@ -13,7 +13,9 @@
 // Everything here is immutable and outlives the core's run, hence
 // ref(static) throughout. Strings, types, records, fields, signatures and
 // locations are referred to by index. Location 0 is "no location"; the
-// frontend maps the others back to clang SourceLocations.
+// frontend maps the others back to clang SourceLocations. Every table is a
+// slice type, its elements and how many there are, as the core checks
+// itself with bounds on (core/slices.h has their getters).
 #pragma once
 
 #include <stdbool.h>
@@ -48,7 +50,17 @@ enum lendle_alloc { LENDLE_ALLOC_NONE, LENDLE_ALLOC_ALLOC, LENDLE_ALLOC_ZALLOC,
 struct lendle_list {
   const lendle_id *ref(static) v;
   uint32_t n;
-};
+} slice(v, n);
+
+// Bytes and 64-bit integers (per location, per successor).
+struct lendle_bytes {
+  const uint8_t *ref(static) v;
+  uint32_t n;
+} slice(v, n);
+struct lendle_i64s {
+  const int64_t *ref(static) v;
+  uint32_t n;
+} slice(v, n);
 
 // What the annotations say about one (sugared) type.
 struct lendle_type {
@@ -80,9 +92,14 @@ enum lendle_slice_err {
   LENDLE_SLICE_OK,
   LENDLE_SLICE_ARGS,    // not two field names
   LENDLE_SLICE_NOFIELD, // slice_bad names no field of the struct
-  LENDLE_SLICE_NOTPTR,  // the first isn't a data pointer field
+  LENDLE_SLICE_NOTPTR,  // the first isn't a data pointer or array field
   LENDLE_SLICE_NOTINT,  // the second isn't an integer field
 };
+
+struct lendle_types {
+  const struct lendle_type *ref(static) v;
+  uint32_t n;
+} slice(v, n);
 
 struct lendle_record {
   lendle_id name;
@@ -97,12 +114,27 @@ struct lendle_record {
   lendle_id slice_bad; // LENDLE_SLICE_NOFIELD: the name (a string)
 };
 
+struct lendle_records {
+  const struct lendle_record *ref(static) v;
+  uint32_t n;
+} slice(v, n);
+
 struct lendle_field {
   lendle_id name;
   lendle_id type;
   lendle_id rec;
   lendle_loc loc;
 };
+
+struct lendle_fields {
+  const struct lendle_field *ref(static) v;
+  uint32_t n;
+} slice(v, n);
+
+struct lendle_lists {
+  const struct lendle_list *ref(static) v;
+  uint32_t n;
+} slice(v, n);
 
 // A callee as declared: the redeclaration whose annotations count.
 enum lendle_format { LENDLE_FMT_NONE, LENDLE_FMT_PRINTF, LENDLE_FMT_SCANF };
@@ -137,16 +169,26 @@ struct lendle_sig {
   // Lifetimes named after a parameter (ref(bk)): by slot (each parameter,
   // then the result at index params.n), the parameter names of the
   // declaration that slot's annotations come from, -1 for a name that is
-  // also a declared lifetime (lifetimes(...) wins). NULL: none known (a
+  // also a declared lifetime (lifetimes(...) wins). Empty: none known (a
   // function pointer type).
-  const struct lendle_list *ref(static) pnames;
+  struct lendle_lists pnames;
 };
+
+struct lendle_sigs {
+  const struct lendle_sig *ref(static) v;
+  uint32_t n;
+} slice(v, n);
 
 struct lendle_param {
   lendle_id name;
   lendle_id type;
   lendle_loc loc;
 };
+
+struct lendle_params {
+  const struct lendle_param *ref(static) v;
+  uint32_t n;
+} slice(v, n);
 
 // Declarations in the order the frontend met them, for the declaration
 // checks (missing annotations, undeclared lifetimes, failed elision).
@@ -166,13 +208,17 @@ struct lendle_decl {
                       // isn't the contract's (an earlier declaration's)
   uint8_t bad_ann_arg; // FUNC: 1 / 2 if its ok_if / ok_unless argument can't be evaluated
   struct lendle_list lts; // FUNC: declared lifetimes
-  const struct lendle_param *ref(static) params; // FUNC
-  uint32_t nparams;
+  struct lendle_params params; // FUNC
   // FUNC: a slice_impl(...) argument that names no struct (1) or a struct
   // that isn't a slice type (2); slice_impl_bad is that argument (a string)
   uint8_t slice_impl_err;
   lendle_id slice_impl_bad;
 };
+
+struct lendle_decls {
+  const struct lendle_decl *ref(static) v;
+  uint32_t n;
+} slice(v, n);
 
 struct lendle_var {
   lendle_id name;
@@ -182,6 +228,11 @@ struct lendle_var {
   bool local;  // local storage (params and automatic variables)
   bool addr_taken; // &v appears somewhere (its value may change behind its back)
 };
+
+struct lendle_vars {
+  const struct lendle_var *ref(static) v;
+  uint32_t n;
+} slice(v, n);
 
 enum lendle_node_kind {
   LENDLE_N_OTHER,     // anything the checker doesn't look into
@@ -266,6 +317,11 @@ struct lendle_node {
   int64_t ival; // LENDLE_F_ICONST: the value
 };
 
+struct lendle_nodes {
+  const struct lendle_node *ref(static) v;
+  uint32_t n;
+} slice(v, n);
+
 enum lendle_elem_kind { LENDLE_E_STMT, LENDLE_E_END };
 
 // LENDLE_E_STMT evaluates node. LENDLE_E_END ends var's storage at loc
@@ -278,9 +334,13 @@ struct lendle_elem {
   lendle_loc loc;
 };
 
+struct lendle_elems {
+  const struct lendle_elem *ref(static) v;
+  uint32_t n;
+} slice(v, n);
+
 struct lendle_block {
-  const struct lendle_elem *ref(static) elems;
-  uint32_t nelems;
+  struct lendle_elems elems;
   struct lendle_list succs; // block ids, -1 for an unreachable edge
   struct lendle_list preds; // block ids, -1 for an unreachable edge
   lendle_loc first_loc;     // first statement in the block, 0 if none
@@ -295,25 +355,27 @@ struct lendle_block {
   // its negation. cond_node is a variable or a call (a status). For a
   // switch, cond_rel is REL_NONE and case_kind[k] says what successor k is
   // (0: unknown, 1: case case_k[k], 2: default, after the cases case_k[]
-  // of kind 1).
+  // of kind 1); both have one per successor (none if it isn't a switch).
   lendle_id cond_node;
   uint8_t cond_rel;
   int64_t cond_k;
-  const int64_t *ref(static) case_k;
-  const uint8_t *ref(static) case_kind;
+  struct lendle_i64s case_k;
+  struct lendle_bytes case_kind;
 };
+
+struct lendle_blocks {
+  const struct lendle_block *ref(static) v;
+  uint32_t n;
+} slice(v, n);
 
 struct lendle_fn {
   lendle_id name;
   lendle_id sig;
   lendle_loc rbrace;
   struct lendle_list params; // var ids
-  const struct lendle_var *ref(static) vars; // in a fixed order (see Lower.cpp)
-  uint32_t nvars;
-  const struct lendle_node *ref(static) nodes;
-  uint32_t nnodes;
-  const struct lendle_block *ref(static) blocks;
-  uint32_t nblocks;
+  struct lendle_vars vars; // in a fixed order (see Lower.cpp)
+  struct lendle_nodes nodes;
+  struct lendle_blocks blocks;
   lendle_id entry, exit;
   // bounds are checked in this body (unless --no-bounds or #pragma lendle
   // no_bounds)
@@ -323,25 +385,27 @@ struct lendle_fn {
   struct lendle_list impls;
 };
 
+struct lendle_fns {
+  const struct lendle_fn *ref(static) v;
+  uint32_t n;
+} slice(v, n);
+
+struct lendle_strs {
+  const char *ref(static) const *ref(static) v;
+  uint32_t n;
+} slice(v, n);
+
 struct lendle_tu {
-  const char *ref(static) const *ref(static) strs;
-  uint32_t nstrs;
-  const struct lendle_type *ref(static) types;
-  uint32_t ntypes;
-  const struct lendle_record *ref(static) records;
-  uint32_t nrecords;
-  const struct lendle_field *ref(static) fields;
-  uint32_t nfields;
-  const struct lendle_sig *ref(static) sigs;
-  uint32_t nsigs;
-  const struct lendle_decl *ref(static) decls;
-  uint32_t ndecls;
-  const struct lendle_fn *ref(static) fns;
-  uint32_t nfns;
+  struct lendle_strs strs;
+  struct lendle_types types;
+  struct lendle_records records;
+  struct lendle_fields fields;
+  struct lendle_sigs sigs;
+  struct lendle_decls decls;
+  struct lendle_fns fns;
   // by location id: 1 inside unsafe { } (no diagnostics), 2 in an unsafe
   // statement (only what unsafe permits: lendle_unsafe_permits)
-  const uint8_t *ref(static) loc_unchecked;
-  uint32_t nlocs;
+  struct lendle_bytes loc_unchecked;
   // A function converted to a function pointer type, as triples (location,
   // the function's signature, the pointer type's signature).
   struct lendle_list fnconv;

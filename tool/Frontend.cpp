@@ -730,7 +730,11 @@ struct TUBuilder {
       } else {
         QualType PT = field(names[0])->getType().getCanonicalType();
         QualType LT = field(names[1])->getType().getCanonicalType();
-        if (!PT->isPointerType() || PT->isFunctionPointerType())
+        // the elements: a data pointer, or an array the struct holds (a
+        // fixed-size buffer, a flexible array member) of which the first
+        // len are in use
+        bool arr = PT->isConstantArrayType() || PT->isIncompleteArrayType();
+        if (!arr && (!PT->isPointerType() || PT->isFunctionPointerType()))
           r.slice_err = LENDLE_SLICE_NOTPTR;
         else if (!LT->isIntegerType())
           r.slice_err = LENDLE_SLICE_NOTINT;
@@ -1042,7 +1046,8 @@ struct TUBuilder {
     nameLists.emplace_back();
     for (unsigned i = 0; i <= best->getNumParams(); i++)
       nameLists.back().push_back(slotNames(FD, i < best->getNumParams() ? (int)i : -1));
-    s.pnames = nameLists.back().data();
+    s.pnames.v = nameLists.back().data();
+    s.pnames.n = nameLists.back().size();
     lendle_id id = (lendle_id)sigs.size();
     sigs.push_back(s);
     sigIds[FD] = id;
@@ -1167,22 +1172,22 @@ struct TUBuilder {
         locUnchecked[i] = inSpans(full, f, o) ? 1 : inSpans(part, f, o) ? 2 : 0;
       }
     }
-    tu.strs = strs.data();
-    tu.nstrs = strs.size();
-    tu.types = types.data();
-    tu.ntypes = types.size();
-    tu.records = records.data();
-    tu.nrecords = records.size();
-    tu.fields = fields.data();
-    tu.nfields = fields.size();
-    tu.sigs = sigs.data();
-    tu.nsigs = sigs.size();
-    tu.decls = decls.data();
-    tu.ndecls = decls.size();
-    tu.fns = fns.data();
-    tu.nfns = fns.size();
-    tu.loc_unchecked = locUnchecked.data();
-    tu.nlocs = locRaw.size();
+    tu.strs.v = strs.data();
+    tu.strs.n = strs.size();
+    tu.types.v = types.data();
+    tu.types.n = types.size();
+    tu.records.v = records.data();
+    tu.records.n = records.size();
+    tu.fields.v = fields.data();
+    tu.fields.n = fields.size();
+    tu.sigs.v = sigs.data();
+    tu.sigs.n = sigs.size();
+    tu.decls.v = decls.data();
+    tu.decls.n = decls.size();
+    tu.fns.v = fns.data();
+    tu.fns.n = fns.size();
+    tu.loc_unchecked.v = locUnchecked.data();
+    tu.loc_unchecked.n = locRaw.size();
     tu.fnconv.v = fnconv.data();
     tu.fnconv.n = fnconv.size();
   }
@@ -2080,8 +2085,8 @@ private:
     out.cond_node = -1;
     out.cond_rel = LENDLE_REL_NONE;
     out.cond_k = 0;
-    out.case_k = nullptr;
-    out.case_kind = nullptr;
+    out.case_k = {};
+    out.case_kind = {};
     const Stmt *Tm = B->getTerminatorStmt();
     if (!Tm)
       return;
@@ -2143,8 +2148,10 @@ private:
       T.caseKs.push_back(std::move(ks));
       T.caseKinds.push_back(std::move(kinds));
       out.cond_node = x;
-      out.case_k = T.caseKs.back().data();
-      out.case_kind = T.caseKinds.back().data();
+      out.case_k.v = T.caseKs.back().data();
+      out.case_k.n = T.caseKs.back().size();
+      out.case_kind.v = T.caseKinds.back().data();
+      out.case_kind.n = T.caseKinds.back().size();
       return;
     }
     if (B->succ_size() != 2)
@@ -2280,8 +2287,8 @@ private:
         elems.push_back(e);
       }
       T.elemLists.push_back(std::move(elems));
-      bb.elems = T.elemLists.back().data();
-      bb.nelems = T.elemLists.back().size();
+      bb.elems.v = T.elemLists.back().data();
+      bb.elems.n = T.elemLists.back().size();
       std::vector<lendle_id> succs, preds;
       for (const CFGBlock *S : B->succs())
         succs.push_back(S ? (lendle_id)S->getBlockID() : -1);
@@ -2305,14 +2312,14 @@ private:
       ps.push_back(addVar(P));
     f.params = T.list(std::move(ps));
     T.varLists.push_back(std::move(vars));
-    f.vars = T.varLists.back().data();
-    f.nvars = T.varLists.back().size();
+    f.vars.v = T.varLists.back().data();
+    f.vars.n = T.varLists.back().size();
     T.nodeLists.push_back(std::move(nodes));
-    f.nodes = T.nodeLists.back().data();
-    f.nnodes = T.nodeLists.back().size();
+    f.nodes.v = T.nodeLists.back().data();
+    f.nodes.n = T.nodeLists.back().size();
     T.blockLists.push_back(std::move(blocks));
-    f.blocks = T.blockLists.back().data();
-    f.nblocks = T.blockLists.back().size();
+    f.blocks.v = T.blockLists.back().data();
+    f.blocks.n = T.blockLists.back().size();
     f.entry = cfg->getEntry().getBlockID();
     f.exit = cfg->getExit().getBlockID();
     f.bounds = T.boundsAt(FD->getBody()->getBeginLoc());
@@ -2713,8 +2720,8 @@ public:
           ps.push_back(lendle_param{T.str(P->getNameAsString()), T.typeId(P->getType()),
                                 T.loc(P->getLocation())});
         T.paramLists.push_back(std::move(ps));
-        d.params = T.paramLists.back().data();
-        d.nparams = T.paramLists.back().size();
+        d.params.v = T.paramLists.back().data();
+        d.params.n = T.paramLists.back().size();
         T.decls.push_back(d);
         if (F->doesThisDeclarationHaveABody() && !T.markedUnsafe(F))
           fns.push_back(F);

@@ -1992,6 +1992,11 @@ Error while processing checksum.c.
 <p><code>slice_impl</code> takes the struct&rsquo;s tag or a typedef
 name, or several (<code>slice_impl(vec, view)</code>) for a function
 that makes one slice type from another.</p>
+<p>The first field may also be an array that holds the elements: a
+fixed-size buffer, <code>struct line { char buf[80]; size_t len; }
+slice(buf, len);</code>, whose functions keep <code>len</code> within
+80, or a flexible array member, the elements allocated with the
+struct.</p>
 <h3>Looping</h3>
 <p>Loop with the getter, as <code>checksum</code> does. Because
 <code>bytes_get</code> is <code>static inline</code> in the header, the
@@ -2078,6 +2083,17 @@ view.c:31:10: note: borrow later used here
 1 error generated.
 Error while processing view.c.
 </pre>
+<p>A getter that hands out a pointer to an element of a view takes the
+view by pointer, and the pointer it returns can carry that pointer&rsquo;s
+lifetime, though the element belongs to what the view borrows:</p>
+<pre>
+lifetimes(a, r) slice_impl(view)
+const int *ref(a) view_ref(const struct LT(view, r) *ref(a) v, size_t i);
+</pre>
+<p>A view can&rsquo;t be borrowed for longer than what it borrows lives,
+so <code>r</code> outlives <code>a</code> and the element is good for
+<code>a</code>. The caller&rsquo;s result borrows both the view and
+what it views.</p>
 <h3>Unsafe and raw pointers</h3>
 <p><code>unsafe</code> before a statement allows indexing and pointer
 arithmetic in it, and setting a slice type&rsquo;s fields; an

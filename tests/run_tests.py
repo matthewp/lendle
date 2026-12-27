@@ -286,14 +286,11 @@ def normal_build(path):
 
 
 # The C checker core checks itself: every file (checked by default, with
-# its headers) must pass with no diagnostics at all, and none may opt out
-# with `#pragma lendle unsafe(file)` or unsafe functions. The unsafe blocks
-# are counted so a new one can't slip in without README's justification.
-# Bounds are checked too, except in the files listed here, which index the
-# IR's arrays throughout (#pragma lendle no_bounds; README "Self-check"):
-# any other file that turns them off fails.
+# its headers) must pass with no diagnostics at all, bounds included, and
+# none may opt out with `#pragma lendle unsafe(file)`, unsafe functions or
+# `#pragma lendle no_bounds`. The unsafe blocks are counted so a new one
+# can't slip in without README's justification.
 UNSAFE_BUDGET = 2  # both in core/arena.c; see README "Self-check"
-NO_BOUNDS = {"analyze.c", "check.c", "dump.c", "sets.c"}
 
 
 def self_check():
@@ -312,7 +309,7 @@ def self_check():
         if re.search(r"\b(?:unsafe|unchecked)\b(?!\s*\{)", code):
             record("self/" + f, False, "has an unsafe function")
             continue
-        if re.search(r"#\s*pragma\s+lendle\s+no_bounds", code) and f not in NO_BOUNDS:
+        if re.search(r"#\s*pragma\s+lendle\s+no_bounds", code):
             record("self/" + f, False, "turns bounds checking off (#pragma lendle no_bounds)")
             continue
         if not f.endswith(".c"):

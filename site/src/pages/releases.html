@@ -31,7 +31,14 @@ pointer arithmetic, needs a slice type, a counting loop, or
 that <code>ptr</code> points to <code>len</code> elements. Functions
 marked <code>slice_impl(T)</code> index, offset and resize it, checking
 the index themselves; everywhere else its fields are read-only
-(<code>[slice-field]</code>), so the length stays true.</li>
+(<code>[slice-field]</code>), so the length stays true. The pointer
+may also be an array field: a fixed-size buffer or a flexible array
+member.</li>
+<li><b>Implied lifetime bounds.</b> A parameter
+<code>struct LT(view, r) *ref(a) v</code> implies that <code>r</code>
+outlives <code>a</code>, so a function may return a borrow of what the
+view borrows under <code>a</code>, as a getter returning a pointer to an
+element does.</li>
 <li><b>Counting loops</b> over a fixed-size array pass:
 <code>for (i = 0; i &lt; N; i++) a[i]</code>, with <code>N</code> a
 constant no bigger than the array and <code>i</code> left alone in the

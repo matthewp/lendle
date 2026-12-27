@@ -893,9 +893,10 @@ how many elements a plain pointer points to, so it doesn't guess:
   (`tests/unit/bounds_loops.c`).
 * **A slice type** pairs a pointer with its length: `struct buf { char
   *ptr; size_t len; } slice(ptr, len);`. The first field named is the
-  pointer to the elements, the second an integer, the number of elements
-  (`[annotation-arg]` otherwise). The type works with every other
-  annotation: `own`, `ref(a)`, `struct lifetimes(a) view { const int
+  pointer to the elements, or an array field holding them (a fixed-size
+  buffer, `char buf[64]`, or a flexible array member), the second an
+  integer, the number of elements (`[annotation-arg]` otherwise). The
+  type works with every other annotation: `own`, `ref(a)`, `struct lifetimes(a) view { const int
   *ref(a) ptr; size_t len; } slice(ptr, len);`.
 * **Its own functions**, marked `slice_impl(buf)` in front of the
   declaration (`slice_impl(buf, text)` for several types), are trusted:
@@ -1105,10 +1106,10 @@ demos/tokenize/tokenize.c:136:16: note: this region is open on one path but not 
 
 * **Self-check**: every file of the C checker core (`core/`) must pass
   `lendle` (checked by default, headers included) with no diagnostics at
-  all; none may opt out with `#pragma lendle unsafe(file)` or an `unsafe`
-  function, the number of `unsafe { }` blocks may not exceed 2, and only
-  the four files listed in `tests/run_tests.py` may turn bounds checking
-  off (see "Self-check" below).
+  all, bounds included; none may opt out with `#pragma lendle
+  unsafe(file)`, an `unsafe` function or `#pragma lendle no_bounds`, and
+  the number of `unsafe { }` blocks may not exceed 2 (see "Self-check"
+  below).
 
 * **Gap cases** (`tests/gaps/*.c`): the 141 cases of five reviews against
   Rust's rules, the 13 of the cgull trial, 11 of the curl trial and 7 of
@@ -1265,17 +1266,26 @@ other code, by default, and `make test` runs lendle over each `core/*.c`
 for f in core/*.c; do build/lendle $f -- -Iinclude; done   # silent
 ```
 
-Bounds are checked in `arena.c` and the headers. `analyze.c`, `check.c`,
-`dump.c` and `sets.c` index the IR's arrays (`nodes[i]`, `vars[v]`, ...)
-on nearly every line, with lengths that travel with the IR rather than in
-slice types, so they say `#pragma lendle no_bounds`; the test runner
-fails any other core file that does. Moving the IR's arrays to slice
-types would let them drop it.
+Bounds are checked in every file; the test runner fails any core file
+that says `#pragma lendle no_bounds`. The IR's tables are slice types
+(`struct lendle_nodes`, `struct lendle_vars`, ... in `lendle_ir.h`), and
+so are the core's own arrays: `core/slices.h` has the getters for the
+IR's (`ir_node(fn->nodes, i)`, `ir_str(tu->strs, s)`, ...) and the
+macros that declare the core's (`SLICE`, `SLICE_PTR`, and `VEC` for the
+growable ones: places, loans, the states' maps). Only a type's own
+functions index it, and each checks the index: one out of range stops
+lendle with an internal error instead of reading past the end. A few
+fixed-size scratch buffers are slice types over an array field (`struct
+sjoins` and `struct rgroups` in `analyze.c`), sets are a slice type over
+their flexible array member, and the table of reported diagnostics is
+the slice type `struct diags`. None of it needs `unsafe`: the two
+`unsafe` blocks are the arena's.
 
 It's an honest check, not a formality. Deleting a `free(D->seen)` from
-`check.c`, using a buffer after freeing it, or leaving a pointer field
-unannotated all make it fail. The core is about 4,600 lines and is checked
-in about a tenth of a second per file.
+`check.c`, using a buffer after freeing it, indexing a slice's pointer
+outside its functions, or leaving a pointer field unannotated all make
+it fail. The core is about 12,000 lines; the largest file, `analyze.c`,
+is checked in under half a second.
 
 Function pointer calls being checked against the pointer's type turned
 up one real gap in the core: the diagnostics callback `lendle_emit_fn`
@@ -2314,7 +2324,45 @@ files, 47 gap cases and 13 matrix cells test other rules with incidental
 indexing and opt out with the pragma; the bounds tests moved to the new
 default and gained `bounds_loops.c` and the flag and pragma cases; the
 `strbuild` demo became a slice type, and the other text-walking demos
-opt out; four core files opt out (see "Self-check").
+opt out; four core files opted out at first (see the next section).
+
+### The core with bounds on (0.2)
+
+`analyze.c`, `check.c`, `dump.c` and `sets.c` started 0.2 under `#pragma
+lendle no_bounds`: they index the IR's arrays on nearly every line, with
+counts that travelled beside the pointers. Now every IR table is a slice
+type (`struct lendle_nodes { const struct lendle_node *v; uint32_t n; }
+slice(v, n)`, the counts folded in; a switch's case values carry one per
+successor), `core/slices.h` declares the core's own (`SLICE`, `SLICE_PTR`,
+`VEC`, plus getters for the IR), and the four files dropped the pragma.
+The test runner's allowance for them is gone. Every getter checks its
+index and calls `slice_oob()`, which stops lendle with an internal error;
+binary searches over the sorted vectors are their types' own functions.
+No `unsafe` was added. Output is unchanged (the snapshot and every
+matrix cell) but for the slice-annotation message, which now mentions
+array fields, and the `wide` benchmark is about 3% slower.
+
+Two rules turned out stricter than they needed to be, and are relaxed:
+
+* **Implied bounds.** A getter returning a pointer to an element of a
+  view, `const T *ref(a) get(const struct LT(view, r) *ref(a) v, size_t
+  i)`, was refused: `&v->ptr[i]` has lifetime `r`, not `a`. A struct
+  can't be borrowed for longer than what it borrows lives, so `'r: 'a`
+  holds (Rust's implied bound): the return is accepted, and the caller's
+  result carries the loans lent under `r` too. `tests/unit/implied_bounds.c`.
+* **Array fields as the slice pointer.** `slice(buf, len)` may name a
+  fixed-size array field or a flexible array member, so a bounded scratch
+  buffer or a set allocated with its elements is a slice type with no
+  separate pointer. `tests/unit/slice_fields.c`.
+
+Two others are left as they are, worked around in the core:
+
+* An index into a fixed-size array guarded by a test (`side < 2 ?
+  a[side] : 0`) is refused; only constants and counting loops are
+  proved. The core picks the field with a conditional instead.
+* A counting loop over a slice's length (`for (i = 0; i < s->n; i++)
+  s->v[i]`) is refused outside `slice_impl`; the getter is the way, and
+  inlined it costs nothing.
 
 ## What is not checked (honest limitations)
 
@@ -2344,9 +2392,11 @@ opt out; four core files opt out (see "Self-check").
   only parameter loans are filtered by the field's lifetime. That can give
   false positives with several lifetimes on one struct inside one function.
 * **No outlives relations between named lifetimes** (Rust's `'a: 'b`).
-  Different names are unrelated. The one exception is implied: the
-  implicit `region` outlives the lifetime of a parameter whose struct
-  reaches a `region` field (see Rules).
+  Different names are unrelated, except where implied, as in Rust: a
+  parameter `struct LT(view, r) *ref(a) v` gives `'r: 'a`, so a borrow of
+  `r` read through `v` may be returned under `a` (a slice type's getter
+  returning `&v->ptr[i]`), and the implicit `region` outlives the lifetime
+  of a parameter whose struct reaches a `region` field (see Rules).
 * **Writes into caller-visible memory are only partly checked.**
   `param->field = borrow`, `param->a.b = borrow` and `*param = struct
   value` are checked against the struct's lifetimes in the caller, also

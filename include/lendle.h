@@ -58,7 +58,9 @@
 //   lendle --no-bounds            for every file, except one with
 //                                 #pragma lendle bounds
 //   struct buf { char *ptr; size_t len; } slice(ptr, len);
-//                 a slice type: ptr points to len elements
+//                 a slice type: ptr points to len elements (ptr may also
+//                 be an array field: a fixed-size buffer, or a flexible
+//                 array member)
 //   slice_impl(buf) char buf_get(const struct buf *b, size_t i) { ... }
 //                 before a function: one of the type's own functions (a
 //                 struct tag or typedef name; several allowed). It may
