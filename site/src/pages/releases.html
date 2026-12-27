@@ -12,6 +12,50 @@ installed the first, or download the new archive and replace the old one,
 change between versions while Lendle is young; when one does, the notes
 here say how to update your code.</p>
 
+<h2>0.2.0</h2>
+<p><b>December 27, 2026.</b> Bounds checking, on by default:
+<code>lendle</code> now refuses indexing and pointer arithmetic it
+can&rsquo;t see stay inside the array, and slice types carry a
+pointer&rsquo;s length so that the rest can be checked. This breaks code
+that 0.1 accepted; <a href="/guide#bounds-upgrading-from-0-1">Upgrading
+from 0.1</a> says how to keep the old behaviour while you migrate.
+<a href="https://github.com/matthewp/lendle/releases/tag/v0.2.0">Download
+it from GitHub</a>.</p>
+<ul>
+<li><b>Bounds are checked by default</b> (breaking). A constant index
+into an array of known size must be inside it. Any other index, and
+pointer arithmetic, needs a slice type, a counting loop, or
+<code>unsafe</code> before the statement. The errors end in
+<code>[bounds]</code>. See <a href="/guide#bounds">Bounds</a>.</li>
+<li><b>Slice types.</b> <code>slice(ptr, len)</code> on a struct says
+that <code>ptr</code> points to <code>len</code> elements. Functions
+marked <code>slice_impl(T)</code> index, offset and resize it, checking
+the index themselves; everywhere else its fields are read-only
+(<code>[slice-field]</code>), so the length stays true.</li>
+<li><b>Counting loops</b> over a fixed-size array pass:
+<code>for (i = 0; i &lt; N; i++) a[i]</code>, with <code>N</code> a
+constant no bigger than the array and <code>i</code> left alone in the
+loop, whether the array is local or a struct member. An index of
+<code>i</code> plus or minus a constant passes when it stays in range;
+one that can go out, such as a <code>&lt;=</code> that runs one past the
+end, is an error.</li>
+<li><b><code>p - q</code></b>, the distance between two pointers, is
+allowed: it reads no memory.</li>
+<li><b>Turning it off.</b> <code>#pragma lendle no_bounds</code> turns
+bounds checking off for one file, and <code>lendle --no-bounds</code>
+for every file except those with <code>#pragma lendle bounds</code>.
+Ownership and borrows are checked as before.</li>
+<li><b>npm.</b> <code>npm i -g @matthewp/lendle</code>, or
+<code>npm i -D @matthewp/lendle</code> in a project, installs the native
+build for Linux, macOS or FreeBSD, and the WebAssembly build anywhere
+else (Node&nbsp;22 or newer). See <a href="/guide#installing">Installing</a>.</li>
+<li><b>Arch Linux.</b> <code>lendle-bin</code> is in the
+<a href="https://aur.archlinux.org/packages/lendle-bin">AUR</a>.</li>
+<li><b>Hardening.</b> The release binaries no longer carry a library
+search path (RUNPATH) pointing into the build machine&rsquo;s LLVM, and
+the Linux ones are linked with full RELRO.</li>
+</ul>
+
 <h2>0.1.5</h2>
 <p><b>December 24, 2026.</b> A manual page, a proper <code>--help</code>,
 and a plainer <code>--version</code>.
