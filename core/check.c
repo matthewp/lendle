@@ -46,7 +46,9 @@ bool diag_unchecked(const struct diags *D, lendle_loc loc) {
 }
 
 // What an unsafe statement allows (d05): following and converting raw
-// pointers, and what lendle says it can't follow ([untracked-*]). Every
+// pointers, what lendle says it can't follow ([untracked-*]), and, in
+// bounds mode, indexing, pointer arithmetic and setting a slice type's
+// fields ([bounds], [slice-field]: lendle can't tell the extent). Every
 // other diagnostic on the statement (a leak, a use after free, a borrow
 // conflict) is still reported; an unsafe block quiets everything.
 static bool unsafe_permits(int kind) {
@@ -62,6 +64,12 @@ static bool unsafe_permits(int kind) {
   case LENDLE_D_VariadicOwner:
   case LENDLE_D_UntrackedAtomic:
   case LENDLE_D_ResultNotStored:
+  case LENDLE_D_BoundsIndex:
+  case LENDLE_D_BoundsArith:
+  case LENDLE_D_BoundsConst:
+  case LENDLE_D_BoundsArrayVar:
+  case LENDLE_D_BoundsSlicePtr:
+  case LENDLE_D_SliceField:
     return true;
   default:
     return false;
@@ -1028,6 +1036,20 @@ lifetimes(r) static void check_decl(const struct LT(tuctx, r) *T, struct diags *
     if (d->bad_ann_arg)
       diag_error(D, d->loc, LENDLE_D_AnnArg, 2, d->bad_ann_arg == 1 ? "ok_if" : "ok_unless",
                  tu->strs[d->name]);
+    if (d->slice_impl_err) {
+      char buf[300];
+      const char *nm = d->slice_impl_bad >= 0 ? tu->strs[d->slice_impl_bad] : "";
+      if (!nm[0])
+        snprintf(buf, sizeof buf, "slice_impl() needs the slice type it implements");
+      else if (d->slice_impl_err == 1)
+        snprintf(buf, sizeof buf,
+                 "slice_impl(%s) names no struct: write a struct tag or typedef declared "
+                 "before it", nm);
+      else
+        snprintf(buf, sizeof buf, "slice_impl(%s): '%s' isn't a slice type; give it "
+                 "slice(ptr, len)", nm, nm);
+      diag_error(D, d->loc, LENDLE_D_TieBad, 2, tu->strs[d->name], buf);
+    }
     // on_ok / on_err need an effect to make conditional, and a result
     // that says what success is
     bool any_when = false, any_ptr = false;
@@ -1070,6 +1092,29 @@ lifetimes(r) static void check_decl(const struct LT(tuctx, r) *T, struct diags *
     }
   } else if (d->kind == LENDLE_DECL_RECORD) {
     const struct lendle_record *rec = &tu->records[d->rec];
+    if (rec->slice_err != LENDLE_SLICE_OK) {
+      char buf[300];
+      switch (rec->slice_err) {
+      case LENDLE_SLICE_NOFIELD:
+        snprintf(buf, sizeof buf, "slice(...) names '%s', which isn't a field of the struct",
+                 rec->slice_bad >= 0 ? tu->strs[rec->slice_bad] : "?");
+        break;
+      case LENDLE_SLICE_NOTPTR:
+        snprintf(buf, sizeof buf, "the first field slice(...) names must be the pointer to "
+                 "the elements");
+        break;
+      case LENDLE_SLICE_NOTINT:
+        snprintf(buf, sizeof buf, "the second field slice(...) names must be an integer, "
+                 "the number of elements");
+        break;
+      default:
+        snprintf(buf, sizeof buf, "slice(...) takes two field names, the pointer and then "
+                 "the length: slice(ptr, len)");
+        break;
+      }
+      diag_error(D, d->loc, LENDLE_D_TieBad, 2, tu->strs[rec->name][0] ? tu->strs[rec->name] : "struct",
+                 buf);
+    }
     for (uint32_t i = 0; i < rec->fields.n; i++) {
       const struct lendle_field *f = &tu->fields[rec->fields.v[i]];
       struct ann a = ann_of(T, f->type);

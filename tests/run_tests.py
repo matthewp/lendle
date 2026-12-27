@@ -106,8 +106,21 @@ def time_limit(path):
     return 120
 
 
+def lendle_args(path):
+    """A file's own lendle options (`// lendle-args: --bounds`)."""
+    try:
+        with open(path) as f:
+            for line in f:
+                m = re.match(r"\s*// lendle-args: (.*)$", line)
+                if m:
+                    return m.group(1).split()
+    except OSError:
+        pass
+    return []
+
+
 def run_checker(path, variant):
-    args = [LENDLE, path, "--", "-I" + INCLUDE]
+    args = [LENDLE, path, *lendle_args(path), "--", "-I" + INCLUDE]
     if variant:
         args.append("-D" + variant)
     limit = time_limit(path)
@@ -217,6 +230,8 @@ STRIP = [
     (r"\b(ref|mut)\(\s*\w+\s*\)\s?", ""),
     (r"\bown\b\s?", ""),
     (r"\buninit\b\s?", ""),
+    (r"\bclear\b\s?", ""),
+    (r"\bslice(?:_impl)?\([^)]*\)\s?", ""),
     (r"\bregion_mark\b\s*", ""),
     (r"\bregion_release\b\s*", ""),
     (r"\b(unsafe|unchecked)\b[ \t]*", ""),
@@ -252,7 +267,7 @@ def same_code(demo_dir, name, src=None):
 # Unit tests that also have to build without lendle (the unsafe macro and
 # #pragma lendle unsafe(file) must vanish) and give the same machine code
 # as their annotation-free text.
-NORMAL_BUILD = ["unsafe_levels.c", "headers.c"]
+NORMAL_BUILD = ["unsafe_levels.c", "headers.c", "slices.c", "heartbleed.c"]
 
 
 def normal_build(path):

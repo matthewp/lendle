@@ -128,6 +128,8 @@ static void print_node(const struct lendle_tu *tu, const struct lendle_fn *fn, l
     printf(" discarded");
   if (n->flags & LENDLE_F_ICONST)
     printf(" =%lld", (long long)n->ival);
+  if (n->flags2 & LENDLE_F2_KONST)
+    printf(" konst %lld", (long long)n->ival);
   if (n->type >= 0) {
     printf("  : ");
     print_type(tu, n->type);
@@ -139,7 +141,10 @@ static void print_fn(const struct lendle_tu *tu, const struct lendle_fn *fn) {
   printf("\nfn %s (sig %d) params:", str(tu, fn->name), fn->sig);
   for (uint32_t i = 0; i < fn->params.n; i++)
     printf(" v%d", fn->params.v[i]);
-  printf("  entry B%d exit B%d\n", fn->entry, fn->exit);
+  printf("  entry B%d exit B%d%s", fn->entry, fn->exit, fn->bounds ? " bounds" : "");
+  for (uint32_t i = 0; i < fn->impls.n; i++)
+    printf(" slice_impl(%s)", str(tu, tu->records[fn->impls.v[i]].name));
+  printf("\n");
   for (uint32_t v = 0; v < fn->nvars; v++) {
     const struct lendle_var *var = &fn->vars[v];
     printf("  v%u %s%s%s%s : ", v, str(tu, var->name), var->param >= 0 ? " param" : "",
@@ -224,7 +229,11 @@ void lendle_dump_ir(const struct lendle_tu *tu) {
       print_type(tu, f->type);
       printf(";");
     }
-    printf(" }\n");
+    printf(" }");
+    if (rec->slice_ptr >= 0 && rec->slice_len >= 0)
+      printf(" slice(%s, %s)", str(tu, tu->fields[rec->slice_ptr].name),
+             str(tu, tu->fields[rec->slice_len].name));
+    printf("\n");
   }
   printf("signatures:\n");
   for (uint32_t s = 0; s < tu->nsigs; s++) {

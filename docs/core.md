@@ -338,6 +338,8 @@ ownership state is kept on the place an exact alias chain names
 | `[repointed-param]` | a parameter with an exit obligation (`uninit`, `drop`, `clear`, an out-parameter) that the body assigns, steps, adds to or indexes | use another variable |
 | `[nesting-depth]` | owned fields nested more than 64 structs deep by value | hold the inner struct by pointer |
 | `[raw-deref]` | a dereference of a raw pointer, or an owner or borrow made of one (also through an integer: `(T *)(uintptr_t)p`), or a pointer to a raw slot used as a pointer to an owned or borrowed one, or back, outside unsafe code ("Raw pointers") | write `unsafe` before the statement, or keep it raw |
+| `[bounds]` | with bounds checking on: indexing or pointer arithmetic on a pointer whose length lendle can't know, a variable or out-of-range index into an array, or a slice type's pointer indexed, offset or dereferenced outside its own functions ("Slice types and bounds") | go through a slice type's functions, or write `unsafe` before the statement |
+| `[slice-field]` | with bounds checking on: a slice type's pointer or length set, its address taken or given a non-zero initializer outside the type's own functions | call one of them, or write `unsafe` before the statement |
 
 Two things stay untracked by design and are listed as limitations, not
 silences: globals (except stores into annotated ones) and the elements of
@@ -402,12 +404,21 @@ a pointer to a raw slot to an owned or borrowed one and back in each
 position, launder a raw pointer through an integer and an `_Atomic`,
 give an owner up with a raw cast, make borrows of places behind a raw
 pointer, check that an unsafe statement still reports what isn't raw
-use, and use `unsafe` inside macros.
+use, and use `unsafe` inside macros. **Bounds** (`bounds_*`, all under
+`#pragma lendle bounds`) index a plain pointer in each place it can
+live, spell pointer arithmetic every way C can (`p + n`, `n + p`, `p -
+n`, `p++`, `p += n`, `*(p + i)`, `p - q`, `&p[i]`), index arrays of each
+kind (local, global, field, row, column, one element, string literal,
+typedef, a pointer to an array) with a constant in and out of range and with a
+variable, and VLAs and flexible array members; use a slice type's
+pointer and set its fields in each spelling outside its functions, and
+the same inside them; and check what `unsafe` before a statement and a
+raw pointer permit.
 
 Cells known to be wrong carry a reason (`gap=` on the cell,
 `KNOWN_GAPS`, `fp=`, `KNOWN_FPS`). They become `known-gap` / `known-fp`
 markers, so one that starts working fails the run until its marker is
-flipped. Of 520 cells (74 with a Rust twin), 14 are known gaps today,
+flipped. Of 609 cells (77 with a Rust twin), 14 are known gaps today,
 from two limits the README already lists:
 
 * **globals** (6 cells: use after free/move, double free, overwrite,
@@ -537,3 +548,54 @@ at a freed node, or a tail not updated, isn't seen (as in Rust). A
 cursor kept apart from the buffer it points into (in an iterator, or
 passed by pointer next to the node that owns the buffer) is raw too: a
 tie names a parameter (`ref(bk)`), not a field path like `node->entry`.
+
+## Slice types and bounds
+
+C doesn't say how many elements a pointer points to, so lendle can't
+check an index against it. Rather than guess, bounds checking (opt-in:
+`--bounds`, or `#pragma lendle bounds` for the code written in one file;
+`fn->bounds`) makes indexing and arithmetic something only a few
+functions do, the way raw pointers make dereferencing something only
+unsafe code does. It adds no runtime code: a check is the program's own,
+in a function lendle trusts.
+
+* **A slice type** is a struct annotated `slice(ptr, len)`: `ptr` points
+  to the elements, `len` counts them (`record.slice_ptr`,
+  `record.slice_len`; a field that isn't there or has the wrong type is
+  `[annotation-arg]`, `slice_err`). It is an ordinary struct otherwise:
+  ownership, borrows and lifetimes of its fields are the same as any
+  struct's.
+* **Its own functions** (`slice_impl(T, ...)` on any declaration,
+  `fn.impls`) are trusted for indexing and arithmetic in their whole
+  body, and may set the fields of the types they name. Nothing checks
+  that they compare an index with the length: like an unsafe block, they
+  are the small part a reader has to trust.
+* **Everywhere else** (`check_bounds`, a static pass after the local
+  defaults, like `check_raw`): `p[i]`, `p + k`, `p - k`, `p++`, `p += k`
+  and `p - q` are `[bounds]` errors on any pointer that isn't raw.
+  `p[0]` and `p + 0` are `*p` and `p`. Into an array of known size N (a
+  local, global, field, element or string literal, decayed;
+  `decayed_count`) a constant in `[0, N)` is fine (the front end folds
+  it, `LENDLE_F2_KONST`), anything else an error; an array of no known
+  size (a VLA, a flexible array member) takes no index. A slice type's
+  pointer read outside its functions may be passed on but not indexed,
+  offset or dereferenced (`slice_ptr_use`), and its fields may not be
+  assigned, stepped, have their address taken or get a non-zero
+  initializer (`[slice-field]`, `slice_field_write`, `slice_init`), so
+  the length stays the pointer's. Arithmetic on arithmetic (`p + 1 + n`)
+  is reported once (`reported_arith`).
+* **What is trusted.** A raw pointer's arithmetic (reading through it
+  needs `unsafe` already), code an `unsafe` statement or block covers,
+  macros spelled in a system header (`LENDLE_F2_SYSMACRO`: glibc's
+  `isdigit`), and system functions that take a pointer and a length
+  (`memcpy`, `fwrite`): the length passed isn't compared with the
+  slice's.
+* **Borrows** need nothing new: a pointer or a sub-slice a getter returns
+  borrows the slice by the getter's signature, so the realloc, free and
+  move rules apply to it as to any borrow (`tests/unit/slices.c`).
+
+The rules are read off the expressions, so dead code is held to them
+too, as with raw pointers. A variable index into an array is an error
+even under `for (i = 0; i < N; i++)`: following the value of `i` is a
+different analysis, and a slice type, or one `unsafe` statement, says
+the same thing explicitly.

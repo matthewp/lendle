@@ -75,6 +75,7 @@ static void usage() {
                   "  -Dname[=value]  define a macro for the compiler, as after --\n"
                   "  -Idir           add an include directory, as after --\n"
                   "  --              pass the rest of the arguments to the compiler (Clang)\n"
+                  "  --bounds        check bounds in every file (as #pragma lendle bounds does)\n"
                   "  --debug         print the dataflow state of each block to stderr\n"
                   "  --profile       print where the time went to stderr\n"
                   "  --dump-ir       print the IR the checker sees, instead of checking\n"
@@ -192,6 +193,8 @@ int main(int argc, char **argv) {
       flags.push_back(argv[i]);
     } else if (!strcmp(argv[i], "--")) {
       afterDashes = true;
+    } else if (!strcmp(argv[i], "--bounds")) {
+      opts.bounds = true;
     } else if (!strcmp(argv[i], "--debug")) {
       opts.debug = true;
     } else if (!strcmp(argv[i], "--dump-ir")) {

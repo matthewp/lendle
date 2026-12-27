@@ -10,7 +10,10 @@ non-lexical lifetimes, lifetime parameters on functions and structs, and
 arena *regions*. Checking is on by default for every file. Plain,
 unannotated C gets Rust-like defaults (a `const T *` parameter is a shared
 borrow, a `T *` parameter a mutable one, `malloc`'s result is owned), and
-annotations say the rest. Code opts out with `unsafe`. The annotations are macros from
+annotations say the rest. Code opts out with `unsafe`. Bounds checking is
+opt-in (`--bounds` or `#pragma lendle bounds`): indexing and pointer
+arithmetic then go through *slice types*, structs that pair a pointer
+with its length. The annotations are macros from
 [`include/lendle.h`](include/lendle.h). In a normal build they expand to
 nothing, so annotated code compiles with any C compiler, to identical
 machine code. Under the checker they turn into clang attributes that
@@ -159,7 +162,9 @@ are both reported when they name different variables (two leaks at one
 `}`).
 `--debug` dumps the dataflow state per CFG block, `--profile` prints where
 the time went, and `--dump-ir` prints the IR the front end hands to the
-checker core (see "How it works") instead of checking. `-DNAME` and `-IDIR`
+checker core (see "How it works") instead of checking. `--bounds` turns
+on bounds checking in every file (see "Bounds and slice types"); `#pragma
+lendle bounds` does it for one file. `-DNAME` and `-IDIR`
 may also come before `--`. `lendle --help` summarizes the options;
 `lendle --version` prints just the version number (`0.1.5`, or `dev` for a
 build that wasn't given one).
@@ -357,7 +362,9 @@ native Linux build's on every test file (`tools/wasm/difftest.py`).
 | `region_release void arena_release(..., size_t m)` | closes region `m` and all regions opened after it |
 | `struct node *raw prev` | a raw pointer: no ownership and no loan (Rust's `*mut T`). Storing or copying one is always allowed; reading through one, or making an owner or a borrow of one, needs `unsafe` (back links, list tails, iterators) |
 | `unsafe { ... }` | no diagnostics inside this block (its effects are still tracked) |
-| `unsafe stmt;` | permits raw pointer use (`[raw-deref]`) and untracked places (`[untracked-*]`) in one statement; other errors there are still reported. A declaration it makes stays in scope (`unsafe struct node *mut(_) n = r;` turns a raw pointer into a checked borrow) |
+| `struct buf { char *ptr; size_t len; } slice(ptr, len);` | a slice type: `ptr` points to `len` elements. With bounds checking on, only the type's own functions may index or offset `ptr`, or set either field (see "Bounds and slice types") |
+| `slice_impl(buf) char buf_get(...)` | before a function: it is one of `buf`'s own functions, trusted to index and offset like `unsafe` code, and to set `buf`'s fields. Names one or more slice types |
+| `unsafe stmt;` | permits raw pointer use (`[raw-deref]`), untracked places (`[untracked-*]`) and, with bounds checking on, indexing and pointer arithmetic (`[bounds]`, `[slice-field]`) in one statement; other errors there are still reported. A declaration it makes stays in scope (`unsafe struct node *mut(_) n = r;` turns a raw pointer into a checked borrow) |
 | `unsafe T f(...) { ... }` | the body of `f` isn't checked; its signature is trusted as written |
 | `#pragma lendle unsafe(file)` | this file isn't checked; its declarations are trusted as written |
 
@@ -373,10 +380,12 @@ before a function declaration or between `struct` and the tag. The macros
 take their names: code that includes `lendle.h` can't have identifiers
 called `own`, `ref`, `mut`, `raw`, `uninit`, `drop`, `clear`, `on_ok`, `on_err`,
 `ok_if`, `ok_unless`, `alloc_like`, `zalloc_like`, `realloc_like`,
-`dealloc_like`, `unsafe`, `lifetimes` or `LT` (a library header can wrap
+`dealloc_like`, `unsafe`, `lifetimes`, `LT`, `slice` or `slice_impl` (a library header can wrap
 them, as cgull's `CG_REGION` and curl's `CURL_OWN` do). Function
-attributes (`ok_if`, `alloc_like`, ...) go **in front** of the declaration:
-clang rejects an attribute after a function's parameter list.
+attributes (`ok_if`, `alloc_like`, `slice_impl`, ...) go **in front** of the declaration:
+clang rejects an attribute after a function's parameter list. `slice(ptr,
+len)` goes after a struct's closing brace (or between `struct` and the
+tag).
 
 ### Defaults
 
@@ -474,8 +483,9 @@ machine code with the annotation-free text).
   it does (moves, frees, borrows) still counts afterwards.
 * `unsafe` before one statement (`unsafe n->prev->next = n->next;`), in
   a block or as the body of an `if`, `else` or loop: it permits what
-  `unsafe` is for, using raw pointers (`[raw-deref]`) and places lendle
-  can't follow (`[untracked-*]`), and an unused result. Any other error
+  `unsafe` is for, using raw pointers (`[raw-deref]`), places lendle
+  can't follow (`[untracked-*]`), indexing and pointer arithmetic when
+  bounds are checked (`[bounds]`, `[slice-field]`), and an unused result. Any other error
   in the statement (a leak, a double free, a use after move) is still
   reported; to vouch for one, use a block (`unsafe { free(n); }`). A
   declaration stays in scope: `unsafe const struct node *ref(_) t =
@@ -842,6 +852,95 @@ works.
   and `<stdlib.h>` ahead of the file's own includes, which breaks files
   that set feature macros like `_POSIX_C_SOURCE` first.)
 
+### Bounds and slice types
+
+Bounds checking is off unless it is asked for: `#pragma lendle bounds`
+turns it on for the code written in that file (a header's pragma covers
+the header only), and `--bounds` for every checked file. Code without it
+is checked exactly as before. With it on, lendle has no way to tell how
+many elements a plain pointer points to, so it doesn't guess:
+
+* **Indexing and pointer arithmetic are errors** (`[bounds]`): `p[i]`,
+  `p + n`, `n + p`, `p - n`, `p++`, `p += n`, `*(p + i)` and `p - q`, on
+  any pointer that isn't raw. `p[0]` and `p + 0` are fine (they are `*p`
+  and `p`). Lendle adds no checks of its own; the way out is a slice type,
+  or `unsafe` before the statement.
+* **Arrays of a known size** take a constant index or offset in range:
+  `a[3]` into `int a[8]` is fine, `a[8]` and `a[-1]` are errors ("index 8
+  is out of bounds: 'a' has 8 elements"). A variable index into an array
+  is an error too, since lendle doesn't follow the value of `i`: loops go
+  through a slice type, or a statement marked `unsafe`. A variable-length
+  array or a flexible array member has no size lendle knows, so any index
+  into one is an error. A string literal counts as an array.
+* **A slice type** pairs a pointer with its length: `struct buf { char
+  *ptr; size_t len; } slice(ptr, len);`. The first field named is the
+  pointer to the elements, the second an integer, the number of elements
+  (`[annotation-arg]` otherwise). The type works with every other
+  annotation: `own`, `ref(a)`, `struct lifetimes(a) view { const int
+  *ref(a) ptr; size_t len; } slice(ptr, len);`.
+* **Its own functions**, marked `slice_impl(buf)` in front of the
+  declaration (`slice_impl(buf, text)` for several types), are trusted:
+  they may index and offset any pointer, and set the fields of the types
+  they name, as `unsafe` code may. Lendle doesn't check that a getter
+  compares the index with the length; that is the getter's job, and the
+  point of keeping these functions few and small. Everything else about
+  them (ownership, borrows, lifetimes) is checked as usual.
+* **Outside its own functions**, a slice type's pointer may be read and
+  passed on (`memcpy(out, b.ptr, b.len)`, `free(b.ptr)` in a function
+  that owns it), but indexing, offsetting or dereferencing it is an error
+  (`[bounds]`: "'b.ptr' is the pointer of slice type 'struct buf'"), and
+  so is setting either field, taking its address or initializing it with
+  anything but zero (`[slice-field]`): only the type's own functions keep
+  the pointer and the length in step. A slice value may be passed and
+  returned whole, under the usual ownership rules.
+* **Borrows** of a slice's buffer follow the usual rules: a pointer or a
+  sub-slice a getter hands back borrows the slice (by its signature, as
+  any function's result does), so it dies when the buffer is grown by
+  `realloc`, freed or moved, and a `mut` borrow of the slice excludes
+  every other use (`tests/unit/slices.c`).
+* **`unsafe` before a statement** permits `[bounds]` and `[slice-field]`
+  there, so one line can index a plain pointer it knows the size of
+  (`unsafe const char *path = argv[1];`). Raw pointers (`T *raw`) may
+  be offset and compared without it, since reading through one already
+  needs `unsafe`. Macros from system headers are trusted, as their
+  functions are.
+
+A getter that checks and aborts is the usual shape:
+
+```c
+struct ints { int *own ptr; size_t len; } slice(ptr, len);
+
+slice_impl(ints) static inline int ints_get(const struct ints *s, size_t i) {
+  if (i >= s->len) abort();
+  return s->ptr[i];
+}
+
+int sum(const struct ints *s) {
+  int t = 0;
+  for (size_t i = 0; i < s->len; i++)
+    t += ints_get(s, i);
+  return t;
+}
+```
+
+With the getter `static inline` in a header, gcc and clang at `-O2` see
+that `i < s->len` already holds in the loop and drop the getter's
+comparison, so the loop has no `abort` left; it stays only where an index
+can't be proved in range. A for-each macro over the getter, an iterator
+(a struct holding a borrow of the slice and an index, whose `next` is one
+of the slice type's own functions) or a callback (`vec_each(v, fn,
+ctx)`, also a `slice_impl`) are the other ways to loop. In a normal build
+`slice(...)` and `slice_impl(...)` expand to nothing, so lendle adds no
+code, and the machine code is the same as the annotation-free text's
+(`make test` compares it for `slices.c` and `heartbleed.c`).
+
+Not covered: library functions that take a pointer and a length
+(`memcpy(dst, b.ptr, n)` with `n > b.len`, `fwrite`, `read`) are
+trusted like other system functions, so the length passed isn't checked
+against the slice's; nor are the string functions' own loops. A slice
+type's own functions aren't checked at all for bounds, and nothing
+checks that the length a constructor sets matches what it allocated.
+
 ## The demos
 
 Each lives in `demos/<name>/<name>.c`. Bug variants are `#ifdef BUG_...`
@@ -958,7 +1057,10 @@ demos/tokenize/tokenize.c:132:16: note: this region is open on one path but not 
   levels; `headers.c` covers a checked header (`headers_checked.h`, whose
   errors are reported), a trusted one (`headers_system.h`, marked with
   `#pragma clang system_header`) and libc's built-in signatures.
-  `unsafe_levels.c` and `headers.c` must also build with gcc and clang
+  `bounds*.c`, `slices.c` and `heartbleed.c` cover bounds checking and
+  slice types; a test that needs options writes them in a `//
+  lendle-args: --bounds` line. `unsafe_levels.c`, `headers.c`,
+  `slices.c` and `heartbleed.c` must also build with gcc and clang
   without lendle and give the same machine code as their annotation-free
   text.
 * **Demos**: (a) build with gcc and clang at `-O2 -Wall -Wextra -Werror`, run
@@ -986,7 +1088,7 @@ demos/tokenize/tokenize.c:132:16: note: this region is open on one path but not 
   reports it; the test fails once it stops). The runner prints how many of
   each are left. `python3 tests/run_tests.py gaps` runs just these.
 
-* **The matrix** (`tools/matrix.py`, also `make matrix`): 520 generated
+* **The matrix** (`tools/matrix.py`, also `make matrix`): 609 generated
   cells, one per primitive or annotation per context (local, field,
   nested field, heap, parameter, owned parameter, out-parameter, global,
   array element, `c ? &a : &b`; definition vs prototype; each way C tests
@@ -996,9 +1098,11 @@ demos/tokenize/tokenize.c:132:16: note: this region is open on one path but not 
   holder of a put-back duty lives; how a callee reaches a holder; a
   cursor tied to its buffer or to the result, in each place and
   position; a raw pointer in each place, spelling and position, and a
-  raw slot, an integer or an atomic in each position), each
+  raw slot, an integer or an atomic in each position; indexing and
+  pointer arithmetic in each place and spelling, arrays of each kind,
+  and a slice type's fields inside and outside its functions), each
   a bad function that must report the expected error and an ok function
-  that must be clean. 74 have Rust twins, which `make matrix` compiles
+  that must be clean. 77 have Rust twins, which `make matrix` compiles
   with `rustc` to check the verdict is Rust's. Known wrong cells (14
   known gaps: globals and array elements) carry a reason and flip like
   the gap markers. See
@@ -1008,10 +1112,10 @@ Every lendle run in the tests is capped at 1500 MB of address space
 (`TEST_MEM_MB`) and 120 seconds, so a runaway analysis fails its test
 instead of taking the machine down.
 
-Current result: **847 passed, 0 failed** (6 demos with 30 bug variants, 53
-unit-test files, 2 of them also built without lendle, 7 self-check files
+Current result: **960 passed, 0 failed** (6 demos with 30 bug variants, 60
+unit-test files, 4 of them also built without lendle, 7 self-check files
 plus the unsafe-block budget, 195 gap cases (198 runs) with 36 known-gap
-and 9 known-fp markers left, and 520 matrix cells with 14 known gaps).
+and 9 known-fp markers left, and 609 matrix cells with 14 known gaps).
 The runner also fails a test whose lendle run runs out of memory, crashes
 or times out.
 
@@ -2131,6 +2235,26 @@ slot, and unnamed bit-fields. Tests: gap cases `h77`-`h83`, `b16`-`b18`,
 `k12`, `k13`, `f27`-`f30`, `p09`, `d05`, `d06`, and 26 matrix cells.
 make test 847 passed; ASan and UBSan clean; bench flat.
 
+### Slice types and bounds
+
+Lendle didn't look at indexing at all, and a buffer read past its end
+(a length field trusted from the input, then `memcpy`) is the classic
+memory bug. Proving bounds needs the length of every
+pointer, which C doesn't carry. Slice types carry it: a struct names its
+pointer and length fields (`slice(ptr, len)`), its own functions
+(`slice_impl`) are trusted to compare the two, and everywhere else
+indexing and pointer arithmetic are errors, as dereferencing a raw
+pointer is. It is opt-in (`--bounds`, `#pragma lendle bounds`), so code
+that doesn't ask for it is checked as before, and it adds no code: the
+check is the getter's own, and inlined into a loop that already tests
+`i < len` the compiler drops it. Constant indexes into arrays of a known
+size are checked; variable ones are refused. A slice type's fields are
+read-only outside its functions, so the length stays the pointer's.
+Tests: `tests/unit/bounds*.c`, `slices.c`, `heartbleed.c` (the
+two-byte-length echo is flagged; the slice version passes and aborts on
+the bad record), `slice_annotations.c`, and 89 matrix cells (`bounds_*`,
+3 with Rust twins). make test 960 passed.
+
 ## What is not checked (honest limitations)
 
 * **Intraprocedural only.** Callees are trusted to honour their
@@ -2190,6 +2314,13 @@ make test 847 passed; ASan and UBSan clean; bench flat.
   *drop p`; it is called explicitly, as in C (there's no implicit drop at
   scope end). Heap-allocated `struct T *own` objects are fully checked,
   which is why the demos use them.
+* **Bounds are opt-in and stop at the slice type.** Without `--bounds`
+  or `#pragma lendle bounds`, indexing isn't looked at. With it, a slice
+  type's own functions are trusted, not checked (a getter that forgets to
+  compare the index with the length isn't caught), and system functions
+  that take a pointer and a length (`memcpy`, `fwrite`, `read`) aren't
+  checked against the slice's length. A variable index into an array is
+  refused rather than followed, even in a loop bounded by its size.
 * **Interior mutability** (`Cell`) can't be expressed; the arena in
   `core/arena.c` needs `unsafe` for it.
 * **Globals are not tracked**, except that a store into a global
@@ -2366,7 +2497,7 @@ core/sets.c, core.h     loan sets, vectors, shared definitions
 core/arena.{h,c}        the arena (the only unsafe code)
 tests/run_tests.py      the test runner (make test)
 bench/                  generators, timing table (make bench), snapshot.sh
-tests/unit/*.c, *.h     unit tests with expect-error comments (headers: see Tests)
+tests/unit/*.c, *.h     unit tests with expect-error comments (headers, lendle-args: see Tests)
 tests/gaps/*.c          the Rust-review cases, with known-gap markers that flip
 tools/matrix.py         the primitive x context matrix generator (make matrix)
 docs/core.md            the contract and the primitives the core is built from

@@ -55,6 +55,8 @@
 #undef zalloc_like
 #undef realloc_like
 #undef dealloc_like
+#undef slice
+#undef slice_impl
 
 using namespace clang;
 
@@ -66,16 +68,17 @@ namespace lendle {
 // unsafe"); whether it marks a block or a function is decided later, from
 // what follows it in the source. `#pragma lendle checked` is accepted and
 // ignored (it was the old opt-in), and `unchecked` is an old name for
-// unsafe.
+// unsafe. `#pragma lendle bounds` turns bounds checking on for the file
+// it is in (as --bounds does for every file).
 
 namespace {
 class LendlePragma : public PragmaHandler {
   std::shared_ptr<PragmaInfo> PI;
-  bool unsafe;
+  bool unsafe, bounds;
 
 public:
-  LendlePragma(llvm::StringRef name, std::shared_ptr<PragmaInfo> PI, bool u)
-      : PragmaHandler(name), PI(std::move(PI)), unsafe(u) {}
+  LendlePragma(llvm::StringRef name, std::shared_ptr<PragmaInfo> PI, bool u, bool b = false)
+      : PragmaHandler(name), PI(std::move(PI)), unsafe(u), bounds(b) {}
   void HandlePragma(Preprocessor &PP, PragmaIntroducer Intro, Token &Tok) override {
     SourceManager &SM = PP.getSourceManager();
     SourceLocation L = SM.getExpansionLoc(Intro.Loc);
@@ -86,6 +89,8 @@ public:
       rest.push_back(PP.getSpelling(T));
       PP.Lex(T);
     }
+    if (bounds)
+      PI->boundsFiles.insert(SM.getFileID(L));
     if (!unsafe)
       return;
     if (rest.size() >= 3 && rest[0] == "(" && rest[1] == "file" && rest[2] == ")")
@@ -116,6 +121,7 @@ void registerPragmas(Preprocessor &PP, std::shared_ptr<PragmaInfo> PI) {
   PP.AddPragmaHandler("lendle", new LendlePragma("checked", PI, false));
   PP.AddPragmaHandler("lendle", new LendlePragma("unsafe", PI, true));
   PP.AddPragmaHandler("lendle", new LendlePragma("unchecked", PI, true));
+  PP.AddPragmaHandler("lendle", new LendlePragma("bounds", PI, false, true));
 }
 
 // Diagnostic texts, indexed by enum lendle_diag_kind.
@@ -224,6 +230,12 @@ static const DiagSpec kDiags[] = {
     {DiagnosticsEngine::Error, "making %1 of raw pointer '%0' needs unsafe: lendle doesn't track what it points to; write 'unsafe' before the statement, or keep it raw [raw-deref]"},
     {DiagnosticsEngine::Error, "'raw' on '%0' can't go with %1: a raw pointer has no ownership, lifetime or effect [annotation-arg]"},
     {DiagnosticsEngine::Error, "'%0' points to %1: that needs unsafe, since a raw pointer and an owner or a borrow can't be read or stored through each other's slots; write 'unsafe' before the statement, or make the two slot types agree [raw-deref]"},
+    {DiagnosticsEngine::Error, "indexing '%0' needs a slice type: lendle can't tell how many elements it points to; index through a slice type's functions (slice_impl), or write 'unsafe' before the statement [bounds]"},
+    {DiagnosticsEngine::Error, "pointer arithmetic on '%0' needs a slice type: lendle can't tell how many elements it points to; go through a slice type's functions (slice_impl), or write 'unsafe' before the statement [bounds]"},
+    {DiagnosticsEngine::Error, "%0 is out of bounds: %1 [bounds]"},
+    {DiagnosticsEngine::Error, "index into '%0' (%1) isn't a constant, so lendle can't check it: go through a slice type's functions (slice_impl), or write 'unsafe' before the statement [bounds]"},
+    {DiagnosticsEngine::Error, "'%0' is the %1: only the type's own functions (slice_impl) may index, offset or dereference it; call one of them, or write 'unsafe' before the statement [bounds]"},
+    {DiagnosticsEngine::Error, "'%0' is the %1: only the type's own functions (slice_impl) may set it or take its address, so that the pointer and the length stay in step; call one of them, or write 'unsafe' before the statement [slice-field]"},
     {DiagnosticsEngine::Note, "moved here"},
     {DiagnosticsEngine::Note, "freed here"},
     {DiagnosticsEngine::Note, "borrow of '%0' created here"},
@@ -281,6 +293,7 @@ struct TUBuilder {
 
   lendle_tu tu{};
   const PragmaInfo &PI;
+  bool boundsAll = false; // --bounds
   llvm::DenseMap<const FunctionDecl *, bool> unsafeFnCache;
   // per canonical declaration: what is merged from all its redeclarations
   // (computed once, so a function declared n times costs O(n), p06)
@@ -407,6 +420,83 @@ struct TUBuilder {
   bool inUnsafeFile(SourceLocation L) const {
     return L.isValid() && PI.unsafeFiles.count(SM.getFileID(SM.getExpansionLoc(L))) > 0;
   }
+  // Bounds are checked in code written in a file with #pragma lendle
+  // bounds, or in every file with --bounds.
+  bool boundsAt(SourceLocation L) const {
+    if (boundsAll)
+      return true;
+    return L.isValid() && PI.boundsFiles.count(SM.getFileID(SM.getExpansionLoc(L))) > 0;
+  }
+
+  // slice_impl(a, b): the slice types (records) a function implements, from
+  // all its declarations. A name that is no struct (tag or typedef) sets
+  // err to 1, one that isn't a slice type to 2, and bad to the name.
+  // (only: just FD's own attributes, for its declaration's errors)
+  std::vector<lendle_id> sliceImpls(const FunctionDecl *FD, uint8_t &err, std::string &bad,
+                                    bool only = false) {
+    std::vector<lendle_id> out;
+    err = 0;
+    for (const FunctionDecl *R : FD->redecls()) {
+      if (only && R != FD)
+        continue;
+      for (auto *A : R->specific_attrs<AnnotateAttr>()) {
+        if (A->getAnnotation() != "lendle.slice_impl")
+          continue;
+        std::string arg;
+        if (A->args_size())
+          if (auto *SL = dyn_cast<StringLiteral>((*A->args_begin())->IgnoreParenImpCasts()))
+            arg = SL->getString().str();
+        auto names = splitList(arg);
+        if (names.empty() && !err) {
+          err = 1;
+          bad = "";
+        }
+        for (const std::string &nm : names) {
+          const RecordDecl *RD = recordNamed(nm);
+          if (!RD) {
+            if (!err) {
+              err = 1;
+              bad = nm;
+            }
+            continue;
+          }
+          lendle_id r = recId(RD);
+          if (records[r].slice_ptr < 0) {
+            if (!err) {
+              err = 2;
+              bad = nm;
+            }
+            continue;
+          }
+          if (std::find(out.begin(), out.end(), r) == out.end())
+            out.push_back(r);
+        }
+      }
+    }
+    return out;
+  }
+
+  // The struct a slice_impl argument names: a tag (`buf`, `struct buf`)
+  // or a typedef of a struct, declared at file scope.
+  const RecordDecl *recordNamed(llvm::StringRef nm) {
+    nm = nm.trim();
+    bool tagOnly = nm.consume_front("struct ");
+    nm = nm.trim();
+    if (nm.empty())
+      return nullptr;
+    const RecordDecl *tag = nullptr, *td = nullptr;
+    for (NamedDecl *ND : C.getTranslationUnitDecl()->lookup(&C.Idents.get(nm))) {
+      if (auto *RD = dyn_cast<RecordDecl>(ND))
+        tag = RD;
+      else if (auto *TD = dyn_cast<TypedefNameDecl>(ND))
+        if (const RecordDecl *RD = TD->getUnderlyingType()->getAsRecordDecl())
+          td = RD;
+    }
+    if (tagOnly)
+      return tag;
+    return tag ? tag : td;
+  }
+
   bool isChecked(SourceLocation L) const {
     if (L.isInvalid())
       return false;
@@ -603,6 +693,40 @@ struct TUBuilder {
         if (!F->isUnnamedBitField()) // (no initializer goes to one, h81)
           fs.push_back(fieldId(F));
     r.fields = list(std::move(fs));
+    // slice(ptr, len): the struct's pointer and length fields
+    r.slice_ptr = r.slice_len = -1;
+    r.slice_bad = -1;
+    if (const AnnotateAttr *A = declAnnotation(RD, "lendle.slice")) {
+      std::string arg;
+      if (A->args_size())
+        if (auto *SL = dyn_cast<StringLiteral>((*A->args_begin())->IgnoreParenImpCasts()))
+          arg = SL->getString().str();
+      auto names = splitList(arg);
+      auto field = [&](const std::string &nm) -> const FieldDecl * {
+        if (Def)
+          for (const FieldDecl *F : Def->fields())
+            if (F->getName() == nm)
+              return F;
+        return nullptr;
+      };
+      if (names.size() != 2) {
+        r.slice_err = LENDLE_SLICE_ARGS;
+      } else if (!field(names[0]) || !field(names[1])) {
+        r.slice_err = LENDLE_SLICE_NOFIELD;
+        r.slice_bad = str(field(names[0]) ? names[1] : names[0]);
+      } else {
+        QualType PT = field(names[0])->getType().getCanonicalType();
+        QualType LT = field(names[1])->getType().getCanonicalType();
+        if (!PT->isPointerType() || PT->isFunctionPointerType())
+          r.slice_err = LENDLE_SLICE_NOTPTR;
+        else if (!LT->isIntegerType())
+          r.slice_err = LENDLE_SLICE_NOTINT;
+        else {
+          r.slice_ptr = fieldId(field(names[0]));
+          r.slice_len = fieldId(field(names[1]));
+        }
+      }
+    }
     records[id] = r;
     return id;
   }
@@ -1052,6 +1176,19 @@ struct TUBuilder {
 };
 
 // Lowers one function body.
+// An integer constant as an int64_t, saturating (a huge unsigned index
+// stays huge: getExtValue would assert).
+static int64_t clampInt(const llvm::APSInt &v) {
+  if (v.isSigned()) {
+    if (v.getSignificantBits() > 64)
+      return v.isNegative() ? INT64_MIN : INT64_MAX;
+    return v.getExtValue();
+  }
+  if (v.getActiveBits() > 63)
+    return INT64_MAX;
+  return (int64_t)v.getZExtValue();
+}
+
 class FnLowerer {
   TUBuilder &T;
   ASTContext &C;
@@ -1271,6 +1408,7 @@ private:
     uint8_t kind = LENDLE_N_OTHER, op = 0, flags2 = 0;
     lendle_id a = -1, b = -1, var = -1, field = -1, sig = -1, fsig = -1;
     lendle_list lst{nullptr, 0};
+    int64_t konst = 0; // LENDLE_F2_KONST: the constant index or offset
 
     if (auto *DRE = dyn_cast<DeclRefExpr>(E)) {
       if (auto *VD = dyn_cast<VarDecl>(DRE->getDecl())) {
@@ -1304,8 +1442,14 @@ private:
       // p[i] with i not the constant 0: p points to more than one element
       // (p[0] is *p)
       Expr::EvalResult IR;
-      if (!(AS->getIdx()->EvaluateAsInt(IR, C) && IR.Val.getInt().isZero()))
+      bool kidx = !AS->getIdx()->isValueDependent() && AS->getIdx()->EvaluateAsInt(IR, C);
+      if (!(kidx && IR.Val.getInt().isZero()))
         flags2 |= LENDLE_F2_INDEXED;
+      // (a constant index: bounds mode checks it against an array's size)
+      if (kidx) {
+        flags2 |= LENDLE_F2_KONST;
+        konst = clampInt(IR.Val.getInt());
+      }
     } else if (auto *CE = dyn_cast<CastExpr>(E)) {
       kind = isa<ImplicitCastExpr>(CE) ? LENDLE_N_ICAST : LENDLE_N_ECAST;
       op = castKind(CE->getCastKind());
@@ -1331,6 +1475,25 @@ private:
         op = LENDLE_B_NE;
       a = node(BO->getLHS());
       b = node(BO->getRHS());
+      // p + k, k + p, p - k, p += k, p -= k with k a constant: the offset
+      // (bounds mode checks it against an array's size)
+      BinaryOperatorKind bk = BO->getOpcode();
+      bool sub = bk == BO_Sub || bk == BO_SubAssign;
+      if (bk == BO_Add || bk == BO_Sub || bk == BO_AddAssign || bk == BO_SubAssign) {
+        const Expr *K = nullptr;
+        if (BO->getLHS()->getType()->isPointerType() && BO->getRHS()->getType()->isIntegerType())
+          K = BO->getRHS();
+        else if (!sub && BO->getRHS()->getType()->isPointerType() &&
+                 BO->getLHS()->getType()->isIntegerType())
+          K = BO->getLHS();
+        Expr::EvalResult KR;
+        if (K && !K->isValueDependent() && K->EvaluateAsInt(KR, C)) {
+          flags2 |= LENDLE_F2_KONST;
+          konst = clampInt(KR.Val.getInt());
+          if (sub)
+            konst = konst == INT64_MIN ? INT64_MAX : -konst;
+        }
+      }
     } else if (auto *BCO = dyn_cast<BinaryConditionalOperator>(E)) {
       // a ?: b: the true value is a itself (evaluated once, as the test)
       kind = LENDLE_N_COND;
@@ -1469,6 +1632,12 @@ private:
         L = CE->getSubExpr();
       }
     }
+    if (flags2 & LENDLE_F2_KONST)
+      ival = konst;
+    if ((kind == LENDLE_N_INDEX || kind == LENDLE_N_BINARY || kind == LENDLE_N_UNARY ||
+         kind == LENDLE_N_MEMBER) &&
+        E->getBeginLoc().isMacroID() && T.SM.isInSystemHeader(T.SM.getSpellingLoc(E->getBeginLoc())))
+      flags2 |= LENDLE_F2_SYSMACRO;
     lendle_node &n = nodes[id];
     n.kind = kind;
     n.op = op;
@@ -1925,6 +2094,12 @@ private:
     f.nblocks = T.blockLists.back().size();
     f.entry = cfg->getEntry().getBlockID();
     f.exit = cfg->getExit().getBlockID();
+    f.bounds = T.boundsAt(FD->getBody()->getBeginLoc());
+    {
+      uint8_t err;
+      std::string bad;
+      f.impls = T.list(T.sliceImpls(FD, err, bad));
+    }
     T.fns.push_back(f);
   }
 };
@@ -2049,6 +2224,7 @@ public:
       return; // don't pile borrow errors on top of compile errors
     auto t0 = Clock::now();
     TUBuilder T(C, *PI);
+    T.boundsAll = opts.bounds;
     auto isChecked = [&](SourceLocation L) { return T.isChecked(L); };
 
     struct V : RecursiveASTVisitor<V> {
@@ -2305,6 +2481,11 @@ public:
         d.bad_ann_arg = (uint8_t)T.ownAttrs(F).bad_arg;
         d.rec = -1;
         d.is_main = F->isMain();
+        {
+          std::string bad;
+          T.sliceImpls(F, d.slice_impl_err, bad, true);
+          d.slice_impl_bad = d.slice_impl_err ? T.str(bad) : -1;
+        }
         d.lts = T.fnLifetimes(F);
         std::vector<lendle_param> ps;
         for (auto *P : F->parameters())

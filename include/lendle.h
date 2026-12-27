@@ -48,6 +48,19 @@
 //   dealloc_like  like free: frees its first owned (or pointer) parameter
 //   Other parameters (__FILE__, __LINE__, a context) are only lent for the
 //   call.
+//
+// Bounds (opt-in: `lendle --bounds`, or `#pragma lendle bounds` in a file):
+// indexing and pointer arithmetic are errors outside a slice type's own
+// functions ([bounds]), except a constant index into a fixed-size array.
+//   struct buf { char *ptr; size_t len; } slice(ptr, len);
+//                 a slice type: ptr points to len elements
+//   slice_impl(buf) char buf_get(const struct buf *b, size_t i) { ... }
+//                 before a function: one of the type's own functions (a
+//                 struct tag or typedef name; several allowed). It may
+//                 index and offset any pointer (it is trusted for bounds,
+//                 so it checks the index itself), and set the type's
+//                 pointer and length, which are read-only elsewhere
+//                 ([slice-field]). Ownership and borrows are still checked.
 #ifdef __LENDLE__
   #define own        [[clang::annotate_type("lendle.own")]]
   #define ref(...)   [[clang::annotate_type("lendle.ref", #__VA_ARGS__)]]
@@ -85,6 +98,9 @@
   #define zalloc_like    [[clang::annotate("lendle.zalloc_like")]]
   #define realloc_like   [[clang::annotate("lendle.realloc_like")]]
   #define dealloc_like   [[clang::annotate("lendle.dealloc_like")]]
+  // (a GNU attribute: it may follow the struct's closing brace)
+  #define slice(...)     __attribute__((annotate("lendle.slice", #__VA_ARGS__)))
+  #define slice_impl(...) [[clang::annotate("lendle.slice_impl", #__VA_ARGS__)]]
 #else
   #define LT(name, ...) name
   #define region_mark
@@ -95,4 +111,6 @@
   #define zalloc_like
   #define realloc_like
   #define dealloc_like
+  #define slice(...)
+  #define slice_impl(...)
 #endif

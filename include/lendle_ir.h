@@ -75,12 +75,26 @@ struct lendle_type {
   uint32_t count;         // an array of a constant size: its size (else 0)
 };
 
+// What a slice(ptr, len) annotation on a struct says is wrong with it.
+enum lendle_slice_err {
+  LENDLE_SLICE_OK,
+  LENDLE_SLICE_ARGS,    // not two field names
+  LENDLE_SLICE_NOFIELD, // slice_bad names no field of the struct
+  LENDLE_SLICE_NOTPTR,  // the first isn't a data pointer field
+  LENDLE_SLICE_NOTINT,  // the second isn't an integer field
+};
+
 struct lendle_record {
   lendle_id name;
   struct lendle_list fields; // field ids, in order
   struct lendle_list lts;    // declared lifetimes (strings)
   bool has_def;
   bool is_union;
+  // a slice type (struct buf { char *ptr; size_t len; } slice(ptr, len)):
+  // its pointer and length fields, -1 if it isn't one
+  lendle_id slice_ptr, slice_len;
+  uint8_t slice_err;  // enum lendle_slice_err: the annotation is wrong
+  lendle_id slice_bad; // LENDLE_SLICE_NOFIELD: the name (a string)
 };
 
 struct lendle_field {
@@ -154,6 +168,10 @@ struct lendle_decl {
   struct lendle_list lts; // FUNC: declared lifetimes
   const struct lendle_param *ref(static) params; // FUNC
   uint32_t nparams;
+  // FUNC: a slice_impl(...) argument that names no struct (1) or a struct
+  // that isn't a slice type (2); slice_impl_bad is that argument (a string)
+  uint8_t slice_impl_err;
+  lendle_id slice_impl_bad;
 };
 
 struct lendle_var {
@@ -217,6 +235,14 @@ enum lendle_node_flag2 {
   // OTHER: an __atomic_* / __c11_atomic_* builtin on a pointer or struct
   // object (a: the pointer argument)
   LENDLE_F2_ATOMIC = 8,
+  // INDEX: the index is an integer constant, ival; BINARY (+, -, +=, -=)
+  // on a pointer and an integer: the integer is a constant, and ival is
+  // the offset it makes (negated for -)
+  LENDLE_F2_KONST = 16,
+  // written in the body of a macro from a system header (isdigit's table
+  // lookup, putc_unlocked's buffer pointer): trusted for bounds, like the
+  // header's functions
+  LENDLE_F2_SYSMACRO = 32,
 };
 
 struct lendle_node {
@@ -284,6 +310,11 @@ struct lendle_fn {
   const struct lendle_block *ref(static) blocks;
   uint32_t nblocks;
   lendle_id entry, exit;
+  // bounds are checked in this body (--bounds, #pragma lendle bounds)
+  bool bounds;
+  // slice_impl(...): the slice types (records) it implements; its body is
+  // trusted for indexing and pointer arithmetic
+  struct lendle_list impls;
 };
 
 struct lendle_tu {
@@ -346,6 +377,9 @@ enum lendle_diag_kind {
   LENDLE_D_VariadicOwner, LENDLE_D_UntrackedAtomic, LENDLE_D_ResultNotStored,
   LENDLE_D_OutNotResult, LENDLE_D_RawDeref, LENDLE_D_RawConvert, LENDLE_D_RawMixed,
   LENDLE_D_RawSlot,
+  // bounds (opt-in): indexing and pointer arithmetic outside a slice type
+  LENDLE_D_BoundsIndex, LENDLE_D_BoundsArith, LENDLE_D_BoundsConst, LENDLE_D_BoundsArrayVar,
+  LENDLE_D_BoundsSlicePtr, LENDLE_D_SliceField,
   // notes
   LENDLE_N_MovedHere, LENDLE_N_FreedHere, LENDLE_N_BorrowHere, LENDLE_N_UsedLater, LENDLE_N_DeclaredHere,
   LENDLE_N_AllocHere, LENDLE_N_RegionOpened, LENDLE_N_Info,

@@ -8634,6 +8634,9 @@ lifetimes(r) static void expr_text(const struct LT(fa, r) *F, struct LT(sbuf, r)
     sb_add(F->A, b, n->sig >= 0 ? F->tu->strs[F->sigs[n->sig].name] : "(*f)");
     sb_add(F->A, b, "(...)");
     return;
+  case LENDLE_N_STRING:
+    sb_add(F->A, b, "\"...\"");
+    return;
   default:
     break;
   }
@@ -8857,6 +8860,310 @@ lifetimes(r) static void check_raw(struct LT(fa, r) *F) {
       }
       break;
     }
+    default:
+      break;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bounds (opt-in: --bounds, #pragma lendle bounds; docs/core.md, "Slice
+// types and bounds"). Lendle can't tell how many elements a pointer
+// points to, so outside a slice type's own functions (slice_impl), which
+// are trusted for it, indexing and pointer arithmetic are errors, except
+// a constant index into an array of a known size. A slice type's pointer
+// and length fields may be set only by its own functions, so its length
+// stays the pointer's. Read off the expressions, so dead code is held to
+// it too, as with raw pointers.
+
+// The field lvalue e reads (through casts), or -1.
+lifetimes(r) static int32_t field_read(const struct LT(fa, r) *F, int32_t e) {
+  const struct lendle_node *nodes = F->nodes;
+  for (int d = 0; e >= 0 && d < 64; d++) {
+    const struct lendle_node *n = &nodes[e];
+    if (n->kind == LENDLE_N_MEMBER)
+      return n->field;
+    if (n->kind == LENDLE_N_FULL || n->kind == LENDLE_N_ICAST ||
+        (n->kind == LENDLE_N_ECAST && (n->op == LENDLE_C_NOOP || n->op == LENDLE_C_BITCAST))) {
+      e = n->a;
+      continue;
+    }
+    return -1;
+  }
+  return -1;
+}
+
+// Field f is a slice type's pointer (1) or length (2), else 0.
+lifetimes(r) static int slice_field(const struct LT(fa, r) *F, int32_t f) {
+  if (f < 0)
+    return 0;
+  const struct lendle_record *rec = &F->tu->records[F->tu->fields[f].rec];
+  return rec->slice_ptr == f ? 1 : rec->slice_len == f ? 2 : 0;
+}
+
+// This function is one of record rec's own (slice_impl).
+lifetimes(r) static bool impl_of(const struct LT(fa, r) *F, lendle_id rec) {
+  for (uint32_t i = 0; i < F->fn->impls.n; i++)
+    if (F->fn->impls.v[i] == rec)
+      return true;
+  return false;
+}
+
+// "the length of slice type 'struct buf'", for messages.
+lifetimes(r) static void slice_what(const struct LT(fa, r) *F, int32_t f, int which, char *buf,
+                                    size_t n) {
+  const char *name = F->tu->strs[F->tu->records[F->tu->fields[f].rec].name];
+  const char *part = which == 1 ? "pointer" : "length";
+  if (name[0])
+    snprintf(buf, n, "%s of slice type 'struct %s'", part, name);
+  else
+    snprintf(buf, n, "%s of a slice type", part);
+}
+
+lifetimes(r) static void bounds_error(struct LT(fa, r) *F, lendle_loc loc, int kind, int32_t e,
+                                      const char *a1) {
+  struct LT(sbuf, r) b = {NULL, 0, 0};
+  expr_text(F, &b, e, 0);
+  diag_error(F->D, loc, kind, a1 ? 2 : 1, b.s, a1);
+}
+
+// e reads a slice type's pointer field outside the type's own functions:
+// indexing, offsetting or dereferencing it is an error (true if it was).
+lifetimes(r) static bool slice_ptr_use(struct LT(fa, r) *F, int32_t e, lendle_loc loc) {
+  int32_t f = field_read(F, e);
+  if (slice_field(F, f) != 1 || impl_of(F, F->tu->fields[f].rec))
+    return false;
+  char what[160];
+  slice_what(F, f, 1, what, sizeof what);
+  bounds_error(F, loc, LENDLE_D_BoundsSlicePtr, e, what);
+  return true;
+}
+
+// The number of elements of the array pointer value e decays from: N for
+// T a[N] (a local, global, field, element or string literal), 0 for an
+// array of no known size (a VLA, a flexible array member); -1 if e isn't
+// a decayed array.
+lifetimes(r) static int64_t decayed_count(const struct LT(fa, r) *F, int32_t e) {
+  const struct lendle_node *nodes = F->nodes;
+  while (e >= 0 && (nodes[e].kind == LENDLE_N_FULL ||
+                    (nodes[e].kind == LENDLE_N_ICAST && nodes[e].op == LENDLE_C_NOOP)))
+    e = nodes[e].a;
+  if (e < 0 || nodes[e].kind != LENDLE_N_ICAST || nodes[e].op != LENDLE_C_DECAY)
+    return -1;
+  int32_t arr = nodes[e].a;
+  if (arr < 0 || nodes[arr].type < 0)
+    return 0;
+  return (int64_t)F->tu->types[nodes[arr].type].count;
+}
+
+// p[k] or p + k (node i; k a constant if LENDLE_F2_KONST) with pointer p:
+// allowed into an array of N with 0 <= k < N, and for k == 0 (p[0] is *p).
+// The diagnostic it needs (0: none); report: emit it.
+lifetimes(r) static int bounds_access(struct LT(fa, r) *F, int32_t i, int32_t p, bool index,
+                                      bool report) {
+  const struct lendle_node *n = &F->nodes[i];
+  if (raw_source(F, p))
+    return 0; // (a raw pointer: dereferencing it needs unsafe already)
+  int32_t f = field_read(F, p);
+  if (slice_field(F, f) == 1 && !impl_of(F, F->tu->fields[f].rec)) {
+    if (report)
+      slice_ptr_use(F, p, n->loc);
+    return LENDLE_D_BoundsSlicePtr;
+  }
+  bool konst = (n->flags2 & LENDLE_F2_KONST) != 0;
+  int64_t count = decayed_count(F, p);
+  int kind = 0;
+  if (count > 0) {
+    if (!konst)
+      kind = index ? LENDLE_D_BoundsArrayVar : LENDLE_D_BoundsArith;
+    else if (n->ival < 0 || n->ival >= count)
+      kind = LENDLE_D_BoundsConst;
+  } else if (!(konst && n->ival == 0 && count < 0)) {
+    kind = index ? LENDLE_D_BoundsIndex : LENDLE_D_BoundsArith;
+  }
+  if (!kind || !report)
+    return kind;
+  struct LT(sbuf, r) b = {NULL, 0, 0};
+  expr_text(F, &b, p, 0);
+  char what[200];
+  if (kind == LENDLE_D_BoundsArrayVar) {
+    snprintf(what, sizeof what, "%lld element%s", (long long)count, count == 1 ? "" : "s");
+    diag_error(F->D, n->loc, kind, 2, b.s, what);
+  } else if (kind == LENDLE_D_BoundsConst) {
+    char k[64];
+    snprintf(k, sizeof k, "%s %lld", index ? "index" : "offset", (long long)n->ival);
+    snprintf(what, sizeof what, "'%s' has %lld element%s", b.s, (long long)count,
+             count == 1 ? "" : "s");
+    diag_error(F->D, n->loc, kind, 2, k, what);
+  } else {
+    diag_error(F->D, n->loc, kind, 1, b.s, NULL);
+  }
+  return kind;
+}
+
+// Pointer value e is itself the result of arithmetic lendle reports (p + 1
+// in p + 1 + n, or (p + 1)[i]): the outer step needs no error of its own.
+lifetimes(r) static bool reported_arith(struct LT(fa, r) *F, int32_t e) {
+  const struct lendle_node *nodes = F->nodes;
+  for (int d = 0; e >= 0 && d < 64; d++) {
+    const struct lendle_node *n = &nodes[e];
+    if (n->kind == LENDLE_N_FULL || n->kind == LENDLE_N_ICAST ||
+        (n->kind == LENDLE_N_ECAST && (n->op == LENDLE_C_NOOP || n->op == LENDLE_C_BITCAST))) {
+      e = n->a;
+      continue;
+    }
+    if (n->kind == LENDLE_N_BINARY && n->op == LENDLE_B_ADDITIVE && (n->flags & LENDLE_F_PTR) &&
+        n->a >= 0 && n->b >= 0)
+      return bounds_access(F, e, (nodes[n->a].flags & LENDLE_F_PTR) ? n->a : n->b, false,
+                           false) != 0;
+    if (((n->kind == LENDLE_N_UNARY && n->op == LENDLE_U_INCDEC) ||
+         (n->kind == LENDLE_N_BINARY && n->op == LENDLE_B_COMPOUND)) && n->a >= 0 &&
+        (nodes[n->a].flags & LENDLE_F_PTR))
+      return !raw_lval(F, n->a) && !((n->flags2 & LENDLE_F2_KONST) && n->ival == 0);
+    return false;
+  }
+  return false;
+}
+
+// lvalue e (an assignment's left side, ++/--, &e) is a slice type's
+// pointer or length field, set outside the type's own functions.
+// (offset: e += k, e++ on the pointer: reported as offsetting it)
+lifetimes(r) static bool slice_field_write(struct LT(fa, r) *F, int32_t e, lendle_loc loc,
+                                           bool offset) {
+  int32_t f = field_read(F, e);
+  int which = slice_field(F, f);
+  if (!which || impl_of(F, F->tu->fields[f].rec))
+    return false;
+  if (which == 1 && offset)
+    return slice_ptr_use(F, e, loc);
+  char what[160];
+  slice_what(F, f, which, what, sizeof what);
+  bounds_error(F, loc, LENDLE_D_SliceField, e, what);
+  return true;
+}
+
+// An initializer that leaves a field zero (NULL, 0, or none given).
+lifetimes(r) static bool zero_init(const struct LT(fa, r) *F, int32_t e) {
+  const struct lendle_node *nodes = F->nodes;
+  while (e >= 0 && (nodes[e].kind == LENDLE_N_ICAST || nodes[e].kind == LENDLE_N_FULL))
+    e = nodes[e].a;
+  if (e < 0)
+    return true;
+  const struct lendle_node *n = &nodes[e];
+  return n->kind == LENDLE_N_IMPLICIT || (n->flags & LENDLE_F_NPC) ||
+         ((n->flags & LENDLE_F_ICONST) && n->ival == 0);
+}
+
+// An initializer list for a value of this type (C order, as init_list
+// reads it): giving a slice type's pointer or length a value is setting
+// it (an empty slice, {0} or {NULL, 0}, is fine).
+lifetimes(r) static void slice_init(struct LT(fa, r) *F, lendle_id type, int32_t il, lendle_loc loc,
+                                    int depth) {
+  const struct lendle_tu *tu = F->tu;
+  const struct lendle_node *nodes = F->nodes;
+  if (type < 0 || depth > 64)
+    return;
+  const struct lendle_type *t = &tu->types[type];
+  struct lendle_list inits = nodes[il].list;
+  if (t->is_array) {
+    for (uint32_t i = 0; i < inits.n; i++)
+      if (nodes[inits.v[i]].kind == LENDLE_N_INITLIST)
+        slice_init(F, t->pointee, inits.v[i], loc, depth + 1);
+    return;
+  }
+  if (t->is_ptr || t->rec < 0)
+    return;
+  const struct lendle_record *rec = &tu->records[t->rec];
+  if (!rec->has_def || rec->is_union)
+    return;
+  for (uint32_t k = 0, i = 0; k < rec->fields.n && i < inits.n; k++) {
+    int32_t init = inits.v[i++];
+    lendle_id f = rec->fields.v[k];
+    lendle_loc l = nodes[init].loc ? nodes[init].loc : loc;
+    if (nodes[init].kind == LENDLE_N_INITLIST) {
+      slice_init(F, tu->fields[f].type, init, l, depth + 1);
+      continue;
+    }
+    int which = slice_field(F, f);
+    if (!which || impl_of(F, t->rec) || zero_init(F, init))
+      continue;
+    char what[160];
+    slice_what(F, f, which, what, sizeof what);
+    diag_error(F->D, l, LENDLE_D_SliceField, 2, tu->strs[tu->fields[f].name], what);
+  }
+}
+
+lifetimes(r) static void check_bounds(struct LT(fa, r) *F) {
+  const struct lendle_fn *fn = F->fn;
+  const struct lendle_node *nodes = F->nodes;
+  if (!fn->bounds)
+    return;
+  // a slice type's own functions are trusted for indexing and arithmetic
+  bool trusted = fn->impls.n > 0;
+  for (uint32_t i = 0; i < fn->nnodes; i++) {
+    const struct lendle_node *n = &nodes[i];
+    if (n->flags2 & LENDLE_F2_SYSMACRO)
+      continue; // (a system header's macro: trusted, as its functions are)
+    switch (n->kind) {
+    case LENDLE_N_INDEX:
+      if (!trusted && n->a >= 0 && !reported_arith(F, n->a))
+        bounds_access(F, (int32_t)i, n->a, true, true);
+      break;
+    case LENDLE_N_MEMBER:
+      if (n->op && !trusted && n->a >= 0 && !raw_source(F, n->a))
+        slice_ptr_use(F, n->a, n->loc);
+      break;
+    case LENDLE_N_UNARY:
+      if (n->a < 0)
+        break;
+      if (n->op == LENDLE_U_DEREF && !trusted && !raw_source(F, n->a)) {
+        slice_ptr_use(F, n->a, n->loc);
+      } else if (n->op == LENDLE_U_INCDEC) {
+        if (slice_field_write(F, n->a, n->loc, true))
+          break;
+        if (!trusted && (nodes[n->a].flags & LENDLE_F_PTR) && !raw_lval(F, n->a))
+          bounds_error(F, n->loc, LENDLE_D_BoundsArith, n->a, NULL);
+      } else if (n->op == LENDLE_U_ADDR) {
+        slice_field_write(F, n->a, n->loc, false);
+      }
+      break;
+    case LENDLE_N_BINARY:
+      if (n->a < 0 || n->b < 0)
+        break;
+      if (n->op == LENDLE_B_ADDITIVE && !trusted) {
+        bool pa = (nodes[n->a].flags & LENDLE_F_PTR) != 0, pb = (nodes[n->b].flags & LENDLE_F_PTR) != 0;
+        int32_t p = pa ? n->a : n->b;
+        if ((n->flags & LENDLE_F_PTR) && !reported_arith(F, p))
+          bounds_access(F, (int32_t)i, p, false, true); // p + k, k + p, p - k
+        else if (!(n->flags & LENDLE_F_PTR) && pa && pb) {
+          // p - q: arithmetic on both (raw pointers may)
+          if (reported_arith(F, n->a) || reported_arith(F, n->b))
+            ; // (said already)
+          else if (!raw_source(F, n->a) && !slice_ptr_use(F, n->a, n->loc))
+            bounds_error(F, n->loc, LENDLE_D_BoundsArith, n->a, NULL);
+          else if (!raw_source(F, n->b) && !slice_ptr_use(F, n->b, n->loc))
+            bounds_error(F, n->loc, LENDLE_D_BoundsArith, n->b, NULL);
+        }
+      } else if (n->op == LENDLE_B_ASSIGN || n->op == LENDLE_B_COMPOUND) {
+        bool step = n->op == LENDLE_B_COMPOUND && (nodes[n->a].flags & LENDLE_F_PTR);
+        if (slice_field_write(F, n->a, n->loc, step))
+          break;
+        if (step && !trusted && !raw_lval(F, n->a) &&
+            !((n->flags2 & LENDLE_F2_KONST) && n->ival == 0))
+          bounds_error(F, n->loc, LENDLE_D_BoundsArith, n->a, NULL);
+      }
+      break;
+    case LENDLE_N_DECL:
+      for (uint32_t k = 0; k + 1 < n->list.n; k += 2) {
+        int32_t v = n->list.v[k], init = n->list.v[k + 1];
+        if (init >= 0 && nodes[init].kind == LENDLE_N_INITLIST)
+          slice_init(F, F->vars[v].type, init, nodes[init].loc ? nodes[init].loc : n->loc, 0);
+      }
+      break;
+    case LENDLE_N_COMPLIT:
+      if (n->a >= 0 && nodes[n->a].kind == LENDLE_N_INITLIST)
+        slice_init(F, n->type, n->a, n->loc, 0);
+      break;
     default:
       break;
     }
@@ -9259,6 +9566,7 @@ lifetimes(r) void analyze_fn(const struct arena *A, const struct LT(tuctx, r) *T
   F.vann = arena_alloc(A, (fn->nvars + 1) * sizeof(struct ann));
   infer_vars(&F);
   check_raw(&F);
+  check_bounds(&F);
   // a pointer variable whose type lendle can't read (fail closed)
   for (uint32_t v = 0; v < fn->nvars; v++) {
     lendle_id t = fn->vars[v].type;

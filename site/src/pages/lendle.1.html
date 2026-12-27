@@ -2,7 +2,7 @@
 <p><code>lendle</code> &mdash; check C for ownership and borrowing errors</p>
 
 <h2>SYNOPSIS</h2>
-<p class=synopsis><b>lendle</b> <span>[<b>--debug</b>]</span> <span>[<b>--profile</b>]</span> <span>[<b>--dump-ir</b>]</span> <span>[<b>-D</b><i>name</i>[=<i>value</i>]]</span> <span>[<b>-I</b><i>dir</i>]</span> <span><i>file.c</i>&nbsp;...</span> <span>[<b>--</b>&nbsp;<i>compiler&nbsp;flags</i>]</span></p>
+<p class=synopsis><b>lendle</b> <span>[<b>--bounds</b>]</span> <span>[<b>--debug</b>]</span> <span>[<b>--profile</b>]</span> <span>[<b>--dump-ir</b>]</span> <span>[<b>-D</b><i>name</i>[=<i>value</i>]]</span> <span>[<b>-I</b><i>dir</i>]</span> <span><i>file.c</i>&nbsp;...</span> <span>[<b>--</b>&nbsp;<i>compiler&nbsp;flags</i>]</span></p>
 <p class=synopsis><b>lendle</b> <b>--version</b></p>
 <p class=synopsis><b>lendle</b> <b>--help</b></p>
 
@@ -36,6 +36,12 @@ unless the flags say otherwise.</p>
 <code>-I</code>, <code>-D</code>, <code>-isystem</code>,
 <code>--target</code> and the like. Use the flags the code is built
 with.</dd>
+<dt><code>--bounds</code></dt>
+<dd>Check bounds in every file, as <code>#pragma lendle bounds</code>
+does in the file it is written in: indexing and pointer arithmetic are
+errors outside a slice type&rsquo;s own functions, except a constant
+index into an array of a known size (see <code>slice</code>
+below). Off by default.</dd>
 <dt><code>--debug</code></dt>
 <dd>Print the dataflow state at the start and end of each block of each
 function&rsquo;s control-flow graph, to standard error.</dd>
@@ -125,11 +131,24 @@ else it takes.</dd>
 <dd>Belongs to the innermost open region. <code>region_mark</code> on a
 function makes calling it open a region; <code>region_release</code>
 closes one and every region opened after it.</dd>
+<dt><code>struct buf { T *ptr; size_t len; } slice(ptr, len);</code></dt>
+<dd>A slice type: <code>ptr</code> points to <code>len</code>
+elements. With bounds checking on, only the type&rsquo;s own functions
+may index, offset or dereference <code>ptr</code>, or set
+<code>ptr</code> and <code>len</code>.</dd>
+<dt><code>slice_impl(buf)</code></dt>
+<dd>Before a function: one of slice type <code>buf</code>&rsquo;s own
+functions (a struct tag or a typedef; several may be named). Its body
+may index and do arithmetic on any pointer, unchecked, so it checks
+each index itself (<code>if (i &gt;= b-&gt;len) abort();</code>).
+Ownership and borrows are still checked.</dd>
 <dt><code>unsafe</code></dt>
 <dd>Before a block: no diagnostics inside, though its moves and frees
-still count. Before a statement: the statement may use raw pointers and
+still count. Before a statement: the statement may use raw pointers,
+index and do pointer arithmetic, and
 do what lendle says it can&rsquo;t follow (the
-<code>[raw-deref]</code> and <code>[untracked-*]</code> errors); every
+<code>[raw-deref]</code>, <code>[bounds]</code>,
+<code>[slice-field]</code> and <code>[untracked-*]</code> errors); every
 other error on it is still reported, and a variable it declares is
 checked from there on. Before a function: its body isn&rsquo;t checked
 and its signature is trusted. <code>#pragma lendle unsafe(file)</code>:
@@ -199,7 +218,8 @@ read.</dd>
 <dt>[annotation-arg]</dt>
 <dd>An <code>ok_if</code> or <code>ok_unless</code> argument that
 isn&rsquo;t an integer constant or NULL; <code>raw</code> together with
-another annotation.</dd>
+another annotation; a <code>slice</code> or <code>slice_impl</code>
+that names no such field or slice type.</dd>
 <dt>[repointed-param]</dt>
 <dd>A parameter with a duty at return (<code>uninit</code>,
 <code>drop</code>, <code>clear</code>, an out-parameter) that the body
@@ -211,6 +231,13 @@ reassigns, steps or indexes.</dd>
 borrow of one, or using a pointer to a raw pointer as a pointer to an
 owner or a borrow (or the other way round), outside
 <code>unsafe</code>.</dd>
+<dt>[bounds]</dt>
+<dd>With bounds checking on: indexing or pointer arithmetic outside a
+slice type&rsquo;s own functions, a variable index into an array, or a
+constant one past its end.</dd>
+<dt>[slice-field]</dt>
+<dd>With bounds checking on: a slice type&rsquo;s pointer or length set,
+or its address taken, outside the type&rsquo;s own functions.</dd>
 </dl>
 <p>Naming the owner as a plain variable or field is usually the way out;
 otherwise, <code>unsafe</code>. A function the analysis can&rsquo;t
@@ -287,7 +314,12 @@ to keep the promises in their declarations. Ownership is tracked for the
 outermost pointer of each place, so <code>char *own *own</code>
 isn&rsquo;t tracked per element, and the elements of an array are one
 place. Globals aren&rsquo;t tracked. Two named lifetimes are unrelated.
-What a raw pointer points to isn&rsquo;t checked.
+What a raw pointer points to isn&rsquo;t checked. Bounds are
+checked only with <code>--bounds</code> or <code>#pragma lendle
+bounds</code>, and then a slice type&rsquo;s own functions are trusted
+to check their indexes, and a pointer and a length passed to a function
+separately (<code>memcpy</code>) aren&rsquo;t checked against each
+other.
 Unions, <code>setjmp</code> and threads aren&rsquo;t supported. The
 guide lists the rest.</p>
 <p>Report bugs at <a href="https://github.com/matthewp/lendle/issues">https://github.com/matthewp/lendle/issues</a>.</p>

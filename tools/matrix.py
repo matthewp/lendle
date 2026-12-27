@@ -1658,6 +1658,205 @@ void rp_ownslot(struct rp *own *pp);
          "uninitialized", ret="struct ro *own")
 
 
+
+# Bounds (opt-in, #pragma lendle bounds): indexing and pointer arithmetic
+# only in a slice type's own functions (slice_impl), constant indexes into
+# arrays of a known size, and a slice type's pointer and length set only by
+# its own functions (docs/core.md, "Slice types and bounds").
+BD = """#pragma lendle bounds
+struct ints { int *own ptr; size_t len; } slice(ptr, len);
+struct lifetimes(a) view { const int *ref(a) ptr; size_t len; } slice(ptr, len);
+typedef struct { char *own ptr; size_t n; } slice(ptr, n) text;
+struct pt { int x; int y; };
+struct pts { struct pt *own ptr; size_t len; } slice(ptr, len);
+struct hold { struct ints in; int k; };
+struct ph { int *own p; };
+struct pw { struct ph in; };
+struct grid { int c[3][4]; char name[8]; };
+struct hack { size_t n; char d[1]; };
+struct fam { size_t n; int d[]; };
+struct rn { struct rn *raw next; int v; };
+static int g_arr[8];
+static int *g_ptr;
+void use_int(int x);
+int *ref(static) gp(void);
+slice_impl(ints) int ints_get(const struct ints *s, size_t i);
+slice_impl(ints) void ints_clear(struct ints *s);
+slice_impl(view) struct view view_of(const int *p, size_t n);
+"""
+BRUST = "mod m { pub struct Buf { ptr: *const i32, len: usize } impl Buf { pub fn clear(&mut self) { self.len = 0; } } }"
+
+
+def bounds_cells():
+    # where the indexed pointer lives: each needs a slice type or unsafe
+    where = {
+        # ctx: (params, setup, the pointer's expression)
+        "param": ("int *p, size_t i", [], "p"),
+        "local": ("int *p, size_t i", ["int *q = p;"], "q"),
+        "field": ("struct ph *h, size_t i", [], "h->p"),
+        "nested": ("struct pw *w, size_t i", [], "w->in.p"),
+        "global": ("size_t i", [], "g_ptr"),
+        "element": ("int *p, size_t i", ["int *t[2] = {p, p};"], "t[1]"),
+        "result": ("size_t i", [], "gp()"),
+        "out": ("int **out, size_t i", [], "(*out)"),
+        "slice_copy": ("const struct ints *s, size_t i", ["const int *q = s->ptr;"], "q"),
+        "cast": ("void *v, size_t i", [], "((int *)v)"),
+    }
+    for ctx, (params, setup, P) in where.items():
+        c = cell("bounds_index", ctx, BD, setup + [f"use_int({P}[i]); //!"],
+                 setup + [f"unsafe use_int({P}[i]);"], "[bounds]", bad_params=params)
+        if ctx == "param":
+            c.rust = ("", "fn f(p: *const i32, i: usize) -> i32 { p[i] }",
+                      "fn f(p: *const i32, i: usize) -> i32 { unsafe { *p.add(i) } }")
+    # how pointer arithmetic is spelled
+    arith = {
+        "add": "int *q = p + i; (void)q;",
+        "add_rev": "int *q = i + p; (void)q;",
+        "sub": "int *q = p - i; (void)q;",
+        "diff": "use_int((int)(p - r));",
+        "post_inc": "p++;",
+        "pre_inc": "++p;",
+        "post_dec": "p--;",
+        "add_assign": "p += i;",
+        "sub_assign": "p -= i;",
+        "addr_index": "int *q = &p[i]; (void)q;",
+        "deref_add": "use_int(*(p + i));",
+        "char_cast": "char *q = (char *)p + 1; (void)q;",
+        "const_offset": "use_int(*(p + 1));",
+        "nested": "use_int(*(p + i + 1));",
+        "index_of_sum": "use_int((p + 1)[i]);",
+    }
+    for ctx, stmt in arith.items():
+        c = cell("bounds_arith", ctx, BD, [stmt + " //!"], ["unsafe " + stmt], "[bounds]",
+                 bad_params="int *p, int *r, size_t i")
+        if ctx == "add":
+            c.rust = ("", "fn f(p: *const i32, i: usize) -> *const i32 { p.add(i) }",
+                      "fn f(p: *const i32, i: usize) -> *const i32 { unsafe { p.add(i) } }")
+    # arrays of a known size: a constant index below the size passes
+    arrays = {
+        # ctx: (params, setup, the element with index K, size)
+        "local": ("size_t i", ["int a[8] = {0};"], "a[K]", 8),
+        "global": ("size_t i", [], "g_arr[K]", 8),
+        "field": ("struct grid *g, size_t i", [], "g->name[K]", 8),
+        "row": ("struct grid *g, size_t i", [], "g->c[K][0]", 3),
+        "column": ("struct grid *g, size_t i", [], "g->c[2][K]", 4),
+        "string": ("size_t i", [], '"abcdefg"[K]', 8),
+        "ptr_to_array": ("int (*pa)[4], size_t i", [], "(*pa)[K]", 4),
+        "one_element": ("struct hack *h, size_t i", [], "h->d[K]", 1),
+        "typedef": ("size_t i", ["typedef int quad[4];", "quad q = {0};"], "q[K]", 4),
+    }
+    for ctx, (params, setup, A, n) in arrays.items():
+        at = lambda k: A.replace("K", str(k))
+        cell("bounds_array_const", ctx, BD, setup + [f"use_int({at(n)}); //!"],
+             setup + [f"use_int({at(n - 1)});", f"use_int({at(0)});"], "is out of bounds",
+             bad_params=params)
+        cell("bounds_array_var", ctx, BD, setup + [f"use_int({at('i')}); //!"],
+             setup + [f"unsafe use_int({at('i')});"], "isn't a constant", bad_params=params)
+    cell("bounds_array_const", "negative", BD, ["int a[8] = {0};", "use_int(a[-1]); //!"],
+         ["int a[8] = {0};", "use_int(a[0]);"], "index -1 is out of bounds")
+    cell("bounds_array_const", "offset", BD, ["int a[8] = {0};", "int *e = a + 8; //!", "(void)e;"],
+         ["int a[8] = {0};", "int *e = a + 7;", "(void)e;"], "offset 8 is out of bounds")
+    cell("bounds_array_const", "sizeof", BD, ["int a[8] = {0};", "use_int(a[sizeof a / sizeof a[0]]); //!"],
+         ["int a[8] = {0};", "use_int(a[sizeof a / sizeof a[0] - 1]);"], "index 8 is out of bounds")
+    cell("bounds_array_unknown", "vla", BD, ["int v[n];", "v[0] = 1; //!", "use_int(v[0]); //!"],
+         ["int v[n];", "unsafe v[0] = 1;", "unsafe use_int(v[0]);"], "indexing 'v' needs a slice type",
+         bad_params="size_t n")
+    cell("bounds_array_unknown", "flexible", BD, ["use_int(f->d[0]); //!"], ["unsafe use_int(f->d[0]);"],
+         "indexing 'f->d' needs a slice type", bad_params="struct fam *f")
+    # the slice type's own pointer, outside its own functions
+    sptr = {
+        # ctx: (params, statement)
+        "index": ("const struct ints *s, size_t i", "use_int(s->ptr[i]);"),
+        "index_zero": ("const struct ints *s, size_t i", "use_int(s->ptr[0]);"),
+        "deref": ("const struct ints *s, size_t i", "use_int(*s->ptr);"),
+        "offset": ("const struct ints *s, size_t i", "use_int(*(s->ptr + i));"),
+        "arrow": ("const struct pts *s, size_t i", "use_int(s->ptr->x);"),
+        "by_value": ("struct view s, size_t i", "use_int(s.ptr[i]);"),
+        "nested": ("const struct hold *h, size_t i", "use_int(h->in.ptr[i]);"),
+        "typedef": ("const text *t, size_t i", "use_int(t->ptr[i]);"),
+        "cast": ("const struct ints *s, size_t i", "use_int(((const char *)s->ptr)[i]);"),
+    }
+    for ctx, (params, stmt) in sptr.items():
+        cell("bounds_slice_ptr", ctx, BD, [stmt + " //!"], ["unsafe " + stmt], "is the pointer of",
+             bad_params=params)
+    cell("bounds_slice_ptr", "getter", BD, ["use_int(s->ptr[i]); //!"], ["use_int(ints_get(s, i));"],
+         "is the pointer of", bad_params="const struct ints *s, size_t i")
+    # setting its pointer or length
+    sfield = {
+        # ctx: (params, bad lines, msg)
+        "assign_len": ("struct ints *s", ["s->len = 5; //!"], "is the length of"),
+        "add_assign_len": ("struct ints *s", ["s->len += 1; //!"], "is the length of"),
+        "inc_len": ("struct ints *s", ["s->len++; //!"], "is the length of"),
+        "dec_len": ("struct ints *s", ["--s->len; //!"], "is the length of"),
+        "addr_len": ("struct ints *s", ["size_t *lp = &s->len; //!", "(void)lp;"], "is the length of"),
+        "assign_ptr": ("struct ints *s, int *own p", ["free(s->ptr);", "s->ptr = p; //!"], "is the pointer of"),
+        "addr_ptr": ("struct view *v", ["const int **pp = &v->ptr; //!", "(void)pp;"], "is the pointer of"),
+        "nested": ("struct hold *h", ["h->in.len = 0; //!"], "is the length of"),
+        "by_value": ("struct view v", ["v.len = 3; //!", "(void)v;"], "is the length of"),
+        "typedef": ("text *t", ["t->n = 3; //!"], "is the length of"),
+        "init_list": ("const int *p", ["struct view v = {p, 0}; //!", "(void)v;"], "is the pointer of"),
+        "designated": ("const int *p", ["struct view v = {.len = 4}; //!", "(void)v;"], "is the length of"),
+        "compound_literal": ("const int *p", ["struct view v = (struct view){p, 0}; //!", "(void)v;"],
+                             "is the pointer of"),
+        "array_init": ("const int *p", ["struct view vs[2] = {{0}, {p, 0}}; //!", "(void)vs;"],
+                       "is the pointer of"),
+    }
+    for ctx, (params, bad, msg) in sfield.items():
+        ok = ["unsafe " + l if "//!" in l else l for l in bad]
+        ok = [l.replace(" //!", "") for l in ok]
+        c = cell("bounds_slice_field", ctx, BD, bad, ok, msg, bad_params=params)
+        if ctx == "assign_len":
+            c.rust = (BRUST, "fn f(b: &mut m::Buf) { b.len = 5; }", "fn f(b: &mut m::Buf) { b.clear(); }")
+    cell("bounds_slice_field", "zero_init", BD, ["struct view v = {p, 0}; //!", "(void)v;"],
+         ["struct view a = {0};", "struct view b = {NULL, 0};", "struct view c = {.len = 0};",
+          "struct view d = view_of(p, 4);", "(void)a, (void)b, (void)c, (void)d;"], "is the pointer of",
+         bad_params="const int *p")
+    cell("bounds_slice_field", "own_function", BD, ["s->len = 0; //!"], ["ints_clear(s);"], "is the length of",
+         bad_params="struct ints *s")
+    # the type's own functions: trusted for indexing and its fields; not
+    # for another slice type's fields
+    impl = {
+        # ctx: (attribute, params, bad, ok)
+        "index": ("slice_impl(ints)", "const struct ints *s, size_t i",
+                  None, ["use_int(s->ptr[i]);", "use_int(*(s->ptr + i));"]),
+        "any_pointer": ("slice_impl(ints)", "const int *p, size_t i", None, ["use_int(p[i]);"]),
+        "set_fields": ("slice_impl(ints)", "struct ints *s", None, ["s->len = 0;", "s->len++;"]),
+        "typedef": ("slice_impl(text)", "text *t", None, ["t->n = 0;"]),
+        "struct_tag": ("slice_impl(struct view)", "struct view *v", None, ["v->len = 0;"]),
+        "two_types": ("slice_impl(ints, view)", "struct ints *s, struct view *v", None,
+                      ["s->len = 0;", "v->len = 0;"]),
+        "other_type": ("slice_impl(ints)", "struct view *v", ["v->len = 0; //!"], ["unsafe v->len = 0;"]),
+    }
+    for ctx, (attr, params, bad, ok) in impl.items():
+        decls = BD + f"{attr} void bad_bounds_impl({params});\n{attr} void ok_bounds_impl({params});\n"
+        if bad is None:
+            # the same body outside: an error
+            bad = [ok[0] + " //!"]
+            decls = BD + f"{attr} void ok_bounds_impl({params});\n"
+        msg = "is the length of" if "len" in bad[0] or "->n" in bad[0] else "[bounds]"
+        cell("bounds_impl", ctx, decls, bad, ok, msg, bad_params=params)
+    # unsafe before one statement, wherever it stands
+    pos = {
+        "statement": (["use_int(p[i]); //!"], ["unsafe use_int(p[i]);"]),
+        "declaration": (["int x = p[i]; //!", "use_int(x);"], ["unsafe int x = p[i];", "use_int(x);"]),
+        "if": (["if (i)", "  use_int(p[i]); //!"], ["if (i)", "  unsafe use_int(p[i]);"]),
+        "for": (["for (size_t k = 0; k < i; k++)", "  use_int(p[k]); //!"],
+                ["for (size_t k = 0; k < i; k++)", "  unsafe use_int(p[k]);"]),
+        "only_one": (["unsafe use_int(p[i]);", "use_int(p[i]); //!"],
+                     ["unsafe use_int(p[i]);", "unsafe use_int(p[i]);"]),
+        "block": (["unsafe {", "  use_int(p[i]);", "}", "use_int(p[i]); //!"],
+                  ["unsafe {", "  use_int(p[i]);", "  use_int(p[i]);", "}"]),
+    }
+    for ctx, (bad, ok) in pos.items():
+        cell("bounds_unsafe_stmt", ctx, BD, bad, ok, "[bounds]", bad_params="int *p, size_t i")
+    # raw pointers: arithmetic as before, dereferencing needs unsafe
+    cell("bounds_raw", "arith", BD, ["struct rn *raw n = r + 1;", "use_int(n->v); //!"],
+         ["struct rn *raw n = r + 1;", "n++;", "use_int((int)(n - r));"], "[raw-deref]",
+         bad_params="struct rn *raw r")
+    cell("bounds_raw", "index", BD, ["use_int(r[1].v); //!"], ["unsafe use_int(r[1].v);"], "[raw-deref]",
+         bad_params="struct rn *raw r")
+
+
 def build():
     own_cells()
     init_cells()
@@ -1686,6 +1885,7 @@ def build():
     callee_route_cells()
     tie_cells()
     raw_cells()
+    bounds_cells()
     apply_known()
 
 

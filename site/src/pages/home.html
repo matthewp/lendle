@@ -52,6 +52,9 @@ pointer into a buffer that <code>realloc</code> may have moved.</dd>
 <dd>Appending to, reallocating or freeing a buffer while another pointer
 still reads from it, or passing one buffer as both the source and the
 destination of a call.</dd>
+<dt>Indexing past the end</dt>
+<dd>When you turn bounds checking on: indexing and pointer arithmetic
+outside the few functions that pair a buffer with its length.</dd>
 </dl>
 <p>It checks one function at a time, against the declarations of the
 functions it calls, so it works on a single file, a header or a whole
@@ -189,6 +192,9 @@ failure. <a href="/guide#success-and-failure">Success and failure</a></dd>
 <dt><code>region_mark</code>, <code>ref(region)</code></dt>
 <dd>Arena allocators that free everything at once.
 <a href="/guide#arenas">Arenas</a></dd>
+<dt><code>slice(ptr, len)</code>, <code>slice_impl</code></dt>
+<dd>A struct that pairs a pointer with its length, and the functions
+trusted to index it. <a href="/guide#bounds">Bounds</a></dd>
 <dt><code>unsafe</code></dt>
 <dd>A block, a function or a file that isn&rsquo;t checked and is trusted
 as written. <a href="/guide#unsafe">Unsafe</a></dd>

@@ -35,6 +35,10 @@ to free it, or hand it to another owner. Every other pointer is a
 owner can&rsquo;t free it, move it or change it behind its back. These
 roles are checked in each function, on every path through it, against the
 declarations of the functions it calls.</p>
+<p>Out-of-bounds indexing is a different kind of bug, and is checked only
+when you turn bounds checking on: then indexing and pointer arithmetic
+are allowed only in the functions of slice types you declare
+(BOUNDS).</p>
 <p>Plain C already says most of this. What <code>malloc</code> returns is
 an owner; a <code>const char *</code> parameter is a borrow that only
 reads. You add an annotation only where the code can&rsquo;t say it, such
@@ -246,18 +250,20 @@ machine code as the plain one. You include <code>lendle.h</code> only in
 files that write annotations; plain C is checked without it.</p>
 <p>The header takes the annotations&rsquo; names: a file that includes it
 can&rsquo;t also use <code>own</code>, <code>ref</code>,
-<code>mut</code>, <code>uninit</code>, <code>drop</code>,
+<code>mut</code>, <code>raw</code>, <code>uninit</code>, <code>drop</code>,
 <code>clear</code>, <code>on_ok</code>, <code>on_err</code>,
 <code>ok_if</code>, <code>ok_unless</code>, <code>lifetimes</code>,
 <code>LT</code>, <code>unsafe</code>, <code>region_mark</code>,
-<code>region_release</code> or the <code>*alloc_like</code> names as
+<code>region_release</code>, <code>slice</code>,
+<code>slice_impl</code> or the <code>*alloc_like</code> names as
 identifiers. If yours already do, define prefixed copies of the macros
 (<code>MYLIB_OWN</code>) with the same expansions, and use those.</p>
 <p>Type annotations go right after the <code>*</code> they describe:
 <code>char *own p</code>, never <code>own char *p</code>. Annotations on a
 whole function (<code>lifetimes</code>, <code>ok_if</code>,
-<code>alloc_like</code>, <code>region_mark</code>, <code>unsafe</code>) go
-in front of its declaration.</p>
+<code>alloc_like</code>, <code>region_mark</code>, <code>slice_impl</code>,
+<code>unsafe</code>) go in front of its declaration; <code>slice</code>
+goes after a struct&rsquo;s closing brace.</p>
 
 <h2>OWNERSHIP</h2>
 <p>An owner is a pointer that is responsible for its memory. Before it
@@ -1425,7 +1431,8 @@ says otherwise, at four sizes:</p>
 frees, borrows) still counts afterwards.</dd>
 <dt><code>unsafe</code> <var>statement</var><code>;</code></dt>
 <dd>One statement, in a block or as the body of an <code>if</code>,
-<code>else</code> or loop. It may use raw pointers (RAW POINTERS) and do
+<code>else</code> or loop. It may use raw pointers (RAW POINTERS), index
+and do pointer arithmetic with bounds checking on (BOUNDS), and do
 what lendle reports it can&rsquo;t follow (UNTRACKED ERRORS), and
 nothing more: any other error in it, such as a leak, a use after free or
 a conflicting borrow, is still reported. A variable it declares stays in
@@ -1789,6 +1796,319 @@ $ lendle registry.c -- -Iinclude
 a freed node isn&rsquo;t seen. Keep the raw links few, and the code that
 follows them short.</p>
 
+<h2>BOUNDS</h2>
+<p>Ownership says nothing about how far a pointer reaches.
+<code>p[i]</code> with <code>i</code> past the end reads or writes
+whatever lies there, and nothing in C stops it: out-of-bounds reads and
+writes are the most common memory bugs in C. <code>lendle</code>
+can&rsquo;t add a check at run time (your build is unchanged), and it
+doesn&rsquo;t try to prove that an index is in range. With bounds
+checking on, it does something simpler: <b>indexing and pointer
+arithmetic are allowed only in a few functions you write for a slice
+type</b>, which check the index themselves. Everything else goes
+through them.</p>
+<h3>Turning it on</h3>
+<p>Bounds checking is off unless you ask for it:
+<code>#pragma lendle bounds</code> turns it on for the file (or header)
+it is written in, and <code>lendle --bounds</code> for every file. A
+file at a time is a good way to start. Other compilers ignore the
+pragma.</p>
+<p>With it on, a length read from the input and trusted is
+flagged where the pointer is indexed and offset:</p>
+<figure><figcaption>echo.c</figcaption>
+<pre>
+#include <stddef.h>
+#include <string.h>
+
+#pragma lendle bounds
+
+/* Copies a record's payload: two bytes of length, then the bytes. */
+size_t echo(unsigned char *out, const unsigned char *rec, size_t reclen)
+{
+  size_t n = ((size_t)rec[0] << 8) | rec[1];
+  memcpy(out, rec + 2, n);
+  return n;
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle echo.c
+echo.c:9:38: error: indexing 'rec' needs a slice type: lendle can't tell how many elements it points to; index through a slice type's functions (slice_impl), or write 'unsafe' before the statement [bounds]
+    9 |   size_t n = ((size_t)rec[0] << 8) | rec[1];
+      |                                      ^
+echo.c:10:15: error: pointer arithmetic on 'rec' needs a slice type: lendle can't tell how many elements it points to; go through a slice type's functions (slice_impl), or write 'unsafe' before the statement [bounds]
+   10 |   memcpy(out, rec + 2, n);
+      |               ^
+2 errors generated.
+Error while processing echo.c.
+</pre>
+<p>These are errors outside a slice type&rsquo;s own functions:</p>
+<ul>
+<li>indexing a pointer (<code>p[i]</code>; <code>p[0]</code> is
+<code>*p</code> and is fine);</li>
+<li>pointer arithmetic: <code>p + n</code>, <code>p - n</code>,
+<code>p - q</code>, <code>p++</code>, <code>p += n</code>;</li>
+<li>an index into an array that isn&rsquo;t a constant. A constant index
+into an array of a known size (<code>T a[N]</code>, a local, a global or
+a struct member) is checked against <code>N</code>; an array of no known
+size (a variable-length array, a flexible array member) is like a
+pointer.</li>
+</ul>
+<figure><figcaption>days.c</figcaption>
+<pre>
+#pragma lendle bounds
+
+int week_total(const int *p)
+{
+  int days[7] = {0};
+  int total = days[0] + days[6];
+  for (int i = 0; i < 7; i++) {
+    days[i] = p[i];
+    total += days[i];
+  }
+  return total;
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle days.c
+days.c:8:15: error: indexing 'p' needs a slice type: lendle can't tell how many elements it points to; index through a slice type's functions (slice_impl), or write 'unsafe' before the statement [bounds]
+    8 |     days[i] = p[i];
+      |               ^
+days.c:8:5: error: index into 'days' (7 elements) isn't a constant, so lendle can't check it: go through a slice type's functions (slice_impl), or write 'unsafe' before the statement [bounds]
+    8 |     days[i] = p[i];
+      |     ^
+days.c:9:14: error: index into 'days' (7 elements) isn't a constant, so lendle can't check it: go through a slice type's functions (slice_impl), or write 'unsafe' before the statement [bounds]
+    9 |     total += days[i];
+      |              ^
+3 errors generated.
+Error while processing days.c.
+</pre>
+<h3>Slice types</h3>
+<p>A slice type is a struct holding a pointer and the number of elements
+it points to. <code>slice(ptr, len)</code> after the struct names the
+two fields, and <code>slice_impl(bytes)</code> before a function makes
+it one of the type&rsquo;s own functions:</p>
+<figure><figcaption>bytes.h</figcaption>
+<pre>
+#include <stdlib.h>
+#include "lendle.h"
+
+/* A byte buffer: ptr points to len bytes. */
+struct bytes {
+  unsigned char *own ptr;
+  size_t len;
+} slice(ptr, len);
+
+/* The type's own functions may index ptr. Each checks the index. */
+slice_impl(bytes) static inline unsigned char bytes_get(const struct bytes *b, size_t i)
+{
+  if (i >= b->len)
+    abort();
+  return b->ptr[i];
+}
+
+slice_impl(bytes) static inline void bytes_set(struct bytes *b, size_t i, unsigned char c)
+{
+  if (i >= b->len)
+    abort();
+  b->ptr[i] = c;
+}
+
+/* Every byte of b, in order. */
+#define BYTES_EACH(b, i, c) \
+  for (size_t i = 0; i < (b)->len && ((c) = bytes_get((b), i), 1); i++)
+</pre></figure>
+<p>Inside its own functions, <code>lendle</code> doesn&rsquo;t check
+indexing or pointer arithmetic at all: they are trusted, the way
+<code>unsafe</code> code is, to check the index themselves. Here
+<code>bytes_get</code> aborts on a bad one, as an index out of range
+does in languages with bounds checks; another getter could return an
+error instead. Ownership and borrows are still checked in them. Keep
+them few and short: they are the code to review.</p>
+<p>Everywhere else, <code>ptr</code> is only to be passed around:
+indexing it, offsetting it or dereferencing it needs one of the
+type&rsquo;s functions. <code>ptr</code> and <code>len</code> may be
+read, but only the type&rsquo;s own functions may set them, so the
+length stays the pointer&rsquo;s (an empty <code>{0}</code> or
+<code>{NULL, 0}</code> initializer is fine):</p>
+<figure><figcaption>checksum.c</figcaption>
+<pre>
+#include "bytes.h"
+
+#pragma lendle bounds
+
+unsigned char checksum(const struct bytes *b)
+{
+  unsigned char sum = 0;
+  for (size_t i = 0; i < b->len; i++)
+    sum += bytes_get(b, i);
+  return sum;
+}
+
+unsigned char first(const struct bytes *b)
+{
+  return b->ptr[0];
+}
+
+void forget_tail(struct bytes *b, size_t n)
+{
+  b->len = n;
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle checksum.c -- -Iinclude
+checksum.c:15:10: error: 'b->ptr' is the pointer of slice type 'struct bytes': only the type's own functions (slice_impl) may index, offset or dereference it; call one of them, or write 'unsafe' before the statement [bounds]
+   15 |   return b->ptr[0];
+      |          ^
+checksum.c:20:3: error: 'b->len' is the length of slice type 'struct bytes': only the type's own functions (slice_impl) may set it or take its address, so that the pointer and the length stay in step; call one of them, or write 'unsafe' before the statement [slice-field]
+   20 |   b->len = n;
+      |   ^
+2 errors generated.
+Error while processing checksum.c.
+</pre>
+<p><code>slice_impl</code> takes the struct&rsquo;s tag or a typedef
+name, or several (<code>slice_impl(vec, view)</code>) for a function
+that makes one slice type from another.</p>
+<h3>Looping</h3>
+<p>Loop with the getter, as <code>checksum</code> does. Because
+<code>bytes_get</code> is <code>static inline</code> in the header, the
+compiler inlines it, sees that the loop condition already keeps
+<code>i</code> below <code>b-&gt;len</code>, and drops the check: gcc and
+clang at <code>-O2</code> compile that loop with no call to
+<code>abort</code> left in it. Only an index the compiler can&rsquo;t
+see the bound of keeps its check.</p>
+<p>A for-each macro built on the getter, such as
+<code>BYTES_EACH</code> in <code>bytes.h</code>, can be used
+anywhere:</p>
+<figure><figcaption>count.c</figcaption>
+<pre>
+#include "bytes.h"
+
+#pragma lendle bounds
+
+size_t count_zeros(const struct bytes *b)
+{
+  size_t zeros = 0;
+  unsigned char c;
+  BYTES_EACH(b, i, c)
+    if (c == 0)
+      zeros++;
+  return zeros;
+}
+</pre></figure>
+<pre class="terminal pass">
+$ lendle count.c -- -Iinclude
+</pre>
+<p>A function that takes a callback (<code>slice_impl(bytes) void
+bytes_each(const struct bytes *b, void (*fn)(unsigned char, void *), void
+*ctx)</code>), or an iterator struct holding the slice and an index with
+a <code>next</code> function, works too.</p>
+<h3>Sub-slices and borrows</h3>
+<p>A slice type is an ordinary struct, so a pointer or a view into its
+buffer that one of its functions returns is a borrow, with all the usual
+rules. Here a view of a vector borrows the vector, and a push, which may
+move the buffer, can&rsquo;t happen while the view is in use:</p>
+<figure><figcaption>view.c</figcaption>
+<pre>
+#include <stdlib.h>
+#include "lendle.h"
+
+#pragma lendle bounds
+
+struct vec {
+  int *own ptr;
+  size_t len, cap;
+} slice(ptr, len);
+
+/* Someone else's ints, read-only. */
+struct lifetimes(a) view {
+  const int *ref(a) ptr;
+  size_t len;
+} slice(ptr, len);
+
+int vec_push(struct vec *v, int x);
+
+/* Elements lo to hi - 1 of v. The view borrows v. */
+lifetimes(a) slice_impl(vec, view)
+struct LT(view, a) vec_view(const struct vec *ref(a) v, size_t lo, size_t hi)
+{
+  if (lo > hi || hi > v->len)
+    abort();
+  struct LT(view, a) s = {v->ptr + lo, hi - lo};
+  return s;
+}
+
+size_t grow_and_measure(struct vec *v)
+{
+  struct view head = vec_view(v, 0, 1);
+  vec_push(v, 0);
+  return head.len;
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle view.c -- -Iinclude
+view.c:32:12: error: cannot borrow '*v' as mutable because it is also borrowed as shared
+   32 |   vec_push(v, 0);
+      |            ^
+view.c:31:31: note: borrow of '*v' created here
+   31 |   struct view head = vec_view(v, 0, 1);
+      |                               ^
+view.c:33:10: note: borrow later used here
+   33 |   return head.len;
+      |          ^
+1 error generated.
+Error while processing view.c.
+</pre>
+<h3>Unsafe and raw pointers</h3>
+<p><code>unsafe</code> before a statement allows indexing and pointer
+arithmetic in it, and setting a slice type&rsquo;s fields; an
+<code>unsafe</code> block or function allows anything, as always.
+That is the way through for code with no slice type, such as
+<code>main</code>&rsquo;s <code>argv</code>:</p>
+<figure><figcaption>args.c</figcaption>
+<pre>
+#include <stdio.h>
+#include "lendle.h"
+
+#pragma lendle bounds
+
+int main(int argc, char **argv)
+{
+  if (argc != 2) {
+    fprintf(stderr, "usage: show FILE\n");
+    return 2;
+  }
+  unsafe const char *path = argv[1];
+  puts(path);
+  return 0;
+}
+</pre></figure>
+<pre class="terminal pass">
+$ lendle args.c -- -Iinclude
+</pre>
+<p>Arithmetic on a raw pointer (RAW POINTERS) is allowed as before;
+reading through the result needs <code>unsafe</code>, as reading
+through any raw pointer does. Macros from system headers, such as
+<code>isdigit</code>, are trusted like the header&rsquo;s functions.</p>
+<h3>Not covered yet</h3>
+<ul>
+<li><b>A pointer and a length passed separately.</b>
+<code>memcpy(dst, b-&gt;ptr, n)</code>, <code>fwrite</code>,
+<code>read</code> and other functions that take a pointer and a length
+aren&rsquo;t checked against each other. Make such calls in the slice
+type&rsquo;s own functions, which check the length first (a
+<code>bytes_copy(dst, src)</code> that aborts if <code>dst</code> is too
+short).</li>
+<li><b>The checks in the type&rsquo;s own functions</b> aren&rsquo;t
+verified: a getter that forgets its check, or a constructor that takes
+a pointer and a length from its caller, is trusted.</li>
+<li><b>A copy of the pointer</b> (<code>char *p = b-&gt;ptr;</code>) is
+a plain pointer: dereferencing it reads the first element, whether or
+not there is one.</li>
+<li>A slice struct that is never initialized, or that is written over
+with <code>memcpy</code> or through a union, isn&rsquo;t seen; neither
+is a pointer laundered through an integer.</li>
+</ul>
+
 <h2>UNTRACKED ERRORS</h2>
 <p>When <code>lendle</code> can&rsquo;t tell which owner some code frees,
 moves or overwrites, it doesn&rsquo;t skip the check: it reports an error
@@ -2007,6 +2327,10 @@ lives at least as long as another.</li>
 </ul>
 <h3>Not checked</h3>
 <ul>
+<li><b>Bounds</b>, unless bounds checking is on (BOUNDS). With it on, a
+slice type&rsquo;s own functions are trusted to check their indexes,
+and a pointer and a length passed to a function separately
+(<code>memcpy</code>) aren&rsquo;t checked against each other.</li>
 <li><b>Globals</b> aren&rsquo;t tracked, except that
 <code>static T *own g</code> is moved in and out, and a store into a
 <code>ref(static)</code> or <code>ref(region)</code> global is checked. A
