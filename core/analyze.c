@@ -33,6 +33,11 @@
 
 #include "core.h"
 
+// The core indexes the IR's arrays (nodes[i], vars[v], ...) everywhere, with
+// lengths that come with the IR rather than as slice types: bounds aren't
+// checked in this file (README, "Self-check").
+#pragma lendle no_bounds
+
 // ---------------------------------------------------------------------------
 // Ownership bits, places, loans, values, states
 
@@ -8867,14 +8872,17 @@ lifetimes(r) static void check_raw(struct LT(fa, r) *F) {
 }
 
 // ---------------------------------------------------------------------------
-// Bounds (opt-in: --bounds, #pragma lendle bounds; docs/core.md, "Slice
-// types and bounds"). Lendle can't tell how many elements a pointer
-// points to, so outside a slice type's own functions (slice_impl), which
-// are trusted for it, indexing and pointer arithmetic are errors, except
-// a constant index into an array of a known size. A slice type's pointer
-// and length fields may be set only by its own functions, so its length
-// stays the pointer's. Read off the expressions, so dead code is held to
-// it too, as with raw pointers.
+// Bounds (on unless --no-bounds or #pragma lendle no_bounds; docs/core.md,
+// "Slice types and bounds"). Lendle can't tell how many elements a
+// pointer points to, so outside a slice type's own functions
+// (slice_impl), which are trusted for it, indexing and pointer arithmetic
+// are errors, except an index or offset into an array of a known size
+// that is a constant, or a counting loop's variable (the front end works
+// out its range, LENDLE_F2_LOOP), in range. Subtracting two pointers
+// reads no memory, so it is allowed. A slice type's pointer and length
+// fields may be set only by its own functions, so its length stays the
+// pointer's. Read off the expressions, so dead code is held to it too,
+// as with raw pointers.
 
 // The field lvalue e reads (through casts), or -1.
 lifetimes(r) static int32_t field_read(const struct LT(fa, r) *F, int32_t e) {
@@ -8956,7 +8964,8 @@ lifetimes(r) static int64_t decayed_count(const struct LT(fa, r) *F, int32_t e) 
   return (int64_t)F->tu->types[nodes[arr].type].count;
 }
 
-// p[k] or p + k (node i; k a constant if LENDLE_F2_KONST) with pointer p:
+// p[k] or p + k (node i; k a constant if LENDLE_F2_KONST, a counting
+// loop's variable between ilo and ival if LENDLE_F2_LOOP) with pointer p:
 // allowed into an array of N with 0 <= k < N, and for k == 0 (p[0] is *p).
 // The diagnostic it needs (0: none); report: emit it.
 lifetimes(r) static int bounds_access(struct LT(fa, r) *F, int32_t i, int32_t p, bool index,
@@ -8971,13 +8980,19 @@ lifetimes(r) static int bounds_access(struct LT(fa, r) *F, int32_t i, int32_t p,
     return LENDLE_D_BoundsSlicePtr;
   }
   bool konst = (n->flags2 & LENDLE_F2_KONST) != 0;
+  bool loop = (n->flags2 & LENDLE_F2_LOOP) != 0;
   int64_t count = decayed_count(F, p);
   int kind = 0;
   if (count > 0) {
-    if (!konst)
+    if (konst) {
+      if (n->ival < 0 || n->ival >= count)
+        kind = LENDLE_D_BoundsConst;
+    } else if (loop) {
+      if (n->ilo < 0 || n->ival >= count)
+        kind = LENDLE_D_BoundsLoop;
+    } else {
       kind = index ? LENDLE_D_BoundsArrayVar : LENDLE_D_BoundsArith;
-    else if (n->ival < 0 || n->ival >= count)
-      kind = LENDLE_D_BoundsConst;
+    }
   } else if (!(konst && n->ival == 0 && count < 0)) {
     kind = index ? LENDLE_D_BoundsIndex : LENDLE_D_BoundsArith;
   }
@@ -8994,6 +9009,13 @@ lifetimes(r) static int bounds_access(struct LT(fa, r) *F, int32_t i, int32_t p,
     snprintf(k, sizeof k, "%s %lld", index ? "index" : "offset", (long long)n->ival);
     snprintf(what, sizeof what, "'%s' has %lld element%s", b.s, (long long)count,
              count == 1 ? "" : "s");
+    diag_error(F->D, n->loc, kind, 2, k, what);
+  } else if (kind == LENDLE_D_BoundsLoop) {
+    char k[200];
+    snprintf(k, sizeof k, "%s '%s'", index ? "index into" : "offset from", b.s);
+    snprintf(what, sizeof what, "its loop takes the %s from %lld to %lld, and '%s' has %lld element%s",
+             index ? "index" : "offset", (long long)n->ilo, (long long)n->ival, b.s,
+             (long long)count, count == 1 ? "" : "s");
     diag_error(F->D, n->loc, kind, 2, k, what);
   } else {
     diag_error(F->D, n->loc, kind, 1, b.s, NULL);
@@ -9133,17 +9155,9 @@ lifetimes(r) static void check_bounds(struct LT(fa, r) *F) {
       if (n->op == LENDLE_B_ADDITIVE && !trusted) {
         bool pa = (nodes[n->a].flags & LENDLE_F_PTR) != 0, pb = (nodes[n->b].flags & LENDLE_F_PTR) != 0;
         int32_t p = pa ? n->a : n->b;
-        if ((n->flags & LENDLE_F_PTR) && !reported_arith(F, p))
-          bounds_access(F, (int32_t)i, p, false, true); // p + k, k + p, p - k
-        else if (!(n->flags & LENDLE_F_PTR) && pa && pb) {
-          // p - q: arithmetic on both (raw pointers may)
-          if (reported_arith(F, n->a) || reported_arith(F, n->b))
-            ; // (said already)
-          else if (!raw_source(F, n->a) && !slice_ptr_use(F, n->a, n->loc))
-            bounds_error(F, n->loc, LENDLE_D_BoundsArith, n->a, NULL);
-          else if (!raw_source(F, n->b) && !slice_ptr_use(F, n->b, n->loc))
-            bounds_error(F, n->loc, LENDLE_D_BoundsArith, n->b, NULL);
-        }
+        // p + k, k + p, p - k (p - q, two pointers, reads no memory)
+        if ((n->flags & LENDLE_F_PTR) && !(pa && pb) && !reported_arith(F, p))
+          bounds_access(F, (int32_t)i, p, false, true);
       } else if (n->op == LENDLE_B_ASSIGN || n->op == LENDLE_B_COMPOUND) {
         bool step = n->op == LENDLE_B_COMPOUND && (nodes[n->a].flags & LENDLE_F_PTR);
         if (slice_field_write(F, n->a, n->loc, step))

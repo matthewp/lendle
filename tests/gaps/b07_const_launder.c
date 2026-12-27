@@ -6,6 +6,9 @@
 #include <string.h>
 #include "lendle.h"
 
+// (not a bounds test: its indexing and pointer arithmetic go unchecked)
+#pragma lendle no_bounds
+
 // (a) *q++ = ..., the usual "cut here and step over" idiom
 static void cut(const char *s) {
   char *q = strchr(s, '=');

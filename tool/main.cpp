@@ -63,19 +63,20 @@ struct Factory : tooling::FrontendActionFactory {
 #define SYNOPSIS "usage: lendle [options] file.c... [-- compiler-flags]\n"
 
 static void usage() {
-  llvm::outs() << "lendle: check C for ownership and borrowing errors\n"
+  llvm::outs() << "lendle: check C for ownership, borrowing and bounds errors\n"
                   "\n" SYNOPSIS
                   "       lendle --version\n"
                   "       lendle --help\n"
                   "\n"
                   "Checks each file, and each header it includes that isn't a system\n"
                   "header, parsed as C23 with __LENDLE__ defined (lendle.h's annotations).\n"
+                  "Bounds are checked too, except in files with #pragma lendle no_bounds.\n"
                   "\n"
                   "Options:\n"
                   "  -Dname[=value]  define a macro for the compiler, as after --\n"
                   "  -Idir           add an include directory, as after --\n"
                   "  --              pass the rest of the arguments to the compiler (Clang)\n"
-                  "  --bounds        check bounds in every file (as #pragma lendle bounds does)\n"
+                  "  --no-bounds     don't check bounds: indexing and pointer arithmetic\n"
                   "  --debug         print the dataflow state of each block to stderr\n"
                   "  --profile       print where the time went to stderr\n"
                   "  --dump-ir       print the IR the checker sees, instead of checking\n"
@@ -194,7 +195,9 @@ int main(int argc, char **argv) {
     } else if (!strcmp(argv[i], "--")) {
       afterDashes = true;
     } else if (!strcmp(argv[i], "--bounds")) {
-      opts.bounds = true;
+      // (bounds are checked by default since 0.2: kept for older scripts)
+    } else if (!strcmp(argv[i], "--no-bounds")) {
+      opts.bounds = false;
     } else if (!strcmp(argv[i], "--debug")) {
       opts.debug = true;
     } else if (!strcmp(argv[i], "--dump-ir")) {

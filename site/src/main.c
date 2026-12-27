@@ -6,6 +6,8 @@
 
 #include <string.h>
 
+// The annotations, from the repo: empty here, read by lendle.
+#include "../../include/lendle.h"
 #include "site.h"
 
 static const char text_home[] = {
@@ -39,8 +41,8 @@ static const char text_releases[] = {
 
 #define DESCRIPTION                                                          \
 	"Lendle is a borrow checker for C. It finds use after free, double "  \
-	"frees, leaks and dangling pointers before the program runs, with "    \
-	"annotations that vanish in a normal build."
+	"frees, leaks, dangling pointers and unchecked indexing before the "   \
+	"program runs, with annotations that vanish in a normal build."
 
 // head: the man-page running head, left, middle and right. current: which
 // page this is in the nav ("home", "guide", "man", "play", "releases", or
@@ -115,7 +117,7 @@ static void guide(cg_req *req, cg_res *res) {
 }
 
 static void man(cg_req *req, cg_res *res) {
-	page_start(res, "man", "lendle(1): check C for ownership and borrowing errors",
+	page_start(res, "man", "lendle(1): check C for ownership, borrowing and bounds errors",
 	           "The manual page for lendle, a borrow checker for C: options, "
 	           "annotations, defaults and limits.",
 	           "LENDLE(1)", "General Commands Manual", "LENDLE(1)");
@@ -214,7 +216,8 @@ static void not_found(cg_req *req, cg_res *res) {
 static bool tidy(cg_req *req, cg_res *res) {
 	const char *path = cg_path(req);
 	size_t len = strlen(path);
-	if (len > 1 && path[len - 1] == '/') {
+	unsafe bool slash = len > 1 && path[len - 1] == '/'; // (len is strlen's)
+	if (slash) {
 		cg_redirect(res, 301, cg_sprintf("%.*s", (int)(len - 1), path));
 		return false;
 	}

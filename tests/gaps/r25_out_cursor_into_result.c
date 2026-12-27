@@ -7,6 +7,9 @@
 #include <stdlib.h>
 #include "lendle.h"
 
+// (not a bounds test: its indexing and pointer arithmetic go unchecked)
+#pragma lendle no_bounds
+
 void use(const unsigned char *p);
 
 unsigned char *own ins(unsigned char *own bk, unsigned char *ref(bk) p,

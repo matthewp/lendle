@@ -1,14 +1,13 @@
-// Bounds checking (#pragma lendle bounds): indexing and pointer arithmetic
-// only in a slice type's own functions (slice_impl), constant indexes into
-// arrays of a known size, and a slice type's pointer and length set only
-// by its own functions. README, "Bounds and slice types".
+// Bounds checking (on by default): indexing and pointer arithmetic only
+// in a slice type's own functions (slice_impl), constant indexes into
+// arrays of a known size (counting loops: bounds_loops.c), and a slice
+// type's pointer and length set only by its own functions. Subtracting
+// two pointers is fine. README, "Bounds and slice types".
 #include <ctype.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include "lendle.h"
-
-#pragma lendle bounds
 
 struct ints {
   int *own ptr;
@@ -103,7 +102,7 @@ int pointers(int *p, const int *q, size_t i, struct pt *sp) {
   t += sp->x;
   t += *(p + 1); // expect-error: pointer arithmetic on 'p' needs a slice type
   t += *(1 + p); // expect-error: pointer arithmetic on 'p'
-  t += (int)(p - q); // expect-error: pointer arithmetic on 'p'
+  t += (int)(p - q); // (reads no memory)
   int *r = p - 1; // expect-error: pointer arithmetic on 'p'
   (void)r;
   p++; // expect-error: pointer arithmetic on 'p'

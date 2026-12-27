@@ -11,6 +11,9 @@
 #include <sys/types.h>
 #include "lendle.h"
 
+// (not a bounds test: its indexing and pointer arithmetic go unchecked)
+#pragma lendle no_bounds
+
 // the number of bytes read, or -1
 ok_unless(-1) ssize_t slurp(const char *path, char *own *uninit on_ok out);
 

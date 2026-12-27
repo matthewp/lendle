@@ -49,9 +49,14 @@
 //   Other parameters (__FILE__, __LINE__, a context) are only lent for the
 //   call.
 //
-// Bounds (opt-in: `lendle --bounds`, or `#pragma lendle bounds` in a file):
-// indexing and pointer arithmetic are errors outside a slice type's own
-// functions ([bounds]), except a constant index into a fixed-size array.
+// Bounds (checked by default): indexing and pointer arithmetic are errors
+// outside a slice type's own functions ([bounds]), except an index into a
+// fixed-size array that is a constant, or the variable of a counting loop
+// (for (i = 0; i < N; i++) with constants, i left alone in the body), in
+// range. p - q (two pointers) is fine. Turn it off:
+//   #pragma lendle no_bounds      for the file it is written in
+//   lendle --no-bounds            for every file, except one with
+//                                 #pragma lendle bounds
 //   struct buf { char *ptr; size_t len; } slice(ptr, len);
 //                 a slice type: ptr points to len elements
 //   slice_impl(buf) char buf_get(const struct buf *b, size_t i) { ... }
@@ -60,7 +65,9 @@
 //                 index and offset any pointer (it is trusted for bounds,
 //                 so it checks the index itself), and set the type's
 //                 pointer and length, which are read-only elsewhere
-//                 ([slice-field]). Ownership and borrows are still checked.
+//                 ([slice-field]) so that len, which the getters check
+//                 against, stays true. Ownership and borrows are still
+//                 checked.
 #ifdef __LENDLE__
   #define own        [[clang::annotate_type("lendle.own")]]
   #define ref(...)   [[clang::annotate_type("lendle.ref", #__VA_ARGS__)]]

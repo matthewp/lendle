@@ -404,13 +404,17 @@ a pointer to a raw slot to an owned or borrowed one and back in each
 position, launder a raw pointer through an integer and an `_Atomic`,
 give an owner up with a raw cast, make borrows of places behind a raw
 pointer, check that an unsafe statement still reports what isn't raw
-use, and use `unsafe` inside macros. **Bounds** (`bounds_*`, all under
-`#pragma lendle bounds`) index a plain pointer in each place it can
-live, spell pointer arithmetic every way C can (`p + n`, `n + p`, `p -
-n`, `p++`, `p += n`, `*(p + i)`, `p - q`, `&p[i]`), index arrays of each
-kind (local, global, field, row, column, one element, string literal,
-typedef, a pointer to an array) with a constant in and out of range and with a
-variable, and VLAs and flexible array members; use a slice type's
+use, and use `unsafe` inside macros. **Bounds** (`bounds_*`; bounds are
+checked by default, and the cells whose indexing is only the context
+for another rule carry `#pragma lendle no_bounds`) index a plain
+pointer in each place it can live, spell pointer arithmetic every way C
+can (`p + n`, `n + p`, `p - n`, `p++`, `p += n`, `*(p + i)`, `&p[i]`;
+`p - q` is allowed), index arrays of each kind (local, global, field,
+row, column, one element, string literal, typedef, a pointer to an
+array) with a constant in and out of range and with a variable, loop
+over them with counting loops in each spelling and near misses (`<=`
+one too far, a bigger bound, `i + 1`, `i - 1`, a write to `i`, a
+pointer, a variable bound), and VLAs and flexible array members; use a slice type's
 pointer and set its fields in each spelling outside its functions, and
 the same inside them; and check what `unsafe` before a statement and a
 raw pointer permit.
@@ -418,7 +422,7 @@ raw pointer permit.
 Cells known to be wrong carry a reason (`gap=` on the cell,
 `KNOWN_GAPS`, `fp=`, `KNOWN_FPS`). They become `known-gap` / `known-fp`
 markers, so one that starts working fails the run until its marker is
-flipped. Of 609 cells (77 with a Rust twin), 14 are known gaps today,
+flipped. Of 622 cells (77 with a Rust twin), 14 are known gaps today,
 from two limits the README already lists:
 
 * **globals** (6 cells: use after free/move, double free, overwrite,
@@ -552,12 +556,13 @@ tie names a parameter (`ref(bk)`), not a field path like `node->entry`.
 ## Slice types and bounds
 
 C doesn't say how many elements a pointer points to, so lendle can't
-check an index against it. Rather than guess, bounds checking (opt-in:
-`--bounds`, or `#pragma lendle bounds` for the code written in one file;
-`fn->bounds`) makes indexing and arithmetic something only a few
-functions do, the way raw pointers make dereferencing something only
-unsafe code does. It adds no runtime code: a check is the program's own,
-in a function lendle trusts.
+check an index against it. Rather than guess, bounds checking (on by
+default; off with `--no-bounds`, or `#pragma lendle no_bounds` for the
+code written in one file, unless that file also has `#pragma lendle
+bounds`; `fn->bounds`, `TUBuilder::boundsAt`) makes indexing and
+arithmetic something only a few functions do, the way raw pointers make
+dereferencing something only unsafe code does. It adds no runtime code:
+a check is the program's own, in a function lendle trusts.
 
 * **A slice type** is a struct annotated `slice(ptr, len)`: `ptr` points
   to the elements, `len` counts them (`record.slice_ptr`,
@@ -569,15 +574,37 @@ in a function lendle trusts.
   `fn.impls`) are trusted for indexing and arithmetic in their whole
   body, and may set the fields of the types they name. Nothing checks
   that they compare an index with the length: like an unsafe block, they
-  are the small part a reader has to trust.
+  are the small part a reader has to trust. Only they may set the
+  fields because the getters' checks are only as good as `len`: if any
+  code could store a length, one wrong store would make every getter
+  pass an index past the end.
 * **Everywhere else** (`check_bounds`, a static pass after the local
-  defaults, like `check_raw`): `p[i]`, `p + k`, `p - k`, `p++`, `p += k`
-  and `p - q` are `[bounds]` errors on any pointer that isn't raw.
-  `p[0]` and `p + 0` are `*p` and `p`. Into an array of known size N (a
-  local, global, field, element or string literal, decayed;
-  `decayed_count`) a constant in `[0, N)` is fine (the front end folds
-  it, `LENDLE_F2_KONST`), anything else an error; an array of no known
-  size (a VLA, a flexible array member) takes no index. A slice type's
+  defaults, like `check_raw`): `p[i]`, `p + k`, `p - k`, `p++` and
+  `p += k` are `[bounds]` errors on any pointer that isn't raw. `p - q`
+  (two pointers) reads no memory and is allowed. `p[0]` and `p + 0` are
+  `*p` and `p`. Into an array of known size N (a local, global, field,
+  element or string literal, decayed; `decayed_count`) a constant in
+  `[0, N)` is fine (the front end folds it, `LENDLE_F2_KONST`), and so is
+  a counting loop's variable whose whole range is in `[0, N)` (below);
+  anything else is an error. An array of no known size (a VLA, a
+  flexible array member) takes no index.
+* **Counting loops** are worked out by the front end, which has the
+  `for` statement (`FnLowerer::countingLoop`, a pass over the AST before
+  lowering): `for (i = k; i < n; i++)` with integer constants `k >= 0`
+  and `n` (also `i <= n`, `n > i`, `n >= i`; `++i`, `i += 1`; `int i = k`
+  declared there or `i = k` among comma-separated expressions), `i` a
+  local integer that isn't volatile, `__block` or address-taken anywhere
+  in the function, `n` no bigger than `i`'s type can hold (so `i++`
+  can't wrap), and a body that doesn't write `i`, holds no asm, and has
+  no label or `case` of an enclosing switch (no jump into the body past
+  the test). In the body, an index or offset expression that is `i`,
+  `i + c`, `c + i` or `i - c` (`c` a constant, and no overflow in its
+  type) is between `k + c` and `n - 1 + c`: the node gets
+  `LENDLE_F2_LOOP`, `ilo` and `ival`, and `bounds_access` compares them
+  with N (`[bounds]` "can be out of bounds" when they don't fit). The
+  condition `i < n` holds on entry and after each `i++` because nothing
+  else can change `i` in between; anything that might (a write, an
+  alias, a jump in) makes it no counting loop. A slice type's
   pointer read outside its functions may be passed on but not indexed,
   offset or dereferenced (`slice_ptr_use`), and its fields may not be
   assigned, stepped, have their address taken or get a non-zero
@@ -595,7 +622,7 @@ in a function lendle trusts.
   move rules apply to it as to any borrow (`tests/unit/slices.c`).
 
 The rules are read off the expressions, so dead code is held to them
-too, as with raw pointers. A variable index into an array is an error
-even under `for (i = 0; i < N; i++)`: following the value of `i` is a
-different analysis, and a slice type, or one `unsafe` statement, says
-the same thing explicitly.
+too, as with raw pointers. Counting loops are the only values lendle
+follows: any other variable index into an array (a `while` loop, a
+variable bound, a step of 2) is an error, and a slice type, or one
+`unsafe` statement, says what the program knows explicitly.

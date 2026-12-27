@@ -3,6 +3,9 @@
 #include <stdio.h>
 #include "lendle.h"
 
+// (not a bounds test: its indexing and pointer arithmetic go unchecked)
+#pragma lendle no_bounds
+
 size_t len(const char *ref(_) s) { return strlen(s); }
 void fill(char *mut(_) s, char c) { s[0] = c; }
 lifetimes(a) const char *ref(a) skip(const char *ref(a) s) { return s + 1; }

@@ -4,6 +4,11 @@
 
 #include "core.h"
 
+// The core indexes the IR's arrays (nodes[i], vars[v], ...) everywhere, with
+// lengths that come with the IR rather than as slice types: bounds aren't
+// checked in this file (README, "Self-check").
+#pragma lendle no_bounds
+
 
 static const char *ref(static) const kind_names[] = {
     "other", "var", "member", "unary", "index", "icast", "ecast", "binary", "cond",
@@ -130,6 +135,8 @@ static void print_node(const struct lendle_tu *tu, const struct lendle_fn *fn, l
     printf(" =%lld", (long long)n->ival);
   if (n->flags2 & LENDLE_F2_KONST)
     printf(" konst %lld", (long long)n->ival);
+  if (n->flags2 & LENDLE_F2_LOOP)
+    printf(" loop %lld..%lld", (long long)n->ilo, (long long)n->ival);
   if (n->type >= 0) {
     printf("  : ");
     print_type(tu, n->type);

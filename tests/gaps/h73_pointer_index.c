@@ -49,6 +49,9 @@
 #include <string.h>
 #include "lendle.h"
 
+// (not a bounds test: its indexing and pointer arithmetic go unchecked)
+#pragma lendle no_bounds
+
 struct h {
   char *own s;
 };

@@ -3,6 +3,9 @@
 #include <string.h>
 #include "lendle.h"
 
+// (not a bounds test: its indexing and pointer arithmetic go unchecked)
+#pragma lendle no_bounds
+
 void fill(char *mut(_) s, char c) { s[0] = c; }
 
 // goto-based cleanup: the classic C pattern

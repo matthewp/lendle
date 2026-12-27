@@ -3,6 +3,11 @@
 
 #include "core.h"
 
+// The core indexes the IR's arrays (nodes[i], vars[v], ...) everywhere, with
+// lengths that come with the IR rather than as slice types: bounds aren't
+// checked in this file (README, "Self-check").
+#pragma lendle no_bounds
+
 
 
 bool iset_has(const struct iset *s, int32_t x) {

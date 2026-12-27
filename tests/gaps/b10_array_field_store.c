@@ -10,6 +10,9 @@
 #include <string.h>
 #include "lendle.h"
 
+// (not a bounds test: its indexing and pointer arithmetic go unchecked)
+#pragma lendle no_bounds
+
 struct lifetimes(a) argv_buf {
   const char *ref(a) v[8];
   int n;

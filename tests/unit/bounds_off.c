@@ -1,9 +1,11 @@
-// Bounds checking is opt-in: without --bounds or #pragma lendle bounds,
-// indexing, pointer arithmetic and a slice type's fields are as they
-// always were (bounds.c has the same code with it on).
+// #pragma lendle no_bounds turns bounds checking off for the file it is
+// in: indexing, pointer arithmetic and a slice type's fields are as they
+// were before bounds were checked (bounds.c has the same code checked).
 #include <stddef.h>
 #include <stdlib.h>
 #include "lendle.h"
+
+#pragma lendle no_bounds
 
 struct ints {
   int *own ptr;
@@ -23,5 +25,7 @@ int plain(int *p, const int *q, size_t i, struct ints *s) {
   p += 2;
   t += s->ptr[i] + *s->ptr + ints_get(s, i);
   s->len--;
+  for (int k = 0; k <= 8; k++)
+    t += a[k];
   return t;
 }

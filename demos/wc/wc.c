@@ -11,6 +11,10 @@
 #include <string.h>
 #include "lendle.h"
 
+// (it walks its text with plain pointers and indexes, which bounds checking
+// refuses outside a slice type: this demo is about ownership, so it opts out)
+#pragma lendle no_bounds
+
 // Read all of `in` into a NUL-terminated buffer the caller owns.
 static char *own read_all(FILE *in, size_t *out_len) {
   size_t cap = 64, len = 0;

@@ -11,6 +11,9 @@ char *strcpy(char *restrict dest, const char *src) __attribute__((deprecated("us
 #include <stdlib.h>
 #include <malloc.h>
 #include "lendle.h"
+
+// (not a bounds test: its indexing and pointer arithmetic go unchecked)
+#pragma lendle no_bounds
 char *strcat(char *restrict dest, const char *restrict src) __attribute__((deprecated("use a bounded copy")));
 
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"

@@ -1,8 +1,8 @@
 <h2>NAME</h2>
-<p><code>lendle</code> &mdash; check C for ownership and borrowing errors</p>
+<p><code>lendle</code> &mdash; check C for ownership, borrowing and bounds errors</p>
 
 <h2>SYNOPSIS</h2>
-<p class=synopsis><b>lendle</b> <span>[<b>--bounds</b>]</span> <span>[<b>--debug</b>]</span> <span>[<b>--profile</b>]</span> <span>[<b>--dump-ir</b>]</span> <span>[<b>-D</b><i>name</i>[=<i>value</i>]]</span> <span>[<b>-I</b><i>dir</i>]</span> <span><i>file.c</i>&nbsp;...</span> <span>[<b>--</b>&nbsp;<i>compiler&nbsp;flags</i>]</span></p>
+<p class=synopsis><b>lendle</b> <span>[<b>--no-bounds</b>]</span> <span>[<b>--debug</b>]</span> <span>[<b>--profile</b>]</span> <span>[<b>--dump-ir</b>]</span> <span>[<b>-D</b><i>name</i>[=<i>value</i>]]</span> <span>[<b>-I</b><i>dir</i>]</span> <span><i>file.c</i>&nbsp;...</span> <span>[<b>--</b>&nbsp;<i>compiler&nbsp;flags</i>]</span></p>
 <p class=synopsis><b>lendle</b> <b>--version</b></p>
 <p class=synopsis><b>lendle</b> <b>--help</b></p>
 
@@ -12,6 +12,12 @@ errors: use after free, double free, leaks, pointers that outlive what
 they point to, and memory changed or freed while another pointer still
 uses it. Every pointer is either an <i>owner</i>, which must free its
 memory or hand it on, or a <i>borrow</i> of memory someone else owns.
+Bounds are checked too: indexing and pointer arithmetic are errors
+outside a slice type&rsquo;s own functions, except a constant index, or a
+counting loop&rsquo;s variable, in range of an array of a known size
+(see <code>slice</code> below). <code>#pragma lendle no_bounds</code>
+turns that off for the file it is written in, and <code>#pragma lendle
+bounds</code> keeps it on for its file under <code>--no-bounds</code>.
 Errors are printed in Clang&rsquo;s format, with notes pointing at the
 borrow, move or free involved. Flags after <code>--</code> go to the
 compiler (<code>-Iinclude</code>, <code>-DFOO</code>).</p>
@@ -36,12 +42,13 @@ unless the flags say otherwise.</p>
 <code>-I</code>, <code>-D</code>, <code>-isystem</code>,
 <code>--target</code> and the like. Use the flags the code is built
 with.</dd>
-<dt><code>--bounds</code></dt>
-<dd>Check bounds in every file, as <code>#pragma lendle bounds</code>
-does in the file it is written in: indexing and pointer arithmetic are
-errors outside a slice type&rsquo;s own functions, except a constant
-index into an array of a known size (see <code>slice</code>
-below). Off by default.</dd>
+<dt><code>--no-bounds</code></dt>
+<dd>Don&rsquo;t check bounds (indexing, pointer arithmetic, a slice
+type&rsquo;s fields) in any file, as <code>#pragma lendle no_bounds</code>
+does in the file it is written in; a file with <code>#pragma lendle
+bounds</code> is still checked. Ownership and borrows are checked as
+always. <code>--bounds</code> is accepted and does nothing: bounds are
+checked by default.</dd>
 <dt><code>--debug</code></dt>
 <dd>Print the dataflow state at the start and end of each block of each
 function&rsquo;s control-flow graph, to standard error.</dd>
@@ -133,9 +140,10 @@ function makes calling it open a region; <code>region_release</code>
 closes one and every region opened after it.</dd>
 <dt><code>struct buf { T *ptr; size_t len; } slice(ptr, len);</code></dt>
 <dd>A slice type: <code>ptr</code> points to <code>len</code>
-elements. With bounds checking on, only the type&rsquo;s own functions
-may index, offset or dereference <code>ptr</code>, or set
-<code>ptr</code> and <code>len</code>.</dd>
+elements. Only the type&rsquo;s own functions may index, offset or
+dereference <code>ptr</code>, or set <code>ptr</code> and
+<code>len</code>, so the length its getters check against stays
+true.</dd>
 <dt><code>slice_impl(buf)</code></dt>
 <dd>Before a function: one of slice type <code>buf</code>&rsquo;s own
 functions (a struct tag or a typedef; several may be named). Its body
@@ -232,12 +240,15 @@ borrow of one, or using a pointer to a raw pointer as a pointer to an
 owner or a borrow (or the other way round), outside
 <code>unsafe</code>.</dd>
 <dt>[bounds]</dt>
-<dd>With bounds checking on: indexing or pointer arithmetic outside a
-slice type&rsquo;s own functions, a variable index into an array, or a
-constant one past its end.</dd>
+<dd>Indexing or pointer arithmetic outside a slice type&rsquo;s own
+functions; an index into an array that is neither a constant nor the
+variable of a counting loop (<code>for (i = 0; i &lt; N; i++)</code>,
+with constants, and <code>i</code> left alone in the body); or one of
+those that can be past the array&rsquo;s end. Subtracting two pointers
+is fine.</dd>
 <dt>[slice-field]</dt>
-<dd>With bounds checking on: a slice type&rsquo;s pointer or length set,
-or its address taken, outside the type&rsquo;s own functions.</dd>
+<dd>A slice type&rsquo;s pointer or length set, or its address taken,
+outside the type&rsquo;s own functions.</dd>
 </dl>
 <p>Naming the owner as a plain variable or field is usually the way out;
 otherwise, <code>unsafe</code>. A function the analysis can&rsquo;t
@@ -314,12 +325,10 @@ to keep the promises in their declarations. Ownership is tracked for the
 outermost pointer of each place, so <code>char *own *own</code>
 isn&rsquo;t tracked per element, and the elements of an array are one
 place. Globals aren&rsquo;t tracked. Two named lifetimes are unrelated.
-What a raw pointer points to isn&rsquo;t checked. Bounds are
-checked only with <code>--bounds</code> or <code>#pragma lendle
-bounds</code>, and then a slice type&rsquo;s own functions are trusted
-to check their indexes, and a pointer and a length passed to a function
-separately (<code>memcpy</code>) aren&rsquo;t checked against each
-other.
+What a raw pointer points to isn&rsquo;t checked. A slice
+type&rsquo;s own functions are trusted to check their indexes, and a
+pointer and a length passed to a function separately
+(<code>memcpy</code>) aren&rsquo;t checked against each other.
 Unions, <code>setjmp</code> and threads aren&rsquo;t supported. The
 guide lists the rest.</p>
 <p>Report bugs at <a href="https://github.com/matthewp/lendle/issues">https://github.com/matthewp/lendle/issues</a>.</p>

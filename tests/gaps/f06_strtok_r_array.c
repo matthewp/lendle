@@ -6,6 +6,9 @@
 #include <string.h>
 #include "lendle.h"
 
+// (not a bounds test: its indexing and pointer arithmetic go unchecked)
+#pragma lendle no_bounds
+
 // (words holds borrows of line: Rust's fn split<'a>(line: &'a mut str,
 // words: &mut [&'a str]); unannotated, words[n] = t is an error since c13)
 lifetimes(a) static int split(char *mut(a) line, char *mut(a) words[8]) {

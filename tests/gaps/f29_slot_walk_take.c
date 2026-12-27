@@ -37,6 +37,9 @@
 #include <string.h>
 #include "lendle.h"
 
+// (not a bounds test: its indexing and pointer arithmetic go unchecked)
+#pragma lendle no_bounds
+
 #define NBUCKET 8
 struct ent {
   struct ent *own hnext;

@@ -1,5 +1,5 @@
-// Slice types with bounds checking on: an owned vector and a borrowed
-// view, their own functions (slice_impl), the ways to loop over one, and
+// Slice types (bounds are checked by default): an owned vector and a
+// borrowed view, their own functions (slice_impl), the ways to loop over one, and
 // the borrow rules a pointer or a sub-slice taken from the buffer follows
 // (it can't outlive a push, which may move the buffer, or a free). Also
 // built without lendle: the annotations vanish, the machine code is the
@@ -8,8 +8,6 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include "lendle.h"
-
-#pragma lendle bounds
 
 // A growable vector of ints, owning its buffer.
 struct vec {

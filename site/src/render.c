@@ -5,6 +5,10 @@
 
 #include "site.h"
 
+// It walks text with plain pointers and indexes, which bounds checking
+// refuses outside a slice type, so this file opts out.
+#pragma lendle no_bounds
+
 static bool starts(const char *s, const char *prefix) {
 	return strncmp(s, prefix, strlen(prefix)) == 0;
 }

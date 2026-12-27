@@ -21,6 +21,9 @@
 #include <string.h>
 #include "lendle.h"
 
+// (not a bounds test: its indexing and pointer arithmetic go unchecked)
+#pragma lendle no_bounds
+
 // the next word of *s as a new string, or NULL at the end
 static char *own next_word(const char *ref(static) *s) {
   while (**s == ' ')

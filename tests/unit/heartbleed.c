@@ -1,14 +1,13 @@
-// Heartbleed's shape (a length read from the wire, trusted) with bounds
-// checking on: the pointer version is flagged where it indexes and
-// offsets; with slice types, a length past the record aborts in
-// bytes_sub, and the check that belongs there returns instead. Also built
-// without lendle (same machine code as the annotation-free text).
+// Heartbleed's shape (a length read from the wire, trusted), with bounds
+// checked as they are by default: the pointer version is flagged where
+// it indexes and offsets; with slice types, a length past the record
+// aborts in bytes_sub, and the check that belongs there returns instead.
+// Also built without lendle (same machine code as the annotation-free
+// text).
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include "lendle.h"
-
-#pragma lendle bounds
 
 size_t echo(unsigned char *out, const unsigned char *rec, size_t reclen) {
   (void)reclen;

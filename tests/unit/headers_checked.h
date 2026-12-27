@@ -2,6 +2,9 @@
 #pragma once
 #include <stdlib.h>
 
+// (not a bounds test: its indexing and pointer arithmetic go unchecked)
+#pragma lendle no_bounds
+
 static inline void hdr_upcase(char *s) {
   for (; *s; s++)
     if (*s >= 'a' && *s <= 'z')

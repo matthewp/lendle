@@ -35,10 +35,11 @@ to free it, or hand it to another owner. Every other pointer is a
 owner can&rsquo;t free it, move it or change it behind its back. These
 roles are checked in each function, on every path through it, against the
 declarations of the functions it calls.</p>
-<p>Out-of-bounds indexing is a different kind of bug, and is checked only
-when you turn bounds checking on: then indexing and pointer arithmetic
-are allowed only in the functions of slice types you declare
-(BOUNDS).</p>
+<p>Out-of-bounds indexing is a different kind of bug, and it is checked
+too: indexing and pointer arithmetic are allowed where the index is
+plainly in range (a constant, or a simple counting loop over an array of
+known size) and in the functions of slice types you declare, which check
+it themselves (BOUNDS).</p>
 <p>Plain C already says most of this. What <code>malloc</code> returns is
 an owner; a <code>const char *</code> parameter is a borrow that only
 reads. You add an annotation only where the code can&rsquo;t say it, such
@@ -228,7 +229,9 @@ check:
 <ul>
 <li>Every file named, and every header it includes that isn&rsquo;t a
 system header. Checking is on by default; code opts out with
-<a href="#unsafe"><code>unsafe</code></a>.</li>
+<a href="#unsafe"><code>unsafe</code></a>. Bounds are checked too
+(BOUNDS); <code>--no-bounds</code>, or <code>#pragma lendle
+no_bounds</code> in a file, turns just that off.</li>
 <li>System headers (the <code>&lt;...&gt;</code> headers in the system
 directories, <code>-isystem</code> paths, and headers with <code>#pragma
 clang system_header</code>) are trusted, not checked. The C library needs
@@ -502,61 +505,62 @@ get the same memory both exclusively and in any other way. Passing one
 buffer as both destination and source is refused:</p>
 <figure><figcaption>overlap.c</figcaption>
 <pre>
-#include <stddef.h>
+#include <string.h>
 
-void copy_upper(char *dst, const char *src, size_t n)
+/* Appends src to the string in dst, which has room for it. */
+void append(char *dst, const char *src)
 {
-  for (size_t i = 0; i < n; i++)
-    dst[i] = (src[i] >= 'a' && src[i] <= 'z') ? src[i] - 32 : src[i];
+  strcat(dst, src);
 }
 
-void shout(char *msg, size_t n)
+void say_twice(char *msg)
 {
-  copy_upper(msg, msg, n);
+  append(msg, msg);
 }
 </pre></figure>
 <pre class=terminal>
 $ lendle overlap.c
-overlap.c:11:19: error: cannot borrow '*msg' as mutable because another argument of the same call borrows it
-   11 |   copy_upper(msg, msg, n);
-      |                   ^
-overlap.c:11:14: note: borrow of '*msg' created here
-   11 |   copy_upper(msg, msg, n);
-      |              ^
+overlap.c:11:15: error: cannot borrow '*msg' as mutable because another argument of the same call borrows it
+   11 |   append(msg, msg);
+      |               ^
+overlap.c:11:10: note: borrow of '*msg' created here
+   11 |   append(msg, msg);
+      |          ^
 1 error generated.
 Error while processing overlap.c.
 </pre>
-<p>The same goes for the C library: <code>memcpy</code>&rsquo;s arguments
-may not overlap, <code>memmove</code>&rsquo;s may.</p>
+<p>That is a real bug: <code>strcat</code> would read the string it is
+appending to while it writes it. The same goes for the rest of the C
+library: <code>memcpy</code>&rsquo;s arguments may not overlap,
+<code>memmove</code>&rsquo;s may.</p>
 
 <h3>Pointers to locals</h3>
 <p>A pointer to a local variable borrows it, and the borrow can&rsquo;t
 outlive the variable: not past the end of its block, and not out of the
 function. Clang already warns about a plain <code>return buf</code>,
-but <code>lendle</code> follows the pointer through other variables
-too:</p>
+but <code>lendle</code> follows the pointer through calls and other
+variables too:</p>
 <figure><figcaption>dangling.c</figcaption>
 <pre>
 #include <string.h>
 
-const char *skip_spaces(const char *s)
+/* The first comma in s, or NULL. */
+const char *first_comma(const char *s)
 {
   char copy[64];
   strncpy(copy, s, sizeof copy - 1);
   copy[sizeof copy - 1] = '\0';
-  const char *p = copy;
-  while (*p == ' ')
-    p++;
+  const char *p = strchr(copy, ',');
   return p;
 }
 </pre></figure>
 <pre class=terminal>
 $ lendle dangling.c
-dangling.c:11:3: error: returning a reference to local variable 'copy'
-   11 |   return p;
+dangling.c:10:3: error: returning a reference to local variable 'copy'
+   10 |   return p;
       |   ^
-dangling.c:5:8: note: 'copy' declared here
-    5 |   char copy[64];
+dangling.c:6:8: note: 'copy' declared here
+    6 |   char copy[64];
       |        ^
 1 error generated.
 Error while processing dangling.c.
@@ -680,38 +684,37 @@ returns. The body is held to that:</p>
 #include <string.h>
 #include "lendle.h"
 
-lifetimes(h)
-const char *ref(h) find(const char *ref(h) hay, const char *needle)
+/* name, or fallback if name is empty */
+lifetimes(n)
+const char *ref(n) or_default(const char *ref(n) name, const char *fallback)
 {
-  size_t n = strlen(needle);
-  for (; *hay; hay++)
-    if (strncmp(hay, needle, n) == 0)
-      return hay;
-  return needle;
+  if (*name)
+    return name;
+  return fallback;
 }
 
-void show(const char *text)
+void greet(const char *name)
 {
-  char *pat = strdup("lo");
-  if (!pat)
+  char *anon = strdup("anonymous");
+  if (!anon)
     return;
-  const char *at = find(text, pat);
-  free(pat);
-  puts(at);
+  const char *who = or_default(name, anon);
+  free(anon);
+  puts(who);
 }
 </pre></figure>
 <pre class=terminal>
 $ lendle find.c -- -Iinclude
-find.c:13:3: error: returned borrow has lifetime '_' but the signature promises 'h'
-   13 |   return needle;
+find.c:12:3: error: returned borrow has lifetime '_' but the signature promises 'n'
+   12 |   return fallback;
       |   ^
 1 error generated.
 Error while processing find.c.
 </pre>
-<p><code>show</code> frees <code>pat</code> before using
-<code>at</code>, and that is fine: <code>find</code> promised its result
-points into <code>hay</code> only. The broken promise is in
-<code>find</code>&rsquo;s last line. (<code>_</code> is the lifetime of a
+<p><code>greet</code> frees <code>anon</code> before using
+<code>who</code>, and that is fine: <code>or_default</code> promised its
+result points into <code>name</code> only. The broken promise is in
+<code>or_default</code>&rsquo;s last line. (<code>_</code> is the lifetime of a
 parameter with no name: valid for the call only.)</p>
 <h3>Forever: ref(static)</h3>
 <p>A function with no pointer parameters that returns string literals or
@@ -764,8 +767,6 @@ struct lifetimes(t) word {
 
 struct word first_word(const char *s)
 {
-  while (*s == ' ')
-    s++;
   struct word w = { s, strcspn(s, " ") };
   return w;
 }
@@ -782,14 +783,14 @@ void print_first(const char *msg)
 </pre></figure>
 <pre class=terminal>
 $ lendle word.c -- -Iinclude
-word.c:26:3: error: cannot free 'text' because it is borrowed
-   26 |   free(text);
+word.c:24:3: error: cannot free 'text' because it is borrowed
+   24 |   free(text);
       |   ^
-word.c:25:30: note: borrow of '*text' created here
-   25 |   struct word w = first_word(text);
+word.c:23:30: note: borrow of '*text' created here
+   23 |   struct word w = first_word(text);
       |                              ^
-word.c:27:25: note: borrow later used here
-   27 |   printf("%.*s\n", (int)w.len, w.start);
+word.c:25:25: note: borrow later used here
+   25 |   printf("%.*s\n", (int)w.len, w.start);
       |                         ^
 1 error generated.
 Error while processing word.c.
@@ -837,9 +838,9 @@ char *own insert(char *own buf, size_t len, char *ref(buf) at, char c,
   char *n = realloc(buf, len + 2);
   if (!n)
     abort();
-  memmove(n + off + 1, n + off, len + 1 - off);
-  n[off] = c;
-  *next = n + off;
+  unsafe memmove(n + off + 1, n + off, len + 1 - off);
+  unsafe n[off] = c;
+  unsafe *next = n + off;
   return n;
 }
 
@@ -848,7 +849,7 @@ void spell(void)
   char *buf = strdup("ac");
   if (!buf)
     return;
-  char *p = buf + 1;
+  unsafe char *p = buf + 1;
   const char *start = buf;
   buf = insert(buf, 2, p, 'b', &p);
   printf("%c %s\n", *p, start);
@@ -869,7 +870,9 @@ cursor.c:29:25: note: borrow later used here
 1 error generated.
 Error while processing cursor.c.
 </pre>
-<p><code>p</code> is fine: it goes in with the buffer and comes back
+<p>(The <code>unsafe</code> statements vouch for the offsets into the
+buffer, which bounds checking can&rsquo;t follow: see BOUNDS.)
+<code>p</code> is fine: it goes in with the buffer and comes back
 pointing into the new one. <code>start</code> is a second pointer into
 the old buffer, read after <code>insert</code> may have freed it. A
 cursor is also stale once its buffer is freed, or given to another call
@@ -891,8 +894,8 @@ char *own twice(char *own buf, size_t len, char *ref(buf, return) *at)
   char *n = realloc(buf, len + 2);
   if (!n)
     abort();
-  memmove(n + off + 1, n + off, len + 1 - off);
-  *at = n + off + 1;
+  unsafe memmove(n + off + 1, n + off, len + 1 - off);
+  unsafe *at = n + off + 1;
   return n;
 }
 </pre></figure>
@@ -904,9 +907,9 @@ grow.c:10:21: error: cannot move out of 'buf' because it is borrowed
 grow.c:7:68: note: borrow of 'buf[]' created here
     7 | char *own twice(char *own buf, size_t len, char *ref(buf, return) *at)
       |                                                                    ^
-grow.c:14:4: note: borrow later used here
-   14 |   *at = n + off + 1;
-      |    ^
+grow.c:14:11: note: borrow later used here
+   14 |   unsafe *at = n + off + 1;
+      |           ^
 1 error generated.
 Error while processing grow.c.
 </pre>
@@ -927,12 +930,12 @@ char *own twice(char *own buf, size_t len, char *ref(buf, return) *at)
   char *n = realloc(buf, len + 2);
   if (!n)
     abort();
-  memmove(n + off + 1, n + off, len + 1 - off);
-  *at = n + off + 1;
+  unsafe memmove(n + off + 1, n + off, len + 1 - off);
+  unsafe *at = n + off + 1;
   return n;
 }
 </pre></figure>
-<pre class=terminal>
+<pre class="terminal pass">
 $ lendle grow_ok.c -- -Iinclude
 </pre>
 <p>At each return, a <code>ref(return)</code> cursor must be NULL or
@@ -1145,13 +1148,14 @@ whatever was passed under lifetime <code>a</code>.</dd>
 #include <string.h>
 #include "lendle.h"
 
-/* Returns the length of the first field of s and points *rest past it. */
+/* Returns the length of the first field of s and points *rest at what
+   ends it: a comma, or the end of s. */
 lifetimes(a)
 size_t field(const char *ref(a) s, const char *ref(a) *rest)
 {
-  size_t n = strcspn(s, ",");
-  *rest = s[n] ? s + n + 1 : s + n;
-  return n;
+  const char *comma = strchr(s, ',');
+  *rest = comma ? comma : strchr(s, '\0');
+  return (size_t)(*rest - s);
 }
 
 void second_field(const char *line)
@@ -1167,14 +1171,14 @@ void second_field(const char *line)
 </pre></figure>
 <pre class=terminal>
 $ lendle split.c -- -Iinclude
-split.c:22:3: error: cannot free 'copy' because it is borrowed
-   22 |   free(copy);
+split.c:23:3: error: cannot free 'copy' because it is borrowed
+   23 |   free(copy);
       |   ^
-split.c:21:9: note: borrow of '*copy' created here
-   21 |   field(copy, &rest);
+split.c:22:9: note: borrow of '*copy' created here
+   22 |   field(copy, &rest);
       |         ^
-split.c:23:8: note: borrow later used here
-   23 |   puts(rest);
+split.c:24:8: note: borrow later used here
+   24 |   puts(rest);
       |        ^
 1 error generated.
 Error while processing split.c.
@@ -1257,17 +1261,19 @@ ok_if(0) int read_name(FILE *f, char *own *uninit on_ok out)
   char line[64];
   if (!fgets(line, sizeof line, f))
     return -1;
-  line[strcspn(line, "\n")] = '\0';
+  char *nl = strchr(line, '\n');
+  if (nl)
+    *nl = '\0';
   *out = strdup(line);
   return *out ? 0 : -1;
 }
 </pre></figure>
 <pre class=terminal>
 $ lendle read_name.c -- -Iinclude
-read_name.c:14:3: error: '*out' holds an owned pointer on a return that fails, but the caller doesn't take it then: free it or set it to NULL
-   14 |   return *out ? 0 : -1;
+read_name.c:16:3: error: '*out' holds an owned pointer on a return that fails, but the caller doesn't take it then: free it or set it to NULL
+   16 |   return *out ? 0 : -1;
       |   ^
-read_name.c:14:3: note: this return may succeed or fail: return a constant, or test the status first
+read_name.c:16:3: note: this return may succeed or fail: return a constant, or test the status first
 1 error generated.
 Error while processing read_name.c.
 </pre>
@@ -1432,7 +1438,7 @@ frees, borrows) still counts afterwards.</dd>
 <dt><code>unsafe</code> <var>statement</var><code>;</code></dt>
 <dd>One statement, in a block or as the body of an <code>if</code>,
 <code>else</code> or loop. It may use raw pointers (RAW POINTERS), index
-and do pointer arithmetic with bounds checking on (BOUNDS), and do
+and do pointer arithmetic (BOUNDS), and do
 what lendle reports it can&rsquo;t follow (UNTRACKED ERRORS), and
 nothing more: any other error in it, such as a leak, a use after free or
 a conflicting borrow, is still reported. A variable it declares stays in
@@ -1802,25 +1808,17 @@ follows them short.</p>
 whatever lies there, and nothing in C stops it: out-of-bounds reads and
 writes are the most common memory bugs in C. <code>lendle</code>
 can&rsquo;t add a check at run time (your build is unchanged), and it
-doesn&rsquo;t try to prove that an index is in range. With bounds
-checking on, it does something simpler: <b>indexing and pointer
-arithmetic are allowed only in a few functions you write for a slice
-type</b>, which check the index themselves. Everything else goes
-through them.</p>
-<h3>Turning it on</h3>
-<p>Bounds checking is off unless you ask for it:
-<code>#pragma lendle bounds</code> turns it on for the file (or header)
-it is written in, and <code>lendle --bounds</code> for every file. A
-file at a time is a good way to start. Other compilers ignore the
-pragma.</p>
-<p>With it on, a length read from the input and trusted is
-flagged where the pointer is indexed and offset:</p>
+doesn&rsquo;t try to prove that every index is in range. It does
+something simpler, and checks it everywhere by default: <b>indexing and
+pointer arithmetic are allowed only where the index is plainly in range,
+and in a few functions you write for a slice type</b>, which check the
+index themselves. Everything else goes through them.</p>
+<p>A length read from the input and trusted is flagged where the pointer
+is indexed and offset:</p>
 <figure><figcaption>echo.c</figcaption>
 <pre>
 #include <stddef.h>
 #include <string.h>
-
-#pragma lendle bounds
 
 /* Copies a record's payload: two bytes of length, then the bytes. */
 size_t echo(unsigned char *out, const unsigned char *rec, size_t reclen)
@@ -1832,31 +1830,49 @@ size_t echo(unsigned char *out, const unsigned char *rec, size_t reclen)
 </pre></figure>
 <pre class=terminal>
 $ lendle echo.c
-echo.c:9:38: error: indexing 'rec' needs a slice type: lendle can't tell how many elements it points to; index through a slice type's functions (slice_impl), or write 'unsafe' before the statement [bounds]
-    9 |   size_t n = ((size_t)rec[0] << 8) | rec[1];
+echo.c:7:38: error: indexing 'rec' needs a slice type: lendle can't tell how many elements it points to; index through a slice type's functions (slice_impl), or write 'unsafe' before the statement [bounds]
+    7 |   size_t n = ((size_t)rec[0] << 8) | rec[1];
       |                                      ^
-echo.c:10:15: error: pointer arithmetic on 'rec' needs a slice type: lendle can't tell how many elements it points to; go through a slice type's functions (slice_impl), or write 'unsafe' before the statement [bounds]
-   10 |   memcpy(out, rec + 2, n);
+echo.c:8:15: error: pointer arithmetic on 'rec' needs a slice type: lendle can't tell how many elements it points to; go through a slice type's functions (slice_impl), or write 'unsafe' before the statement [bounds]
+    8 |   memcpy(out, rec + 2, n);
       |               ^
 2 errors generated.
 Error while processing echo.c.
 </pre>
-<p>These are errors outside a slice type&rsquo;s own functions:</p>
+<h3>What is refused</h3>
+<p>Outside a slice type&rsquo;s own functions, these are errors
+(<code>[bounds]</code>):</p>
 <ul>
 <li>indexing a pointer (<code>p[i]</code>; <code>p[0]</code> is
 <code>*p</code> and is fine);</li>
 <li>pointer arithmetic: <code>p + n</code>, <code>p - n</code>,
-<code>p - q</code>, <code>p++</code>, <code>p += n</code>;</li>
-<li>an index into an array that isn&rsquo;t a constant. A constant index
-into an array of a known size (<code>T a[N]</code>, a local, a global or
-a struct member) is checked against <code>N</code>; an array of no known
-size (a variable-length array, a flexible array member) is like a
-pointer.</li>
+<code>p++</code>, <code>p += n</code>. Subtracting two pointers,
+<code>p - q</code>, reads no memory and is fine;</li>
+<li>an index into an array that is neither a constant nor a counting
+loop&rsquo;s variable (below). An array of a known size
+(<code>T a[N]</code>: a local, a global or a struct member) takes a
+constant index below <code>N</code>; an array of no known size (a
+variable-length array, a flexible array member) is like a pointer.</li>
 </ul>
+<p>A <b>counting loop</b> is the plain one:</p>
+<pre>
+for (i = 0; i < N; i++)
+</pre>
+<p>where the start (here <code>0</code>) and <code>N</code> are
+constants, the start isn&rsquo;t negative, and <code>i</code> is a local
+integer variable the loop body leaves alone: it doesn&rsquo;t assign it,
+step it or take its address, and has no label or <code>case</code> that a
+jump could enter by. <code>i &lt;= N - 1</code>, <code>N &gt; i</code>,
+<code>++i</code>, <code>i += 1</code> and a declaration
+(<code>for (size_t i = 0; ...)</code>) are all fine, and so is a constant
+<code>N</code> written as <code>sizeof a / sizeof a[0]</code> or an
+<code>ARRAY_SIZE</code> macro. In the body, an index or offset that is
+<code>i</code>, or <code>i</code> plus or minus a constant, is checked
+against the array&rsquo;s size like a constant one, at both ends of the
+loop. Any other loop is no counting loop, and its index is an error as
+any variable index is:</p>
 <figure><figcaption>days.c</figcaption>
 <pre>
-#pragma lendle bounds
-
 int week_total(const int *p)
 {
   int days[7] = {0};
@@ -1865,23 +1881,26 @@ int week_total(const int *p)
     days[i] = p[i];
     total += days[i];
   }
+  for (int i = 0; i <= 7; i++)
+    total -= days[i];
   return total;
 }
 </pre></figure>
 <pre class=terminal>
 $ lendle days.c
-days.c:8:15: error: indexing 'p' needs a slice type: lendle can't tell how many elements it points to; index through a slice type's functions (slice_impl), or write 'unsafe' before the statement [bounds]
-    8 |     days[i] = p[i];
-      |               ^
-days.c:8:5: error: index into 'days' (7 elements) isn't a constant, so lendle can't check it: go through a slice type's functions (slice_impl), or write 'unsafe' before the statement [bounds]
-    8 |     days[i] = p[i];
-      |     ^
-days.c:9:14: error: index into 'days' (7 elements) isn't a constant, so lendle can't check it: go through a slice type's functions (slice_impl), or write 'unsafe' before the statement [bounds]
-    9 |     total += days[i];
+days.c:10:14: error: index into 'days' can be out of bounds: its loop takes the index from 0 to 7, and 'days' has 7 elements [bounds]
+   10 |     total -= days[i];
       |              ^
-3 errors generated.
+days.c:6:15: error: indexing 'p' needs a slice type: lendle can't tell how many elements it points to; index through a slice type's functions (slice_impl), or write 'unsafe' before the statement [bounds]
+    6 |     days[i] = p[i];
+      |               ^
+2 errors generated.
 Error while processing days.c.
 </pre>
+<p><code>days[i]</code> in the first loop is in range: <code>i</code> runs
+from 0 to 6 and <code>days</code> has 7 elements. <code>p[i]</code>
+isn&rsquo;t: nothing says how many ints <code>p</code> points to. The
+second loop goes one too far.</p>
 <h3>Slice types</h3>
 <p>A slice type is a struct holding a pointer and the number of elements
 it points to. <code>slice(ptr, len)</code> after the struct names the
@@ -1927,14 +1946,19 @@ them few and short: they are the code to review.</p>
 <p>Everywhere else, <code>ptr</code> is only to be passed around:
 indexing it, offsetting it or dereferencing it needs one of the
 type&rsquo;s functions. <code>ptr</code> and <code>len</code> may be
-read, but only the type&rsquo;s own functions may set them, so the
-length stays the pointer&rsquo;s (an empty <code>{0}</code> or
-<code>{NULL, 0}</code> initializer is fine):</p>
+read, but only the type&rsquo;s own functions may set them (an empty
+<code>{0}</code> or <code>{NULL, 0}</code> initializer is fine; so is
+taking the whole struct apart with <code>free(b-&gt;ptr)</code>). That
+is what makes <code>len</code> worth trusting: every getter compares an
+index with <code>len</code>, and that comparison is only as good as
+<code>len</code> itself. If any code could write <code>b-&gt;len =
+n</code>, one wrong <code>n</code> anywhere in the program would make
+every check in the getters pass for an index past the end. With only the
+type&rsquo;s own functions setting it, the pointer and the length change
+together, in code you can review in one place:</p>
 <figure><figcaption>checksum.c</figcaption>
 <pre>
 #include "bytes.h"
-
-#pragma lendle bounds
 
 unsigned char checksum(const struct bytes *b)
 {
@@ -1956,11 +1980,11 @@ void forget_tail(struct bytes *b, size_t n)
 </pre></figure>
 <pre class=terminal>
 $ lendle checksum.c -- -Iinclude
-checksum.c:15:10: error: 'b->ptr' is the pointer of slice type 'struct bytes': only the type's own functions (slice_impl) may index, offset or dereference it; call one of them, or write 'unsafe' before the statement [bounds]
-   15 |   return b->ptr[0];
+checksum.c:13:10: error: 'b->ptr' is the pointer of slice type 'struct bytes': only the type's own functions (slice_impl) may index, offset or dereference it; call one of them, or write 'unsafe' before the statement [bounds]
+   13 |   return b->ptr[0];
       |          ^
-checksum.c:20:3: error: 'b->len' is the length of slice type 'struct bytes': only the type's own functions (slice_impl) may set it or take its address, so that the pointer and the length stay in step; call one of them, or write 'unsafe' before the statement [slice-field]
-   20 |   b->len = n;
+checksum.c:18:3: error: 'b->len' is the length of slice type 'struct bytes': only the type's own functions (slice_impl) may set it or take its address, so that the pointer and the length stay in step; call one of them, or write 'unsafe' before the statement [slice-field]
+   18 |   b->len = n;
       |   ^
 2 errors generated.
 Error while processing checksum.c.
@@ -1982,8 +2006,6 @@ anywhere:</p>
 <figure><figcaption>count.c</figcaption>
 <pre>
 #include "bytes.h"
-
-#pragma lendle bounds
 
 size_t count_zeros(const struct bytes *b)
 {
@@ -2011,8 +2033,6 @@ move the buffer, can&rsquo;t happen while the view is in use:</p>
 <pre>
 #include <stdlib.h>
 #include "lendle.h"
-
-#pragma lendle bounds
 
 struct vec {
   int *own ptr;
@@ -2046,14 +2066,14 @@ size_t grow_and_measure(struct vec *v)
 </pre></figure>
 <pre class=terminal>
 $ lendle view.c -- -Iinclude
-view.c:32:12: error: cannot borrow '*v' as mutable because it is also borrowed as shared
-   32 |   vec_push(v, 0);
+view.c:30:12: error: cannot borrow '*v' as mutable because it is also borrowed as shared
+   30 |   vec_push(v, 0);
       |            ^
-view.c:31:31: note: borrow of '*v' created here
-   31 |   struct view head = vec_view(v, 0, 1);
+view.c:29:31: note: borrow of '*v' created here
+   29 |   struct view head = vec_view(v, 0, 1);
       |                               ^
-view.c:33:10: note: borrow later used here
-   33 |   return head.len;
+view.c:31:10: note: borrow later used here
+   31 |   return head.len;
       |          ^
 1 error generated.
 Error while processing view.c.
@@ -2069,8 +2089,6 @@ That is the way through for code with no slice type, such as
 #include <stdio.h>
 #include "lendle.h"
 
-#pragma lendle bounds
-
 int main(int argc, char **argv)
 {
   if (argc != 2) {
@@ -2085,10 +2103,48 @@ int main(int argc, char **argv)
 <pre class="terminal pass">
 $ lendle args.c -- -Iinclude
 </pre>
-<p>Arithmetic on a raw pointer (RAW POINTERS) is allowed as before;
+<p>Arithmetic on a raw pointer (RAW POINTERS) is allowed;
 reading through the result needs <code>unsafe</code>, as reading
 through any raw pointer does. Macros from system headers, such as
 <code>isdigit</code>, are trusted like the header&rsquo;s functions.</p>
+<h3>Turning it off</h3>
+<dl class=terms>
+<dt><code>#pragma lendle no_bounds</code></dt>
+<dd>Bounds aren&rsquo;t checked in the file (or header) it is written
+in. Everything else still is. Other compilers ignore the pragma.</dd>
+<dt><code>lendle --no-bounds</code></dt>
+<dd>Bounds aren&rsquo;t checked in any file, except one with
+<code>#pragma lendle bounds</code>.</dd>
+<dt><code>#pragma lendle bounds</code></dt>
+<dd>Bounds are checked in the file even under <code>--no-bounds</code>
+(and if a file has both pragmas). Useful for marking the files that are
+done while the rest of a project still runs with
+<code>--no-bounds</code>.</dd>
+</dl>
+<p><code>--bounds</code> is accepted and does nothing: bounds are checked
+by default.</p>
+<h3>Upgrading from 0.1</h3>
+<p>Lendle 0.1 didn&rsquo;t check bounds; 0.2 checks them everywhere, so
+code that passed with 0.1 can get <code>[bounds]</code> errors for its
+indexing and pointer arithmetic. Nothing else about checking changed.
+Ways forward, from quickest to best:</p>
+<ol class=steps>
+<li><b>Keep the old behaviour</b> while you look:
+<code>lendle --no-bounds</code> for the whole run, or <code>#pragma
+lendle no_bounds</code> in the files that aren&rsquo;t ready.</li>
+<li><b>Fix the easy ones.</b> A loop over a fixed-size array passes if it
+is a counting loop. <code>p - q</code> passes. <code>strchr</code>,
+<code>strspn</code> and friends often replace a hand-written walk
+along a string.</li>
+<li><b>Give buffers a slice type</b>: a struct with the pointer and its
+length, marked <code>slice(ptr, len)</code>, and a few small
+<code>slice_impl</code> functions that index, offset and resize it.
+The rest of the code calls those.</li>
+<li><b>Vouch for the rest</b> with <code>unsafe</code> before the
+statement, where the index is right for reasons <code>lendle</code>
+can&rsquo;t see (<code>argv[i]</code> with <code>i &lt; argc</code>).</li>
+</ol>
+<p>Then remove the pragma, file by file.</p>
 <h3>Not covered yet</h3>
 <ul>
 <li><b>A pointer and a length passed separately.</b>
@@ -2189,7 +2245,8 @@ which functions return memory to free, which take ownership) fixes errors
 in every file that includes it.</li>
 <li><b>Trust what you can&rsquo;t do yet.</b> Put <code>#pragma lendle
 unsafe(file)</code> in the files you aren&rsquo;t ready for, and remove it
-one file at a time.</li>
+one file at a time. For bounds alone, <code>#pragma lendle
+no_bounds</code> does the same (BOUNDS).</li>
 <li><b>Work through the errors</b> file by file. Most first errors are a
 few kinds, below.</li>
 </ol>
@@ -2230,10 +2287,11 @@ first.c:4:7: error: cannot infer which parameter the pointer returned by 'join' 
 first.c:16:3: error: 'copy_of' returns owned memory, but its return type has no 'own' (an unannotated pointer result is a borrow of its pointer parameter); write 'own' after the '*'
    16 |   return strdup(s);
       |   ^
-first.c:22:14: error: cannot advance owned pointer 'p': free() needs the pointer the allocation returned; advance a borrow of it instead (char *q = p;)
+first.c:22:14: error: pointer arithmetic on 'p' needs a slice type: lendle can't tell how many elements it points to; go through a slice type's functions (slice_impl), or write 'unsafe' before the statement [bounds]
    22 |   for (; *p; p++)
       |              ^
-3 errors generated.
+first.c:22:14: error: cannot advance owned pointer 'p': free() needs the pointer the allocation returned; advance a borrow of it instead (char *q = p;)
+4 errors generated.
 Error while processing first.c.
 </pre>
 <dl class="terms words">
@@ -2256,6 +2314,12 @@ true anyway.</dd>
 <dt>Out-parameters</dt>
 <dd>A <code>T **</code> that receives an allocation becomes <code>T *own
 *</code>.</dd>
+<dt>Indexing and pointer arithmetic</dt>
+<dd>&ldquo;needs a slice type&rdquo; (<code>[bounds]</code>): a loop over
+a fixed-size array passes as a counting loop, a buffer and its length
+become a slice type, and a pointer walking a string can often be a
+<code>strchr</code> or <code>strspn</code> instead
+(<a href="#bounds">BOUNDS</a>).</dd>
 </dl>
 <p>Here is the parameter case. <code>count_spaces</code> takes
 <code>char *</code>, so the call needs <code>copy</code> exclusively while
@@ -2327,10 +2391,10 @@ lives at least as long as another.</li>
 </ul>
 <h3>Not checked</h3>
 <ul>
-<li><b>Bounds</b>, unless bounds checking is on (BOUNDS). With it on, a
-slice type&rsquo;s own functions are trusted to check their indexes,
-and a pointer and a length passed to a function separately
-(<code>memcpy</code>) aren&rsquo;t checked against each other.</li>
+<li><b>Bounds inside a slice type&rsquo;s own functions</b>, which are
+trusted to check their indexes, and a pointer and a length passed to a
+function separately (<code>memcpy</code>), which aren&rsquo;t checked
+against each other (BOUNDS).</li>
 <li><b>Globals</b> aren&rsquo;t tracked, except that
 <code>static T *own g</code> is moved in and out, and a store into a
 <code>ref(static)</code> or <code>ref(region)</code> global is checked. A

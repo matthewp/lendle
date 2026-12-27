@@ -15,6 +15,10 @@
 #include "../../include/lendle.h"
 #include "site.h"
 
+// It walks text with plain pointers and indexes, which bounds checking
+// refuses outside a slice type, so this file opts out.
+#pragma lendle no_bounds
+
 static bool starts(const char *s, const char *end, const char *prefix) {
 	size_t n = strlen(prefix);
 	return (size_t)(end - s) >= n && memcmp(s, prefix, n) == 0;

@@ -20,6 +20,7 @@ namespace lendle {
 struct PragmaInfo {
   std::set<clang::FileID> unsafeFiles;            // #pragma lendle unsafe(file)
   std::set<clang::FileID> boundsFiles;            // #pragma lendle bounds
+  std::set<clang::FileID> noBoundsFiles;          // #pragma lendle no_bounds
   std::vector<clang::SourceLocation> unsafeLocs;  // the unsafe / unchecked macros
   // for each, where the unsafe macro was written when that is inside
   // another macro's body (`#define SET(n, p) do { unsafe (n)->prev = (p); }
@@ -34,7 +35,7 @@ struct Options {
   bool debug = false;   // dump per-function CFG states to stderr
   bool profile = false; // print where the time went to stderr
   bool dumpIR = false;  // print the IR instead of checking
-  bool bounds = false;  // check bounds in every file (--bounds)
+  bool bounds = true;   // check bounds (false: --no-bounds)
 };
 
 void registerPragmas(clang::Preprocessor &PP, std::shared_ptr<PragmaInfo> PI);

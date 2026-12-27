@@ -7,6 +7,9 @@
 // Elided arguments don't annotate anything now.
 #include "r23_elided_struct_args.h"
 
+// (not a bounds test: its indexing and pointer arithmetic go unchecked)
+#pragma lendle no_bounds
+
 void fill(const char *src, ent *e) {
   e->s = src;
   e->n = 1;

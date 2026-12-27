@@ -1,9 +1,9 @@
 .\" Made from site/src/pages/lendle.1.html by tools/man.py; edit that.
 .TH LENDLE 1 2026-12-27 Lendle "General Commands Manual"
 .SH NAME
-lendle \- check C for ownership and borrowing errors
+lendle \- check C for ownership, borrowing and bounds errors
 .SH SYNOPSIS
-\fBlendle\fR [\fB\-\-bounds\fR] [\fB\-\-debug\fR] [\fB\-\-profile\fR]
+\fBlendle\fR [\fB\-\-no\-bounds\fR] [\fB\-\-debug\fR] [\fB\-\-profile\fR]
 [\fB\-\-dump\-ir\fR] [\fB\-D\fIname\fR[=\fIvalue\fR]] [\fB\-I\fIdir\fR]
 \fIfile.c\fR\ ... [\fB\-\-\fR\ \fIcompiler\ flags\fR]
 .br
@@ -16,6 +16,11 @@ after free, double free, leaks, pointers that outlive what they point to, and
 memory changed or freed while another pointer still uses it.
 Every pointer is either an \fIowner\fR, which must free its memory or hand it
 on, or a \fIborrow\fR of memory someone else owns.
+Bounds are checked too: indexing and pointer arithmetic are errors outside a
+slice type's own functions, except a constant index, or a counting loop's
+variable, in range of an array of a known size (see \fBslice\fR below).
+\fB#pragma lendle no_bounds\fR turns that off for the file it is written in, and
+\fB#pragma lendle bounds\fR keeps it on for its file under \fB\-\-no\-bounds\fR.
 Errors are printed in Clang's format, with notes pointing at the borrow, move or
 free involved.
 Flags after \fB\-\-\fR go to the compiler (\fB\-Iinclude\fR, \fB\-DFOO\fR).
@@ -42,12 +47,12 @@ Pass every argument after it to the compiler, Clang, as it is: \fB\-I\fR,
 \fB\-D\fR, \fB\-isystem\fR, \fB\-\-target\fR and the like.
 Use the flags the code is built with.
 .TP
-\fB\-\-bounds\fR
-Check bounds in every file, as \fB#pragma lendle bounds\fR does in the file it
-is written in: indexing and pointer arithmetic are errors outside a slice type's
-own functions, except a constant index into an array of a known size (see
-\fBslice\fR below).
-Off by default.
+\fB\-\-no\-bounds\fR
+Don't check bounds (indexing, pointer arithmetic, a slice type's fields) in any
+file, as \fB#pragma lendle no_bounds\fR does in the file it is written in; a
+file with \fB#pragma lendle bounds\fR is still checked.
+Ownership and borrows are checked as always.
+\fB\-\-bounds\fR is accepted and does nothing: bounds are checked by default.
 .TP
 \fB\-\-debug\fR
 Print the dataflow state at the start and end of each block of each function's
@@ -151,8 +156,8 @@ Belongs to the innermost open region.
 .TP
 \fBstruct buf { T *ptr; size_t len; } slice(ptr, len);\fR
 A slice type: \fBptr\fR points to \fBlen\fR elements.
-With bounds checking on, only the type's own functions may index, offset or
-dereference \fBptr\fR, or set \fBptr\fR and \fBlen\fR.
+Only the type's own functions may index, offset or dereference \fBptr\fR, or set
+\fBptr\fR and \fBlen\fR, so the length its getters check against stays true.
 .TP
 \fBslice_impl(buf)\fR
 Before a function: one of slice type \fBbuf\fR's own functions (a struct tag or
@@ -254,12 +259,15 @@ using a pointer to a raw pointer as a pointer to an owner or a borrow (or the
 other way round), outside \fBunsafe\fR.
 .TP
 [bounds]
-With bounds checking on: indexing or pointer arithmetic outside a slice type's
-own functions, a variable index into an array, or a constant one past its end.
+Indexing or pointer arithmetic outside a slice type's own functions; an index
+into an array that is neither a constant nor the variable of a counting loop
+(\fBfor (i = 0; i < N; i++)\fR, with constants, and \fBi\fR left alone in the
+body); or one of those that can be past the array's end.
+Subtracting two pointers is fine.
 .TP
 [slice\-field]
-With bounds checking on: a slice type's pointer or length set, or its address
-taken, outside the type's own functions.
+A slice type's pointer or length set, or its address taken, outside the type's
+own functions.
 .PP
 Naming the owner as a plain variable or field is usually the way out; otherwise,
 \fBunsafe\fR.
@@ -342,10 +350,9 @@ Ownership is tracked for the outermost pointer of each place, so \fBchar *own
 Globals aren't tracked.
 Two named lifetimes are unrelated.
 What a raw pointer points to isn't checked.
-Bounds are checked only with \fB\-\-bounds\fR or \fB#pragma lendle bounds\fR,
-and then a slice type's own functions are trusted to check their indexes, and a
-pointer and a length passed to a function separately (\fBmemcpy\fR) aren't
-checked against each other.
+A slice type's own functions are trusted to check their indexes, and a pointer
+and a length passed to a function separately (\fBmemcpy\fR) aren't checked
+against each other.
 Unions, \fBsetjmp\fR and threads aren't supported.
 The guide lists the rest.
 .PP

@@ -12,6 +12,9 @@
 #include <string.h>
 #include "lendle.h"
 
+// (not a bounds test: its indexing and pointer arithmetic go unchecked)
+#pragma lendle no_bounds
+
 ok_if(0) int dup_upper(const char *s, char *own *uninit on_ok out) {
   char *own p = strdup(s);
   if (!p)

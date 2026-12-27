@@ -5,6 +5,9 @@
 #include <string.h>
 #include "lendle.h"
 
+// (not a bounds test: its indexing and pointer arithmetic go unchecked)
+#pragma lendle no_bounds
+
 // const T * parameter: a shared borrow; T * parameter: a mutable one.
 size_t count(const char *s, char c) {
   size_t n = 0;

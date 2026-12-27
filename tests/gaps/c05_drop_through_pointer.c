@@ -11,6 +11,9 @@
 #include <stdlib.h>
 #include "lendle.h"
 
+// (not a bounds test: its indexing and pointer arithmetic go unchecked)
+#pragma lendle no_bounds
+
 struct sb { char *own s; size_t len; };
 void sb_init(struct sb *uninit b) { b->s = NULL; b->len = 0; }
 void sb_add(struct sb *b, char c) { char *own n = realloc(b->s, b->len + 2); if (!n) abort(); b->s = n; b->s[b->len++] = c; }

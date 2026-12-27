@@ -9,6 +9,9 @@
 #include <string.h>
 #include "lendle.h"
 
+// (not a bounds test: its indexing and pointer arithmetic go unchecked)
+#pragma lendle no_bounds
+
 alloc_like void *own dbg_malloc(size_t n, int line, const char *file);
 zalloc_like void *own dbg_calloc(size_t m, size_t n, int line, const char *file);
 realloc_like void *own dbg_realloc(void *p, size_t n, int line, const char *file);

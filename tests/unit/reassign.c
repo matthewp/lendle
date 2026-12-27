@@ -4,6 +4,9 @@
 #include <stddef.h>
 #include "lendle.h"
 
+// (not a bounds test: its indexing and pointer arithmetic go unchecked)
+#pragma lendle no_bounds
+
 char *mut(_) advance(char *mut(_) p);
 struct pool; // an arena: a struct with no region memory in it (README, Regions)
 int *mut(region) get(const struct pool *ref(region) pool);

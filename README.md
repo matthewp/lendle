@@ -10,10 +10,12 @@ non-lexical lifetimes, lifetime parameters on functions and structs, and
 arena *regions*. Checking is on by default for every file. Plain,
 unannotated C gets Rust-like defaults (a `const T *` parameter is a shared
 borrow, a `T *` parameter a mutable one, `malloc`'s result is owned), and
-annotations say the rest. Code opts out with `unsafe`. Bounds checking is
-opt-in (`--bounds` or `#pragma lendle bounds`): indexing and pointer
-arithmetic then go through *slice types*, structs that pair a pointer
-with its length. The annotations are macros from
+annotations say the rest. Code opts out with `unsafe`. Bounds are checked
+too: indexing and pointer arithmetic are allowed where the index is
+plainly in range (a constant, or a counting loop over a fixed-size
+array) and otherwise go through *slice types*, structs that pair a
+pointer with its length (`--no-bounds` or `#pragma lendle no_bounds`
+turns that off). The annotations are macros from
 [`include/lendle.h`](include/lendle.h). In a normal build they expand to
 nothing, so annotated code compiles with any C compiler, to identical
 machine code. Under the checker they turn into clang attributes that
@@ -26,14 +28,14 @@ variants that the checker must flag.
 
 ```
 $ lendle demos/wc/wc.c -- -Iinclude -DBUG_MUTATE_WHILE_BORROWED
-demos/wc/wc.c:120:10: error: cannot borrow '*buf' as mutable because it is also borrowed as shared
-  120 |   upcase(buf);
+demos/wc/wc.c:124:10: error: cannot borrow '*buf' as mutable because it is also borrowed as shared
+  124 |   upcase(buf);
       |          ^
-demos/wc/wc.c:113:32: note: borrow of '*buf' created here
-  113 |   const char *w = longest_word(buf, &wlen);
+demos/wc/wc.c:117:32: note: borrow of '*buf' created here
+  117 |   const char *w = longest_word(buf, &wlen);
       |                                ^
-demos/wc/wc.c:122:59: note: borrow later used here
-  122 |   printf("longest word: %.*s (%zu letters)\n", (int)wlen, w, wlen);
+demos/wc/wc.c:126:59: note: borrow later used here
+  126 |   printf("longest word: %.*s (%zu letters)\n", (int)wlen, w, wlen);
       |                                                           ^
 ```
 
@@ -162,9 +164,11 @@ are both reported when they name different variables (two leaks at one
 `}`).
 `--debug` dumps the dataflow state per CFG block, `--profile` prints where
 the time went, and `--dump-ir` prints the IR the front end hands to the
-checker core (see "How it works") instead of checking. `--bounds` turns
-on bounds checking in every file (see "Bounds and slice types"); `#pragma
-lendle bounds` does it for one file. `-DNAME` and `-IDIR`
+checker core (see "How it works") instead of checking. `--no-bounds`
+turns bounds checking off in every file except those with `#pragma
+lendle bounds` (see "Bounds and slice types"); `#pragma lendle
+no_bounds` turns it off for one file. `--bounds` is accepted and does
+nothing, since bounds are checked by default. `-DNAME` and `-IDIR`
 may also come before `--`. `lendle --help` summarizes the options;
 `lendle --version` prints just the version number (`0.1.5`, or `dev` for a
 build that wasn't given one).
@@ -362,9 +366,9 @@ native Linux build's on every test file (`tools/wasm/difftest.py`).
 | `region_release void arena_release(..., size_t m)` | closes region `m` and all regions opened after it |
 | `struct node *raw prev` | a raw pointer: no ownership and no loan (Rust's `*mut T`). Storing or copying one is always allowed; reading through one, or making an owner or a borrow of one, needs `unsafe` (back links, list tails, iterators) |
 | `unsafe { ... }` | no diagnostics inside this block (its effects are still tracked) |
-| `struct buf { char *ptr; size_t len; } slice(ptr, len);` | a slice type: `ptr` points to `len` elements. With bounds checking on, only the type's own functions may index or offset `ptr`, or set either field (see "Bounds and slice types") |
+| `struct buf { char *ptr; size_t len; } slice(ptr, len);` | a slice type: `ptr` points to `len` elements. Only the type's own functions may index or offset `ptr`, or set either field, so the length its getters check against stays true (see "Bounds and slice types") |
 | `slice_impl(buf) char buf_get(...)` | before a function: it is one of `buf`'s own functions, trusted to index and offset like `unsafe` code, and to set `buf`'s fields. Names one or more slice types |
-| `unsafe stmt;` | permits raw pointer use (`[raw-deref]`), untracked places (`[untracked-*]`) and, with bounds checking on, indexing and pointer arithmetic (`[bounds]`, `[slice-field]`) in one statement; other errors there are still reported. A declaration it makes stays in scope (`unsafe struct node *mut(_) n = r;` turns a raw pointer into a checked borrow) |
+| `unsafe stmt;` | permits raw pointer use (`[raw-deref]`), untracked places (`[untracked-*]`) and indexing and pointer arithmetic (`[bounds]`, `[slice-field]`) in one statement; other errors there are still reported. A declaration it makes stays in scope (`unsafe struct node *mut(_) n = r;` turns a raw pointer into a checked borrow) |
 | `unsafe T f(...) { ... }` | the body of `f` isn't checked; its signature is trusted as written |
 | `#pragma lendle unsafe(file)` | this file isn't checked; its declarations are trusted as written |
 
@@ -484,8 +488,8 @@ machine code with the annotation-free text).
 * `unsafe` before one statement (`unsafe n->prev->next = n->next;`), in
   a block or as the body of an `if`, `else` or loop: it permits what
   `unsafe` is for, using raw pointers (`[raw-deref]`), places lendle
-  can't follow (`[untracked-*]`), indexing and pointer arithmetic when
-  bounds are checked (`[bounds]`, `[slice-field]`), and an unused result. Any other error
+  can't follow (`[untracked-*]`), indexing and pointer arithmetic
+  (`[bounds]`, `[slice-field]`), and an unused result. Any other error
   in the statement (a leak, a double free, a use after move) is still
   reported; to vouch for one, use a block (`unsafe { free(n); }`). A
   declaration stays in scope: `unsafe const struct node *ref(_) t =
@@ -854,24 +858,39 @@ works.
 
 ### Bounds and slice types
 
-Bounds checking is off unless it is asked for: `#pragma lendle bounds`
-turns it on for the code written in that file (a header's pragma covers
-the header only), and `--bounds` for every checked file. Code without it
-is checked exactly as before. With it on, lendle has no way to tell how
-many elements a plain pointer points to, so it doesn't guess:
+Bounds are checked by default, in every checked file. `#pragma lendle
+no_bounds` turns that off for the code written in its file (a header's
+pragma covers the header only), and `--no-bounds` for every file except
+one with `#pragma lendle bounds` (which keeps its file checked; a file
+with both pragmas is checked). `--bounds` is accepted and does nothing,
+since this is the default. Lendle has no way to tell
+how many elements a plain pointer points to, so it doesn't guess:
 
 * **Indexing and pointer arithmetic are errors** (`[bounds]`): `p[i]`,
-  `p + n`, `n + p`, `p - n`, `p++`, `p += n`, `*(p + i)` and `p - q`, on
-  any pointer that isn't raw. `p[0]` and `p + 0` are fine (they are `*p`
-  and `p`). Lendle adds no checks of its own; the way out is a slice type,
-  or `unsafe` before the statement.
+  `p + n`, `n + p`, `p - n`, `p++`, `p += n` and `*(p + i)`, on any
+  pointer that isn't raw. `p[0]` and `p + 0` are fine (they are `*p` and
+  `p`), and so is `p - q`: subtracting two pointers reads no memory.
+  Lendle adds no checks of its own; the way out is a slice type, or
+  `unsafe` before the statement.
 * **Arrays of a known size** take a constant index or offset in range:
   `a[3]` into `int a[8]` is fine, `a[8]` and `a[-1]` are errors ("index 8
-  is out of bounds: 'a' has 8 elements"). A variable index into an array
-  is an error too, since lendle doesn't follow the value of `i`: loops go
-  through a slice type, or a statement marked `unsafe`. A variable-length
-  array or a flexible array member has no size lendle knows, so any index
-  into one is an error. A string literal counts as an array.
+  is out of bounds: 'a' has 8 elements"). A variable-length array or a
+  flexible array member has no size lendle knows, so any index into one
+  is an error. A string literal counts as an array.
+* **Counting loops**: a variable index into an array is an error, except
+  in `for (i = k; i < n; i++)` with integer constants `k >= 0` and `n`
+  (also `i <= n`, `n > i`, `n >= i`, `++i`, `i += 1`, and `n` written as
+  `sizeof a / sizeof a[0]` or an `ARRAY_SIZE` macro), where `i` is a
+  local integer whose address is never taken, `n` fits its type, and the
+  body doesn't write `i` and has no label or `case` a jump could enter
+  by. In that body an index or offset that is `i`, `i + c` or `i - c`
+  (`c` a constant) is checked against the array's size at both ends of
+  the loop: `a[i]` with `i < 8` into `int a[8]` is fine, `i <= 8` is an
+  error ("index into 'a' can be out of bounds: its loop takes the index
+  from 0 to 8, and 'a' has 8 elements"). Any other loop (a variable
+  bound, a step of 2, counting down, a body that changes `i`) is no
+  counting loop, and its index is an error like any variable index
+  (`tests/unit/bounds_loops.c`).
 * **A slice type** pairs a pointer with its length: `struct buf { char
   *ptr; size_t len; } slice(ptr, len);`. The first field named is the
   pointer to the elements, the second an integer, the number of elements
@@ -891,7 +910,10 @@ many elements a plain pointer points to, so it doesn't guess:
   (`[bounds]`: "'b.ptr' is the pointer of slice type 'struct buf'"), and
   so is setting either field, taking its address or initializing it with
   anything but zero (`[slice-field]`): only the type's own functions keep
-  the pointer and the length in step. A slice value may be passed and
+  the pointer and the length in step. That is what makes the length
+  worth trusting: every getter's check compares an index with `len`, so
+  if any code could store a length, one wrong store would make every
+  check pass an index past the end. A slice value may be passed and
   returned whole, under the usual ownership rules.
 * **Borrows** of a slice's buffer follow the usual rules: a pointer or a
   sub-slice a getter hands back borrows the slice (by its signature, as
@@ -948,11 +970,19 @@ blocks, so each is a small, realistic edit of the working program, with the
 expected diagnostic in a comment. `input.txt`, `args.txt` and `expected.txt`
 drive the run test.
 
+Bounds are checked in `rpn` and `strbuild`, whose builder is a slice type
+(`slice(data, len)`, with `slice_impl` functions that grow it, append to
+it and view it from an offset). `wc`, `revlines`, `fields` and `tokenize`
+walk their text with plain pointers and indexes, which bounds checking
+refuses outside a slice type; they are about ownership, so they opt out
+with `#pragma lendle no_bounds`, the way a project would while it moves
+its buffers to slice types.
+
 | Demo | What it does | What it shows | Bug variants |
 |---|---|---|---|
 | `rpn` | RPN calculator on a linked-list stack | owned `next` fields, moving nodes in and out of a borrowed struct, freeing a list | push forgets to link, pop loses the rest of the list, pop reads a freed node, free loop UAF, leak on the error path, use after `stack_free` |
 | `wc` | line/word/byte count + longest word | realloc'd owned buffer, a function returning a borrow into it (NLL: mutate again once the borrow is dead) | stale pointer after realloc, return a local array, mutate/free while the word is borrowed, leak on empty input, double free |
-| `strbuild` | string builder joining argv into a sentence | iterator invalidation: views vs append (which may realloc) | view kept across append, `sb_append(sb, sb_view(sb))`, reserve loses the buffer, `sb_free` leaks the data, use after `sb_finish`, leak |
+| `strbuild` | string builder joining argv into a sentence | iterator invalidation: views vs append (which may realloc); the builder as a slice type | view kept across append, `sb_append(sb, sb_view(sb))`, reserve loses the buffer, `sb_free` leaks the data, use after `sb_finish`, leak |
 | `revlines` | prints lines in reverse (tac) | an owned, realloc'd array of `struct LT(line, _)` whose fields borrow the input buffer | mutate the buffer while the table is used, free it while the table is used, leak |
 | `fields` | `cut -d, -fN \| uniq` | struct lifetime iterator; `split_next` with lifetimes `a` (the line) and `b` (the iterator) | keep a borrowed field across `fgets` (must copy), clobber the line, return the iterator instead of the field, leak |
 | `tokenize` | tokenizer with a per-line arena | regions: `arena_mark`/`arena_release`, allocations in the innermost region, `unsafe` arena internals | keep a token after release, `continue` between mark and release, `break` with the region open, return inside a region, free the arena while tokens are alive |
@@ -976,70 +1006,70 @@ demos/rpn/rpn.c:48:3: error: assigning to 's->head' leaks the owned pointer it h
 demos/rpn/rpn.c:48:3: error: cannot move 'n' while 'n->next' is moved out or uninitialized
 
 $ lendle demos/wc/wc.c -- -Iinclude -DBUG_STALE_AFTER_REALLOC
-demos/wc/wc.c:29:7: error: use of moved value 'buf'
-   29 |       buf[len] = '\0';
+demos/wc/wc.c:33:7: error: use of moved value 'buf'
+   33 |       buf[len] = '\0';
       |       ^
-demos/wc/wc.c:23:30: note: moved here
-   23 |       char *bigger = realloc(buf, cap);
+demos/wc/wc.c:27:30: note: moved here
+   27 |       char *bigger = realloc(buf, cap);
       |                              ^
 
 $ lendle demos/strbuild/strbuild.c -- -Iinclude -DBUG_VIEW_ACROSS_APPEND
-demos/strbuild/strbuild.c:90:15: error: cannot borrow '*sb' as mutable because it is also borrowed as shared
-   90 |     sb_append(sb, argv[i]);
+demos/strbuild/strbuild.c:103:15: error: cannot borrow '*sb' as mutable because it is also borrowed as shared
+  103 |     sb_append(sb, word);
       |               ^
-demos/strbuild/strbuild.c:87:34: note: borrow of '*sb' created here
-   87 |     const char *before = sb_view(sb);
+demos/strbuild/strbuild.c:100:34: note: borrow of '*sb' created here
+  100 |     const char *before = sb_view(sb);
       |                                  ^
-demos/strbuild/strbuild.c:91:31: note: borrow later used here
-   91 |     printf("%2d: %s|%s\n", i, before, sb_view(sb) + had);
+demos/strbuild/strbuild.c:104:31: note: borrow later used here
+  104 |     printf("%2d: %s|%s\n", i, before, sb_view_from(sb, had));
       |                               ^
 
 $ lendle demos/strbuild/strbuild.c -- -Iinclude -DBUG_APPEND_SELF
-demos/strbuild/strbuild.c:99:17: error: cannot borrow '*sb' as mutable because another argument of the same call borrows it
-   99 |   sb_append(sb, sb_view(sb));
+demos/strbuild/strbuild.c:112:17: error: cannot borrow '*sb' as mutable because another argument of the same call borrows it
+  112 |   sb_append(sb, sb_view(sb));
       |                 ^
-demos/strbuild/strbuild.c:99:13: note: borrow of '*sb' created here
+demos/strbuild/strbuild.c:112:13: note: borrow of '*sb' created here
 
 $ lendle demos/revlines/revlines.c -- -Iinclude -DBUG_TABLE_OUTLIVES_TEXT
-demos/revlines/revlines.c:87:3: error: cannot free 'text' because it is borrowed
-   87 |   free(text);
+demos/revlines/revlines.c:91:3: error: cannot free 'text' because it is borrowed
+   91 |   free(text);
       |   ^
-demos/revlines/revlines.c:61:3: note: borrow of '*text' created here
-   61 |   const char *p = text;
+demos/revlines/revlines.c:65:3: note: borrow of '*text' created here
+   65 |   const char *p = text;
       |   ^
-demos/revlines/revlines.c:88:32: note: borrow later used here
-   88 |   printf("first: %.*s\n", (int)lines[0].len, lines[0].start);
+demos/revlines/revlines.c:92:32: note: borrow later used here
+   92 |   printf("first: %.*s\n", (int)lines[0].len, lines[0].start);
       |                                ^
 
 $ lendle demos/fields/fields.c -- -Iinclude -DBUG_KEEP_BORROW
-demos/fields/fields.c:59:16: error: cannot borrow 'line' as mutable because it is also borrowed as shared
-   59 |   while (fgets(line, sizeof line, stdin)) {
+demos/fields/fields.c:63:16: error: cannot borrow 'line' as mutable because it is also borrowed as shared
+   63 |   while (fgets(line, sizeof line, stdin)) {
       |                ^
-demos/fields/fields.c:61:44: note: borrow of 'line' created here
-   61 |     struct LT(splitter, _) it = split_init(line, ',');
+demos/fields/fields.c:65:44: note: borrow of 'line' created here
+   65 |     struct LT(splitter, _) it = split_init(line, ',');
       |                                            ^
-demos/fields/fields.c:75:9: note: borrow later used here
-   75 |     if (prev && prev_len == len && memcmp(prev, field, len) == 0)
+demos/fields/fields.c:79:9: note: borrow later used here
+   79 |     if (prev && prev_len == len && memcmp(prev, field, len) == 0)
       |         ^
-demos/fields/fields.c:60:5: error: cannot assign to 'line[]' because it is borrowed
+demos/fields/fields.c:64:5: error: cannot assign to 'line[]' because it is borrowed
 
 $ lendle demos/tokenize/tokenize.c -- -Iinclude -DBUG_KEEP_TOKEN
-demos/tokenize/tokenize.c:166:5: error: region released while 'first' still points into it
-  166 |     arena_release(a, m);
+demos/tokenize/tokenize.c:170:5: error: region released while 'first' still points into it
+  170 |     arena_release(a, m);
       |     ^
-demos/tokenize/tokenize.c:137:31: note: allocated from the region here
-  137 |     struct LT(tokens, _) ts = tokenize(a, line);
+demos/tokenize/tokenize.c:141:31: note: allocated from the region here
+  141 |     struct LT(tokens, _) ts = tokenize(a, line);
       |                               ^
-demos/tokenize/tokenize.c:169:7: note: borrow later used here
-  169 |   if (first)
+demos/tokenize/tokenize.c:173:7: note: borrow later used here
+  173 |   if (first)
       |       ^
 
 $ lendle demos/tokenize/tokenize.c -- -Iinclude -DBUG_SKIP_COMMENT
-demos/tokenize/tokenize.c:135:7: error: open regions differ between the paths that meet here
-  135 |       continue;
+demos/tokenize/tokenize.c:139:7: error: open regions differ between the paths that meet here
+  139 |       continue;
       |       ^
-demos/tokenize/tokenize.c:132:16: note: this region is open on one path but not the other
-  132 |     size_t m = arena_mark(a);
+demos/tokenize/tokenize.c:136:16: note: this region is open on one path but not the other
+  136 |     size_t m = arena_mark(a);
       |                ^
 ```
 
@@ -1058,8 +1088,10 @@ demos/tokenize/tokenize.c:132:16: note: this region is open on one path but not 
   errors are reported), a trusted one (`headers_system.h`, marked with
   `#pragma clang system_header`) and libc's built-in signatures.
   `bounds*.c`, `slices.c` and `heartbleed.c` cover bounds checking and
-  slice types; a test that needs options writes them in a `//
-  lendle-args: --bounds` line. `unsafe_levels.c`, `headers.c`,
+  slice types (`bounds_loops.c` the counting loops); a test that needs
+  options writes them in a `// lendle-args: --no-bounds` line. Tests of
+  other rules whose indexing is incidental say `#pragma lendle
+  no_bounds`, with a one-line reason. `unsafe_levels.c`, `headers.c`,
   `slices.c` and `heartbleed.c` must also build with gcc and clang
   without lendle and give the same machine code as their annotation-free
   text.
@@ -1074,8 +1106,9 @@ demos/tokenize/tokenize.c:132:16: note: this region is open on one path but not 
 * **Self-check**: every file of the C checker core (`core/`) must pass
   `lendle` (checked by default, headers included) with no diagnostics at
   all; none may opt out with `#pragma lendle unsafe(file)` or an `unsafe`
-  function, and the number of `unsafe { }` blocks may not exceed 2 (see
-  "Self-check" below).
+  function, the number of `unsafe { }` blocks may not exceed 2, and only
+  the four files listed in `tests/run_tests.py` may turn bounds checking
+  off (see "Self-check" below).
 
 * **Gap cases** (`tests/gaps/*.c`): the 141 cases of five reviews against
   Rust's rules, the 13 of the cgull trial, 11 of the curl trial and 7 of
@@ -1088,7 +1121,7 @@ demos/tokenize/tokenize.c:132:16: note: this region is open on one path but not 
   reports it; the test fails once it stops). The runner prints how many of
   each are left. `python3 tests/run_tests.py gaps` runs just these.
 
-* **The matrix** (`tools/matrix.py`, also `make matrix`): 609 generated
+* **The matrix** (`tools/matrix.py`, also `make matrix`): 622 generated
   cells, one per primitive or annotation per context (local, field,
   nested field, heap, parameter, owned parameter, out-parameter, global,
   array element, `c ? &a : &b`; definition vs prototype; each way C tests
@@ -1100,7 +1133,8 @@ demos/tokenize/tokenize.c:132:16: note: this region is open on one path but not 
   position; a raw pointer in each place, spelling and position, and a
   raw slot, an integer or an atomic in each position; indexing and
   pointer arithmetic in each place and spelling, arrays of each kind,
-  and a slice type's fields inside and outside its functions), each
+  counting loops and their near misses, and a slice type's fields
+  inside and outside its functions), each
   a bad function that must report the expected error and an ok function
   that must be clean. 77 have Rust twins, which `make matrix` compiles
   with `rustc` to check the verdict is Rust's. Known wrong cells (14
@@ -1112,10 +1146,10 @@ Every lendle run in the tests is capped at 1500 MB of address space
 (`TEST_MEM_MB`) and 120 seconds, so a runaway analysis fails its test
 instead of taking the machine down.
 
-Current result: **960 passed, 0 failed** (6 demos with 30 bug variants, 60
+Current result: **976 passed, 0 failed** (6 demos with 30 bug variants, 63
 unit-test files, 4 of them also built without lendle, 7 self-check files
 plus the unsafe-block budget, 195 gap cases (198 runs) with 36 known-gap
-and 9 known-fp markers left, and 609 matrix cells with 14 known gaps).
+and 9 known-fp markers left, and 622 matrix cells with 14 known gaps).
 The runner also fails a test whose lendle run runs out of memory, crashes
 or times out.
 
@@ -1230,6 +1264,13 @@ other code, by default, and `make test` runs lendle over each `core/*.c`
 ```sh
 for f in core/*.c; do build/lendle $f -- -Iinclude; done   # silent
 ```
+
+Bounds are checked in `arena.c` and the headers. `analyze.c`, `check.c`,
+`dump.c` and `sets.c` index the IR's arrays (`nodes[i]`, `vars[v]`, ...)
+on nearly every line, with lengths that travel with the IR rather than in
+slice types, so they say `#pragma lendle no_bounds`; the test runner
+fails any other core file that does. Moving the IR's arrays to slice
+types would let them drop it.
 
 It's an honest check, not a formality. Deleting a `free(D->seen)` from
 `check.c`, using a buffer after freeing it, or leaving a pointer field
@@ -2255,6 +2296,26 @@ two-byte-length echo is flagged; the slice version passes and aborts on
 the bad record), `slice_annotations.c`, and 89 matrix cells (`bounds_*`,
 3 with Rust twins). make test 960 passed.
 
+### Bounds by default (0.2)
+
+Bounds are now checked everywhere unless a file says `#pragma lendle
+no_bounds` or the run says `--no-bounds` (`#pragma lendle bounds` keeps a
+file checked under it; `--bounds` is accepted and does nothing). To make
+that livable, two common shapes pass: `p - q`, which reads no memory,
+and the counting loop over a fixed-size array, `for (i = 0; i < N; i++)
+a[i]`. The front end proves the loop (constants at both ends, `i` a
+local that nothing else can change: not written in the body, address
+never taken, no label or `case` to jump in by, no wrap) and hands the
+core the index's range; the core compares it with the array's size, as
+it does a constant. Everything else is still refused. Slice fields stay
+read-only outside their `slice_impl` functions, so the length the
+getters check against stays true. Migrating the existing tests: 21 unit
+files, 47 gap cases and 13 matrix cells test other rules with incidental
+indexing and opt out with the pragma; the bounds tests moved to the new
+default and gained `bounds_loops.c` and the flag and pragma cases; the
+`strbuild` demo became a slice type, and the other text-walking demos
+opt out; four core files opt out (see "Self-check").
+
 ## What is not checked (honest limitations)
 
 * **Intraprocedural only.** Callees are trusted to honour their
@@ -2314,13 +2375,15 @@ the bad record), `slice_annotations.c`, and 89 matrix cells (`bounds_*`,
   *drop p`; it is called explicitly, as in C (there's no implicit drop at
   scope end). Heap-allocated `struct T *own` objects are fully checked,
   which is why the demos use them.
-* **Bounds are opt-in and stop at the slice type.** Without `--bounds`
-  or `#pragma lendle bounds`, indexing isn't looked at. With it, a slice
-  type's own functions are trusted, not checked (a getter that forgets to
-  compare the index with the length isn't caught), and system functions
-  that take a pointer and a length (`memcpy`, `fwrite`, `read`) aren't
-  checked against the slice's length. A variable index into an array is
-  refused rather than followed, even in a loop bounded by its size.
+* **Bounds stop at the slice type.** A slice type's own functions are
+  trusted, not checked (a getter that forgets to compare the index with
+  the length isn't caught), and system functions that take a pointer and
+  a length (`memcpy`, `fwrite`, `read`) aren't checked against the
+  slice's length. A variable index into an array is refused rather than
+  followed, except in a counting loop; `argv[i]` in `main` needs
+  `unsafe` even under `i < argc`. Files with `#pragma lendle no_bounds`
+  (and every file under `--no-bounds`) aren't checked for bounds at
+  all.
 * **Interior mutability** (`Cell`) can't be expressed; the arena in
   `core/arena.c` needs `unsafe` for it.
 * **Globals are not tracked**, except that a store into a global

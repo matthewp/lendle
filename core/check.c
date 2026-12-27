@@ -11,6 +11,11 @@
 
 #include "core.h"
 
+// The core indexes the IR's arrays (nodes[i], vars[v], ...) everywhere, with
+// lengths that come with the IR rather than as slice types: bounds aren't
+// checked in this file (README, "Self-check").
+#pragma lendle no_bounds
+
 // ---------------------------------------------------------------------------
 // --profile
 
@@ -46,9 +51,9 @@ bool diag_unchecked(const struct diags *D, lendle_loc loc) {
 }
 
 // What an unsafe statement allows (d05): following and converting raw
-// pointers, what lendle says it can't follow ([untracked-*]), and, in
-// bounds mode, indexing, pointer arithmetic and setting a slice type's
-// fields ([bounds], [slice-field]: lendle can't tell the extent). Every
+// pointers, what lendle says it can't follow ([untracked-*]), and
+// indexing, pointer arithmetic and setting a slice type's fields
+// ([bounds], [slice-field]: lendle can't tell the extent). Every
 // other diagnostic on the statement (a leak, a use after free, a borrow
 // conflict) is still reported; an unsafe block quiets everything.
 static bool unsafe_permits(int kind) {
@@ -70,6 +75,7 @@ static bool unsafe_permits(int kind) {
   case LENDLE_D_BoundsArrayVar:
   case LENDLE_D_BoundsSlicePtr:
   case LENDLE_D_SliceField:
+  case LENDLE_D_BoundsLoop:
     return true;
   default:
     return false;

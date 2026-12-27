@@ -243,6 +243,10 @@ enum lendle_node_flag2 {
   // lookup, putc_unlocked's buffer pointer): trusted for bounds, like the
   // header's functions
   LENDLE_F2_SYSMACRO = 32,
+  // INDEX, or BINARY + / - on a pointer and an integer: the integer is a
+  // counting loop's variable (plus or minus a constant) inside that loop's
+  // body, so it is always between ilo and ival (both included)
+  LENDLE_F2_LOOP = 64,
 };
 
 struct lendle_node {
@@ -257,6 +261,7 @@ struct lendle_node {
   lendle_id field;   // MEMBER: the field; COND: the test, when it is a status (a local or a call)
   lendle_id sig;
   lendle_id free_sig; // ICAST LTOR: signature of the call it is an argument of
+  int32_t ilo;        // LENDLE_F2_LOOP: the smallest value (saturated)
   struct lendle_list list;
   int64_t ival; // LENDLE_F_ICONST: the value
 };
@@ -310,7 +315,8 @@ struct lendle_fn {
   const struct lendle_block *ref(static) blocks;
   uint32_t nblocks;
   lendle_id entry, exit;
-  // bounds are checked in this body (--bounds, #pragma lendle bounds)
+  // bounds are checked in this body (unless --no-bounds or #pragma lendle
+  // no_bounds)
   bool bounds;
   // slice_impl(...): the slice types (records) it implements; its body is
   // trusted for indexing and pointer arithmetic
@@ -377,9 +383,9 @@ enum lendle_diag_kind {
   LENDLE_D_VariadicOwner, LENDLE_D_UntrackedAtomic, LENDLE_D_ResultNotStored,
   LENDLE_D_OutNotResult, LENDLE_D_RawDeref, LENDLE_D_RawConvert, LENDLE_D_RawMixed,
   LENDLE_D_RawSlot,
-  // bounds (opt-in): indexing and pointer arithmetic outside a slice type
+  // bounds: indexing and pointer arithmetic outside a slice type
   LENDLE_D_BoundsIndex, LENDLE_D_BoundsArith, LENDLE_D_BoundsConst, LENDLE_D_BoundsArrayVar,
-  LENDLE_D_BoundsSlicePtr, LENDLE_D_SliceField,
+  LENDLE_D_BoundsSlicePtr, LENDLE_D_SliceField, LENDLE_D_BoundsLoop,
   // notes
   LENDLE_N_MovedHere, LENDLE_N_FreedHere, LENDLE_N_BorrowHere, LENDLE_N_UsedLater, LENDLE_N_DeclaredHere,
   LENDLE_N_AllocHere, LENDLE_N_RegionOpened, LENDLE_N_Info,

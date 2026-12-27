@@ -7,6 +7,9 @@
 #include <string.h>
 #include "lendle.h"
 
+// (not a bounds test: its indexing and pointer arithmetic go unchecked)
+#pragma lendle no_bounds
+
 void *curl_dbg_malloc(size_t size, int line, const char *source);
 alloc_like void *curl_dbg_malloc2(size_t size, int line, const char *source);
 dealloc_like void curl_dbg_free2(void *ptr, int line, const char *source);

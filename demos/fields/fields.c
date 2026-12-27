@@ -15,6 +15,10 @@
 #include <string.h>
 #include "lendle.h"
 
+// (it walks its text with plain pointers and indexes, which bounds checking
+// refuses outside a slice type: this demo is about ownership, so it opts out)
+#pragma lendle no_bounds
+
 struct lifetimes(a) splitter {
   const char *ref(a) rest;
   char sep;

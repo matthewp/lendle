@@ -7,6 +7,9 @@
 #include <string.h>
 #include "lendle.h"
 
+// (not a bounds test: its indexing and pointer arithmetic go unchecked)
+#pragma lendle no_bounds
+
 void trim(char *s, const char *cset) {
   char *end, *sp, *ep;
   size_t len;

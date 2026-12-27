@@ -10,16 +10,16 @@
 <p class=lede><b>Lendle</b> <span class=say>(say &ldquo;LEN-dul&rdquo;)</span>
 is a borrow checker for C. It brings the kind of guarantees Rust&rsquo;s
 borrow checker gives to ordinary C: it reports use after free, double
-frees, leaks and dangling pointers before the program ever runs. You add a
-word where the defaults can&rsquo;t guess; in a normal build those words
-are empty macros.</p>
+frees, leaks, dangling pointers and unchecked indexing before the program
+ever runs. You add a word where the defaults can&rsquo;t guess; in a
+normal build those words are empty macros.</p>
 </div>
 
 <h2>NAME</h2>
-<p><code>lendle</code> &mdash; check C for ownership and borrowing errors</p>
+<p><code>lendle</code> &mdash; check C for ownership, borrowing and bounds errors</p>
 
 <h2>SYNOPSIS</h2>
-<p class=synopsis><b>lendle</b> <span>[<b>--debug</b>]</span> <span>[<b>--profile</b>]</span> <span>[<b>--dump-ir</b>]</span> <span>[<b>-D</b><i>name</i>[=<i>value</i>]]</span> <span>[<b>-I</b><i>dir</i>]</span> <span><i>file.c</i>&nbsp;...</span> <span>[<b>--</b>&nbsp;<i>compiler&nbsp;flags</i>]</span></p>
+<p class=synopsis><b>lendle</b> <span>[<b>--no-bounds</b>]</span> <span>[<b>--debug</b>]</span> <span>[<b>--profile</b>]</span> <span>[<b>--dump-ir</b>]</span> <span>[<b>-D</b><i>name</i>[=<i>value</i>]]</span> <span>[<b>-I</b><i>dir</i>]</span> <span><i>file.c</i>&nbsp;...</span> <span>[<b>--</b>&nbsp;<i>compiler&nbsp;flags</i>]</span></p>
 <pre class=decls>
 #include "lendle.h"
 
@@ -53,8 +53,9 @@ pointer into a buffer that <code>realloc</code> may have moved.</dd>
 still reads from it, or passing one buffer as both the source and the
 destination of a call.</dd>
 <dt>Indexing past the end</dt>
-<dd>When you turn bounds checking on: indexing and pointer arithmetic
-outside the few functions that pair a buffer with its length.</dd>
+<dd>Indexing and pointer arithmetic outside the few functions that pair a
+buffer with its length, and constant or loop-counted indexes past the end
+of a fixed-size array.</dd>
 </dl>
 <p>It checks one function at a time, against the declarations of the
 functions it calls, so it works on a single file, a header or a whole
@@ -109,7 +110,7 @@ int show_grow(size_t cap)
   if (!line)
     return -1;
   strcpy(line, "hello world");
-  const char *word = line + 6;
+  const char *word = strchr(line, 'w');
   char *bigger = realloc(line, cap * 2);
   if (!bigger) {
     free(line);
@@ -126,9 +127,9 @@ $ lendle grow.c
 grow.c:12:26: error: cannot move out of 'line' because it is borrowed
    12 |   char *bigger = realloc(line, cap * 2);
       |                          ^
-grow.c:11:3: note: borrow of 'line[]' created here
-   11 |   const char *word = line + 6;
-      |   ^
+grow.c:11:29: note: borrow of '*line' created here
+   11 |   const char *word = strchr(line, 'w');
+      |                             ^
 grow.c:18:8: note: borrow later used here
    18 |   puts(word);
       |        ^

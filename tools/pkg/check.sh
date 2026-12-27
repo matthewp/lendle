@@ -28,7 +28,7 @@ if [ $# -gt 0 ]; then
   fi
   if [ -n "$page" ] && command -v man >/dev/null; then
     man -w lendle
-    man lendle | grep -q 'check C for ownership and borrowing errors' || { echo "man lendle doesn't show the manual"; exit 1; }
+    man lendle | grep -q 'check C for ownership' || { echo "man lendle doesn't show the manual"; exit 1; }
   fi
 fi
 

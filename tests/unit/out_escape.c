@@ -4,6 +4,9 @@
 #include <string.h>
 #include "lendle.h"
 
+// (not a bounds test: its indexing and pointer arithmetic go unchecked)
+#pragma lendle no_bounds
+
 void out_local(const char **out) {
   char tmp[8] = "abc";
   *out = tmp; // expect-error: storing a reference to local variable 'tmp' where the caller can see it

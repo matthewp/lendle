@@ -11,7 +11,8 @@
 	},
 	"cgull": {
 		"cflags": [
-			"-std=c23"
+			"-std=c23",
+			"-Wno-unknown-pragmas"
 		]
 	},
 	"devDependencies": {

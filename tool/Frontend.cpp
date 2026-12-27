@@ -68,16 +68,19 @@ namespace lendle {
 // unsafe"); whether it marks a block or a function is decided later, from
 // what follows it in the source. `#pragma lendle checked` is accepted and
 // ignored (it was the old opt-in), and `unchecked` is an old name for
-// unsafe. `#pragma lendle bounds` turns bounds checking on for the file
-// it is in (as --bounds does for every file).
+// unsafe. Bounds are checked by default too: `#pragma lendle no_bounds`
+// turns that off for the file it is in (as --no-bounds does for every
+// file), and `#pragma lendle bounds` keeps it on for its file even under
+// --no-bounds (a file with both is checked).
 
 namespace {
 class LendlePragma : public PragmaHandler {
   std::shared_ptr<PragmaInfo> PI;
-  bool unsafe, bounds;
+  bool unsafe;
+  int bounds; // 1: bounds, -1: no_bounds
 
 public:
-  LendlePragma(llvm::StringRef name, std::shared_ptr<PragmaInfo> PI, bool u, bool b = false)
+  LendlePragma(llvm::StringRef name, std::shared_ptr<PragmaInfo> PI, bool u, int b = 0)
       : PragmaHandler(name), PI(std::move(PI)), unsafe(u), bounds(b) {}
   void HandlePragma(Preprocessor &PP, PragmaIntroducer Intro, Token &Tok) override {
     SourceManager &SM = PP.getSourceManager();
@@ -89,8 +92,10 @@ public:
       rest.push_back(PP.getSpelling(T));
       PP.Lex(T);
     }
-    if (bounds)
+    if (bounds > 0)
       PI->boundsFiles.insert(SM.getFileID(L));
+    else if (bounds < 0)
+      PI->noBoundsFiles.insert(SM.getFileID(L));
     if (!unsafe)
       return;
     if (rest.size() >= 3 && rest[0] == "(" && rest[1] == "file" && rest[2] == ")")
@@ -121,7 +126,8 @@ void registerPragmas(Preprocessor &PP, std::shared_ptr<PragmaInfo> PI) {
   PP.AddPragmaHandler("lendle", new LendlePragma("checked", PI, false));
   PP.AddPragmaHandler("lendle", new LendlePragma("unsafe", PI, true));
   PP.AddPragmaHandler("lendle", new LendlePragma("unchecked", PI, true));
-  PP.AddPragmaHandler("lendle", new LendlePragma("bounds", PI, false, true));
+  PP.AddPragmaHandler("lendle", new LendlePragma("bounds", PI, false, 1));
+  PP.AddPragmaHandler("lendle", new LendlePragma("no_bounds", PI, false, -1));
 }
 
 // Diagnostic texts, indexed by enum lendle_diag_kind.
@@ -233,9 +239,10 @@ static const DiagSpec kDiags[] = {
     {DiagnosticsEngine::Error, "indexing '%0' needs a slice type: lendle can't tell how many elements it points to; index through a slice type's functions (slice_impl), or write 'unsafe' before the statement [bounds]"},
     {DiagnosticsEngine::Error, "pointer arithmetic on '%0' needs a slice type: lendle can't tell how many elements it points to; go through a slice type's functions (slice_impl), or write 'unsafe' before the statement [bounds]"},
     {DiagnosticsEngine::Error, "%0 is out of bounds: %1 [bounds]"},
-    {DiagnosticsEngine::Error, "index into '%0' (%1) isn't a constant, so lendle can't check it: go through a slice type's functions (slice_impl), or write 'unsafe' before the statement [bounds]"},
+    {DiagnosticsEngine::Error, "index into '%0' (%1) isn't a constant or a counting loop's variable, so lendle can't check it: count with for (i = 0; i < N; i++), N a constant no bigger than the array, and leave i alone in the loop; or go through a slice type's functions (slice_impl), or write 'unsafe' before the statement [bounds]"},
     {DiagnosticsEngine::Error, "'%0' is the %1: only the type's own functions (slice_impl) may index, offset or dereference it; call one of them, or write 'unsafe' before the statement [bounds]"},
     {DiagnosticsEngine::Error, "'%0' is the %1: only the type's own functions (slice_impl) may set it or take its address, so that the pointer and the length stay in step; call one of them, or write 'unsafe' before the statement [slice-field]"},
+    {DiagnosticsEngine::Error, "%0 can be out of bounds: %1 [bounds]"},
     {DiagnosticsEngine::Note, "moved here"},
     {DiagnosticsEngine::Note, "freed here"},
     {DiagnosticsEngine::Note, "borrow of '%0' created here"},
@@ -293,7 +300,7 @@ struct TUBuilder {
 
   lendle_tu tu{};
   const PragmaInfo &PI;
-  bool boundsAll = false; // --bounds
+  bool boundsAll = true; // false: --no-bounds
   llvm::DenseMap<const FunctionDecl *, bool> unsafeFnCache;
   // per canonical declaration: what is merged from all its redeclarations
   // (computed once, so a function declared n times costs O(n), p06)
@@ -420,12 +427,18 @@ struct TUBuilder {
   bool inUnsafeFile(SourceLocation L) const {
     return L.isValid() && PI.unsafeFiles.count(SM.getFileID(SM.getExpansionLoc(L))) > 0;
   }
-  // Bounds are checked in code written in a file with #pragma lendle
-  // bounds, or in every file with --bounds.
+  // Bounds are checked in code written in any file, except under
+  // --no-bounds or in a file with #pragma lendle no_bounds; a file with
+  // #pragma lendle bounds is checked either way.
   bool boundsAt(SourceLocation L) const {
-    if (boundsAll)
+    if (L.isInvalid())
+      return boundsAll;
+    FileID F = SM.getFileID(SM.getExpansionLoc(L));
+    if (PI.boundsFiles.count(F))
       return true;
-    return L.isValid() && PI.boundsFiles.count(SM.getFileID(SM.getExpansionLoc(L))) > 0;
+    if (PI.noBoundsFiles.count(F))
+      return false;
+    return boundsAll;
   }
 
   // slice_impl(a, b): the slice types (records) a function implements, from
@@ -1199,6 +1212,9 @@ class FnLowerer {
   std::vector<lendle_var> vars;
   llvm::DenseMap<const Stmt *, lendle_id> nodeIds;
   std::vector<lendle_node> nodes;
+  // counting loops (findCountingLoops): an index or offset expression's
+  // smallest and largest value
+  llvm::DenseMap<const Expr *, std::pair<int64_t, int64_t>> loopRange;
 
 public:
   FnLowerer(TUBuilder &T, const FunctionDecl *FD) : T(T), C(T.C), FD(FD) {}
@@ -1216,11 +1232,202 @@ public:
     PM = std::make_unique<ParentMap>(FD->getBody());
     cfgTime += since(t0);
     collectVars();
+    if (T.boundsAt(FD->getBody()->getBeginLoc()))
+      findCountingLoops();
     lower();
     return true;
   }
 
 private:
+  // ---------------------------------------------------------------------
+  // Counting loops, for bounds (docs/core.md, "Slice types and bounds"):
+  //
+  //   for (i = k; i < n; i++) body
+  //
+  // with k >= 0 and n integer constants (also i <= n, n > i, n >= i; ++i,
+  // i += 1; `int i = k` declared there), i a local integer variable that
+  // isn't volatile, whose address is never taken in the function, and
+  // that can't wrap (n fits its type), the body writing neither i nor
+  // anything a jump could land on from outside (a label, a case of a
+  // switch around the loop) and holding no asm. In the body i is then
+  // between k and n - 1: an index or offset (p[e], p + e, e + p, p - e)
+  // whose e is i, i + c or i - c (c a constant; i + c can't overflow
+  // its type) gets that range in loopRange. The core compares it with
+  // the size of the array p decays from. Anything else is no counting
+  // loop and stays an error.
+
+  static const VarDecl *refTo(const Expr *E) {
+    if (auto *DRE = dyn_cast<DeclRefExpr>(E->IgnoreParenImpCasts()))
+      return dyn_cast<VarDecl>(DRE->getDecl());
+    return nullptr;
+  }
+
+  bool intConst(const Expr *E, int64_t &v) const {
+    Expr::EvalResult R;
+    if (E->isValueDependent() || !E->EvaluateAsInt(R, C))
+      return false;
+    v = clampInt(R.Val.getInt());
+    return true;
+  }
+
+  // The largest value of integer type Ty (saturated).
+  int64_t intMax(QualType Ty) const {
+    unsigned w = C.getIntWidth(Ty);
+    unsigned bits = Ty->isSignedIntegerType() ? w - 1 : w;
+    return bits >= 63 ? INT64_MAX : (int64_t)((uint64_t(1) << bits) - 1);
+  }
+
+  // Something in S that keeps a loop over V from counting: a write to V
+  // (or its address), a label or a case a jump from outside could land
+  // on, asm.
+  static bool spoils(const Stmt *S, const VarDecl *V, bool inSwitch) {
+    if (!S)
+      return false;
+    if (isa<LabelStmt>(S) || isa<AsmStmt>(S) || (isa<SwitchCase>(S) && !inSwitch))
+      return true;
+    if (auto *BO = dyn_cast<BinaryOperator>(S))
+      if (BO->isAssignmentOp() && refTo(BO->getLHS()) == V)
+        return true;
+    if (auto *UO = dyn_cast<UnaryOperator>(S))
+      if ((UO->isIncrementDecrementOp() || UO->getOpcode() == UO_AddrOf) &&
+          refTo(UO->getSubExpr()) == V)
+        return true;
+    bool sw = inSwitch || isa<SwitchStmt>(S);
+    for (const Stmt *K : S->children())
+      if (spoils(K, V, sw))
+        return true;
+    return false;
+  }
+
+  void findCountingLoops() {
+    struct W : RecursiveASTVisitor<W> {
+      FnLowerer *L;
+      bool VisitForStmt(ForStmt *S) {
+        L->countingLoop(S);
+        return true;
+      }
+    } w;
+    w.L = this;
+    w.TraverseStmt(FD->getBody());
+  }
+
+  void countingLoop(const ForStmt *S) {
+    const auto *Cond = S->getCond() ? dyn_cast<BinaryOperator>(S->getCond()->IgnoreParens()) : nullptr;
+    if (!Cond || !S->getInit() || !S->getInc() || !S->getBody())
+      return;
+    // the test: i < n, i <= n, n > i, n >= i
+    const Expr *VE, *NE;
+    bool incl;
+    switch (Cond->getOpcode()) {
+    case BO_LT: VE = Cond->getLHS(); NE = Cond->getRHS(); incl = false; break;
+    case BO_LE: VE = Cond->getLHS(); NE = Cond->getRHS(); incl = true; break;
+    case BO_GT: VE = Cond->getRHS(); NE = Cond->getLHS(); incl = false; break;
+    case BO_GE: VE = Cond->getRHS(); NE = Cond->getLHS(); incl = true; break;
+    default: return;
+    }
+    const VarDecl *V = refTo(VE);
+    if (!V || !V->hasLocalStorage() || V->hasAttr<BlocksAttr>())
+      return;
+    QualType VT = V->getType();
+    if (!VT->isIntegerType() || VT->isBooleanType() || VT->isEnumeralType() ||
+        VT.isVolatileQualified())
+      return;
+    auto vit = varIds.find(V);
+    if (vit == varIds.end() || vars[vit->second].addr_taken)
+      return;
+    // n, past the last value (n + 1 for <=); i++ can't wrap below it
+    int64_t n;
+    if (!intConst(NE, n) || (incl && n == INT64_MAX))
+      return;
+    if (incl)
+      n++;
+    if (n > intMax(VT))
+      return;
+    // the start: int i = k, or i = k (among comma-separated expressions)
+    int64_t k = -1;
+    const Stmt *Init = S->getInit();
+    if (auto *DS = dyn_cast<DeclStmt>(Init)) {
+      for (const Decl *D : DS->decls())
+        if (D == V && V->getInit() && !intConst(V->getInit(), k))
+          return;
+      if (spoils(DS, V, false))
+        return;
+    } else if (auto *IE = dyn_cast<Expr>(Init)) {
+      std::vector<const Expr *> parts{IE->IgnoreParens()};
+      for (size_t j = 0; j < parts.size(); j++)
+        if (auto *BO = dyn_cast<BinaryOperator>(parts[j]); BO && BO->getOpcode() == BO_Comma) {
+          parts[j] = BO->getLHS()->IgnoreParens();
+          parts.insert(parts.begin() + j + 1, BO->getRHS()->IgnoreParens());
+          j--;
+        }
+      int sets = 0;
+      for (const Expr *P : parts) {
+        auto *BO = dyn_cast<BinaryOperator>(P);
+        if (BO && BO->getOpcode() == BO_Assign && refTo(BO->getLHS()) == V) {
+          if (sets++ || !intConst(BO->getRHS(), k) || spoils(BO->getRHS(), V, false))
+            return;
+        } else if (spoils(P, V, false)) {
+          return;
+        }
+      }
+    }
+    if (k < 0)
+      return;
+    // the step: i++, ++i, i += 1
+    const Expr *Inc = S->getInc()->IgnoreParens();
+    bool step = false;
+    if (auto *UO = dyn_cast<UnaryOperator>(Inc))
+      step = UO->isIncrementOp() && refTo(UO->getSubExpr()) == V;
+    else if (auto *CA = dyn_cast<CompoundAssignOperator>(Inc)) {
+      int64_t one;
+      step = CA->getOpcode() == BO_AddAssign && refTo(CA->getLHS()) == V &&
+             intConst(CA->getRHS(), one) && one == 1;
+    }
+    if (!step || spoils(S->getBody(), V, false))
+      return;
+    // i is between k and n - 1 in the body: so is each index or offset
+    // that is i, i + c, c + i or i - c
+    int64_t lo = k, hi = n - 1;
+    auto mark = [&](const Expr *E) {
+      const Expr *X = E->IgnoreParenImpCasts();
+      int64_t c = 0, a, b;
+      if (refTo(X) != V) {
+        auto *B = dyn_cast<BinaryOperator>(X);
+        if (!B || (B->getOpcode() != BO_Add && B->getOpcode() != BO_Sub) ||
+            !B->getType()->isIntegerType())
+          return;
+        if (refTo(B->getLHS()) == V && intConst(B->getRHS(), c))
+          c = B->getOpcode() == BO_Add ? c : (c == INT64_MIN ? INT64_MAX : -c);
+        else if (B->getOpcode() == BO_Add && refTo(B->getRHS()) == V && intConst(B->getLHS(), c))
+          ;
+        else
+          return;
+      }
+      if (__builtin_add_overflow(lo, c, &a) || __builtin_add_overflow(hi, c, &b) ||
+          a == INT64_MIN || b > intMax(X->getType()))
+        return;
+      loopRange[E] = {a, b};
+    };
+    std::function<void(const Stmt *)> walk = [&](const Stmt *X) {
+      if (!X)
+        return;
+      if (auto *AS = dyn_cast<ArraySubscriptExpr>(X)) {
+        mark(AS->getIdx());
+      } else if (auto *BO = dyn_cast<BinaryOperator>(X)) {
+        if ((BO->getOpcode() == BO_Add || BO->getOpcode() == BO_Sub) &&
+            BO->getType()->isPointerType()) {
+          if (BO->getRHS()->getType()->isIntegerType())
+            mark(BO->getRHS());
+          else if (BO->getOpcode() == BO_Add && BO->getLHS()->getType()->isIntegerType())
+            mark(BO->getLHS());
+        }
+      }
+      for (const Stmt *K : X->children())
+        walk(K);
+    };
+    walk(S->getBody());
+  }
+
   // Variables are numbered in VarDecl address order: the original checker
   // iterated std::set<const VarDecl *>, and that order decides which
   // variable a diagnostic names when several hold the same loan.
@@ -1409,6 +1616,7 @@ private:
     lendle_id a = -1, b = -1, var = -1, field = -1, sig = -1, fsig = -1;
     lendle_list lst{nullptr, 0};
     int64_t konst = 0; // LENDLE_F2_KONST: the constant index or offset
+    int64_t loopLo = 0; // LENDLE_F2_LOOP: its smallest value (konst: largest)
 
     if (auto *DRE = dyn_cast<DeclRefExpr>(E)) {
       if (auto *VD = dyn_cast<VarDecl>(DRE->getDecl())) {
@@ -1445,10 +1653,15 @@ private:
       bool kidx = !AS->getIdx()->isValueDependent() && AS->getIdx()->EvaluateAsInt(IR, C);
       if (!(kidx && IR.Val.getInt().isZero()))
         flags2 |= LENDLE_F2_INDEXED;
-      // (a constant index: bounds mode checks it against an array's size)
+      // (a constant index, or a counting loop's: checked against an
+      // array's size)
       if (kidx) {
         flags2 |= LENDLE_F2_KONST;
         konst = clampInt(IR.Val.getInt());
+      } else if (auto it = loopRange.find(AS->getIdx()); it != loopRange.end()) {
+        flags2 |= LENDLE_F2_LOOP;
+        loopLo = it->second.first;
+        konst = it->second.second;
       }
     } else if (auto *CE = dyn_cast<CastExpr>(E)) {
       kind = isa<ImplicitCastExpr>(CE) ? LENDLE_N_ICAST : LENDLE_N_ECAST;
@@ -1492,6 +1705,13 @@ private:
           konst = clampInt(KR.Val.getInt());
           if (sub)
             konst = konst == INT64_MIN ? INT64_MAX : -konst;
+        } else if (auto it = K && (bk == BO_Add || bk == BO_Sub) ? loopRange.find(K)
+                                                                   : loopRange.end();
+                   it != loopRange.end()) {
+          // (a counting loop's variable: p - e takes -e's range)
+          flags2 |= LENDLE_F2_LOOP;
+          loopLo = sub ? -it->second.second : it->second.first;
+          konst = sub ? -it->second.first : it->second.second;
         }
       }
     } else if (auto *BCO = dyn_cast<BinaryConditionalOperator>(E)) {
@@ -1632,7 +1852,7 @@ private:
         L = CE->getSubExpr();
       }
     }
-    if (flags2 & LENDLE_F2_KONST)
+    if (flags2 & (LENDLE_F2_KONST | LENDLE_F2_LOOP))
       ival = konst;
     if ((kind == LENDLE_N_INDEX || kind == LENDLE_N_BINARY || kind == LENDLE_N_UNARY ||
          kind == LENDLE_N_MEMBER) &&
@@ -1651,6 +1871,7 @@ private:
     n.field = field;
     n.sig = sig;
     n.free_sig = fsig;
+    n.ilo = (int32_t)std::clamp<int64_t>(loopLo, INT32_MIN, INT32_MAX);
     n.list = lst;
     return id;
   }

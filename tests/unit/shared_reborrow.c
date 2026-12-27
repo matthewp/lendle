@@ -5,6 +5,9 @@
 // only). Through a mutable borrow it stays bounded by the path.
 #include "lendle.h"
 
+// (not a bounds test: its indexing and pointer arithmetic go unchecked)
+#pragma lendle no_bounds
+
 struct s {
   int x;
 };

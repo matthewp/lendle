@@ -18,6 +18,9 @@
 #include <stddef.h>
 #include "lendle.h"
 
+// (not a bounds test: its indexing and pointer arithmetic go unchecked)
+#pragma lendle no_bounds
+
 region_mark size_t cg_mark(void);
 region_release void cg_release(size_t mark);
 char *mut(region) cg_sprintf(const char *fmt, ...);

@@ -41,6 +41,9 @@
 #include <string.h>
 #include "lendle.h"
 
+// (not a bounds test: its indexing and pointer arithmetic go unchecked)
+#pragma lendle no_bounds
+
 static char *own memdup0(const char *s, size_t n) {
   char *own p = malloc(n + 1);
   if (!p)

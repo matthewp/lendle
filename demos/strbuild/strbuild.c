@@ -6,6 +6,11 @@
 // Ownership: the builder owns its heap buffer. sb_view lends it out
 // (shared); sb_append needs the builder mutably and may realloc, so no view
 // may be alive across an append: the classic iterator-invalidation bug.
+//
+// Bounds: the builder is a slice type, slice(data, len) (data holds len
+// characters and a NUL). Only its own functions, marked slice_impl, may
+// index or offset data or change len, so len stays true; the rest of the
+// program goes through them.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,9 +19,9 @@
 struct strbuf {
   char *own data;
   size_t len, cap;
-};
+} slice(data, len);
 
-static struct strbuf *own sb_new(void) {
+slice_impl(strbuf) static struct strbuf *own sb_new(void) {
   struct strbuf *sb = malloc(sizeof *sb);
   if (!sb) {
     perror("malloc");
@@ -33,7 +38,7 @@ static struct strbuf *own sb_new(void) {
   return sb;
 }
 
-static void sb_reserve(struct strbuf *sb, size_t extra) {
+slice_impl(strbuf) static void sb_reserve(struct strbuf *sb, size_t extra) {
   if (sb->len + extra < sb->cap)
     return;
   size_t cap = sb->cap;
@@ -53,7 +58,7 @@ static void sb_reserve(struct strbuf *sb, size_t extra) {
 #endif
 } // expect-error(BUG_RESERVE_FORGETS): 'sb->data' is moved out of a borrowed struct and not replaced before returning
 
-static void sb_append(struct strbuf *sb, const char *s) {
+slice_impl(strbuf) static void sb_append(struct strbuf *sb, const char *s) {
   size_t n = strlen(s);
   sb_reserve(sb, n);
   memcpy(sb->data + sb->len, s, n + 1);
@@ -63,6 +68,13 @@ static void sb_append(struct strbuf *sb, const char *s) {
 // A view of the contents so far, valid until the builder is changed.
 static const char *sb_view(const struct strbuf *sb) {
   return sb->data;
+}
+
+// The same from character `at` on.
+slice_impl(strbuf) static const char *sb_view_from(const struct strbuf *sb, size_t at) {
+  if (at > sb->len)
+    abort();
+  return sb->data + at;
 }
 
 // Take the string out of the builder, freeing the builder.
@@ -83,16 +95,17 @@ int main(int argc, char **argv) {
   struct strbuf *sb = sb_new();
   sb_append(sb, "Hello");
   for (int i = 1; i < argc; i++) {
+    unsafe const char *word = argv[i]; // (argv holds argc strings)
     sb_append(sb, i == 1 ? " " : i == argc - 1 ? " and " : ", ");
     const char *before = sb_view(sb);
     size_t had = strlen(before);
 #ifdef BUG_VIEW_ACROSS_APPEND
-    sb_append(sb, argv[i]); // expect-error(BUG_VIEW_ACROSS_APPEND): cannot borrow '*sb' as mutable because it is also borrowed as shared
-    printf("%2d: %s|%s\n", i, before, sb_view(sb) + had);
+    sb_append(sb, word); // expect-error(BUG_VIEW_ACROSS_APPEND): cannot borrow '*sb' as mutable because it is also borrowed as shared
+    printf("%2d: %s|%s\n", i, before, sb_view_from(sb, had));
 #else
     printf("%2d: %s|", i, before);
-    sb_append(sb, argv[i]);
-    printf("%s\n", sb_view(sb) + had);
+    sb_append(sb, word);
+    printf("%s\n", sb_view_from(sb, had));
 #endif
   }
 #ifdef BUG_APPEND_SELF

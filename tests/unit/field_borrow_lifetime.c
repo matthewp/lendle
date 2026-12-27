@@ -3,6 +3,9 @@
 #include <stdio.h>
 #include "lendle.h"
 
+// (not a bounds test: its indexing and pointer arithmetic go unchecked)
+#pragma lendle no_bounds
+
 struct lifetimes(a) holder { const char *ref(a) p; };
 struct lifetimes(a) reg { struct LT(holder, a) slots[4]; int n; };
 
