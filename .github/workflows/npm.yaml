@@ -249,7 +249,7 @@ jobs:
               echo "$name@$VERSION is already on npm"
               continue
             fi
-            npm publish "npm/$t" --access public --provenance $tag
+            npm publish "./npm/$t" --access public --provenance $tag
           done < npm/ORDER
 
   publish-off:
