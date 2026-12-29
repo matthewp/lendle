@@ -142,15 +142,20 @@ def clang_args(path):
 
 
 def needs_header(path):
-    """The library header a file needs (`// needs-header: zlib.h`), if it
-    isn't installed: such a file is skipped."""
+    """The library header a file needs (`// needs-header: zlib.h`), if the
+    lendle under test can't find it: such a file is skipped. (Asked of
+    lendle, not the compiler: the WebAssembly build sees only the headers
+    it carries.)"""
     with open(path) as f:
         for line in f:
             m = re.match(r"\s*// needs-header: (\S+)$", line)
             if m:
-                src = "#include <%s>\n" % m.group(1)
-                p = subprocess.run([CLANG, "-fsyntax-only", "-x", "c", "-", *isystem_args()],
-                                   input=src, capture_output=True, text=True)
+                probe = os.path.join(ROOT, "build", "needs-header-probe.c")
+                os.makedirs(os.path.dirname(probe), exist_ok=True)
+                with open(probe, "w") as out:
+                    out.write("#include <%s>\n" % m.group(1))
+                p = subprocess.run([LENDLE, probe, "--", *isystem_args()],
+                                   capture_output=True, text=True, timeout=120)
                 if p.returncode != 0:
                     return m.group(1)
     return None
