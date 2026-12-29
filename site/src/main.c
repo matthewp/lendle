@@ -28,7 +28,7 @@ static const char text_releases[] = {
 
 // The latest release, as the running head and foot show it; both link to
 // the release notes.
-#define VERSION "0.2.0"
+#define VERSION "0.2.1"
 #define EDITION "<a href=/releases>Lendle " VERSION "</a>"
 #define DATE "December 2026"
 

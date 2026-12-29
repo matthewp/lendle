@@ -12,14 +12,14 @@ installed the first, or download the new archive and replace the old one,
 change between versions while Lendle is young; when one does, the notes
 here say how to update your code.</p>
 
-<h2>0.2.0</h2>
-<p><b>December 27, 2026.</b> Bounds checking, on by default:
+<h2>0.2.1</h2>
+<p><b>December 29, 2026.</b> Bounds checking, on by default:
 <code>lendle</code> now refuses indexing and pointer arithmetic it
 can&rsquo;t see stay inside the array, and slice types carry a
 pointer&rsquo;s length so that the rest can be checked. This breaks code
 that 0.1 accepted; <a href="/guide#bounds-upgrading-from-0-1">Upgrading
 from 0.1</a> says how to keep the old behaviour while you migrate.
-<a href="https://github.com/matthewp/lendle/releases/tag/v0.2.0">Download
+<a href="https://github.com/matthewp/lendle/releases/tag/v0.2.1">Download
 it from GitHub</a>.</p>
 <ul>
 <li><b>Bounds are checked by default</b> (breaking). A constant index
