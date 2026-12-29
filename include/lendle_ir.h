@@ -69,6 +69,7 @@ struct lendle_type {
   bool fn_ptr;        // pointer to function
   bool pointee_const; // const pointee
   bool is_void;       // void itself (what a void * points to)
+  bool handle;        // ...spelled as a typedef name (typedef void CURL): a library's handle
   bool unknown;       // a pointer spelled in a way lendle can't read (an error where declared)
   bool raw_mixed;     // raw with another kind, an effect or a lifetime (an error where declared)
   bool is_uninit;     // uninit pointer: the owned fields it reaches aren't set yet
@@ -160,6 +161,13 @@ struct lendle_sig {
                      // the user may have redeclared with annotations)
   bool unsafe_file; // a file marked #pragma lendle unsafe(file): trusted
   bool unsafe_fn;   // marked unsafe: trusted, body not checked
+  // the name is a C library function's (tool/LibcNames.inc, or reserved:
+  // it starts with '_'), whose unannotated pointer parameters are only
+  // borrowed unless core/check.c's table says it keeps one
+  bool libc;
+  // declared under #pragma lendle borrows: its unannotated pointer
+  // parameters and `...` are only borrowed for the call
+  bool lends;
   bool is_main;     // main: its parameters stay unannotated
   // ok_if(K) / ok_unless(K): the call succeeds when its result is EQ / NE
   // ok_k (a bool result's are normalized to NE/EQ 0); REL_NONE if unsaid
@@ -446,7 +454,7 @@ enum lendle_diag_kind {
   LENDLE_D_AnnArg, LENDLE_D_UntrackedFnConv, LENDLE_D_RepointedParam, LENDLE_D_NestDepth,
   LENDLE_D_VariadicOwner, LENDLE_D_UntrackedAtomic, LENDLE_D_ResultNotStored,
   LENDLE_D_OutNotResult, LENDLE_D_RawDeref, LENDLE_D_RawConvert, LENDLE_D_RawMixed,
-  LENDLE_D_RawSlot,
+  LENDLE_D_RawSlot, LENDLE_D_MayKeep, LENDLE_D_MayKeepVa,
   // bounds: indexing and pointer arithmetic outside a slice type
   LENDLE_D_BoundsIndex, LENDLE_D_BoundsArith, LENDLE_D_BoundsConst, LENDLE_D_BoundsArrayVar,
   LENDLE_D_BoundsSlicePtr, LENDLE_D_SliceField, LENDLE_D_BoundsLoop,

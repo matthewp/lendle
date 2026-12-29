@@ -108,8 +108,22 @@ static inline bool ann_raw(const struct ann *a) {
 // B_STRTOL: strtol & co., *endptr points into the string.
 // B_MEMMOVE: memmove, its two pointers may overlap (Rust's copy_within).
 // B_STRTOK: strtok_r & strsep, *saveptr (*stringp) points into the string.
+// B_NULLOWN: realpath & co., the result is owned when the parameter
+// null_own is given NULL, else it points into that argument.
 enum builtin { B_NONE, B_ALLOC, B_OWNRET, B_FREE, B_REALLOC, B_OUTOWN, B_SCANF, B_SEARCH,
-               B_ZALLOC, B_MEMSET, B_STRTOL, B_MEMMOVE, B_STRTOK };
+               B_ZALLOC, B_MEMSET, B_STRTOL, B_MEMMOVE, B_STRTOK, B_NULLOWN };
+
+// What a callee lendle can't check may keep of a pointer argument after
+// the call (docs/core.md, "Calls lendle can't see"): the pointer itself
+// and what it points to (KEEP_SELF), or only the pointers stored in what
+// it points to (KEEP_CONTENTS: timer_create's sigevent). A kept pointer
+// must live for the whole program, or be an owner, which moves in.
+enum keep { KEEP_NONE, KEEP_CONTENTS, KEEP_SELF };
+
+// A status that is 0 on success and -1 on failure, nothing else (a C
+// library function's: getifaddrs): sig.ok_rel beyond enum lendle_rel's,
+// so any test of it, == 0, != 0, < 0, >= 0, == -1, tells the outcome.
+enum { REL_ZERO_OR_M1 = LENDLE_REL_GE + 1 };
 
 // ---------------------------------------------------------------------------
 // The contract's primitives (docs/core.md): what a call does to what a
@@ -243,6 +257,11 @@ struct lifetimes(r) sig {
   // about the memory, which callers rely on and a checked body is held to
   uint8_t ret_mem;
   struct LT(effects, r) eff; // by parameter: its contract, lowered
+  // by parameter: what the callee may keep of its argument (enum keep);
+  // va_keep: of the pointers passed in its `...`, KEEP_SELF
+  struct LT(u8s, r) keep;
+  bool va_keep;
+  int8_t null_own; // B_NULLOWN: the parameter whose NULL makes the result owned
 };
 
 SLICE(sigs, struct LT(sig, r))
@@ -271,6 +290,11 @@ struct diags {
 } slice(seen, cap);
 
 bool diag_unchecked(const struct diags *D, lendle_loc loc);
+// A struct lendle can't see into, or a typedef name for void: what a
+// library's handle points to (enum keep).
+bool type_opaque(const struct lendle_tu *tu, lendle_id t);
+// Memory of type t may hold a data pointer (enum keep).
+bool type_holds_ptr(const struct lendle_tu *tu, lendle_id t, uint32_t depth);
 bool diag_error(struct diags *D, lendle_loc loc, int kind, int nargs,
                 const char *a0, const char *a1);
 void diag_note(struct diags *D, lendle_loc loc, int kind, int nargs,

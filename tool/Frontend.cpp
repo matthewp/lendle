@@ -71,7 +71,10 @@ namespace lendle {
 // unsafe. Bounds are checked by default too: `#pragma lendle no_bounds`
 // turns that off for the file it is in (as --no-bounds does for every
 // file), and `#pragma lendle bounds` keeps it on for its file even under
-// --no-bounds (a file with both is checked).
+// --no-bounds (a file with both is checked). `#pragma lendle borrows`
+// says the functions declared in its file only borrow their pointer
+// arguments; `#pragma lendle borrows <zlib.h>` says it of a header's
+// (found as #include would find it).
 
 namespace {
 class LendlePragma : public PragmaHandler {
@@ -79,9 +82,49 @@ class LendlePragma : public PragmaHandler {
   bool unsafe;
   int bounds; // 1: bounds, -1: no_bounds
 
+  bool borrows = false;
+
+  void handleBorrows(Preprocessor &PP, SourceLocation L, const std::vector<std::string> &rest) {
+    SourceManager &SM = PP.getSourceManager();
+    if (rest.empty()) {
+      PI->borrowsFiles.insert(SM.getFileID(L));
+      return;
+    }
+    // <dir/name.h> comes as tokens; "name.h" as one string literal
+    std::string name;
+    bool angled = false, ok = false;
+    if (rest.size() == 1 && rest[0].size() >= 2 && rest[0].front() == '"' &&
+        rest[0].back() == '"') {
+      name = rest[0].substr(1, rest[0].size() - 2);
+      ok = !name.empty();
+    } else if (rest.size() >= 3 && rest.front() == "<" && rest.back() == ">") {
+      angled = true;
+      for (size_t i = 1; i + 1 < rest.size(); i++)
+        name += rest[i];
+      ok = !name.empty();
+    }
+    DiagnosticsEngine &DE = PP.getDiagnostics();
+    if (!ok) {
+      DE.Report(L, DE.getCustomDiagID(DiagnosticsEngine::Error,
+                                      "#pragma lendle borrows takes a header name, as #include "
+                                      "does (<zlib.h> or \"zlib.h\"), or nothing for its own file"));
+      return;
+    }
+    OptionalFileEntryRef FE =
+        PP.LookupFile(L, name, angled, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                      nullptr, nullptr);
+    if (!FE) {
+      DE.Report(L, DE.getCustomDiagID(DiagnosticsEngine::Error,
+                                      "#pragma lendle borrows: header '%0' not found"))
+          << name;
+      return;
+    }
+    PI->borrowsHeaders.insert(&FE->getFileEntry());
+  }
+
 public:
   LendlePragma(llvm::StringRef name, std::shared_ptr<PragmaInfo> PI, bool u, int b = 0)
-      : PragmaHandler(name), PI(std::move(PI)), unsafe(u), bounds(b) {}
+      : PragmaHandler(name), PI(std::move(PI)), unsafe(u), bounds(b), borrows(name == "borrows") {}
   void HandlePragma(Preprocessor &PP, PragmaIntroducer Intro, Token &Tok) override {
     SourceManager &SM = PP.getSourceManager();
     SourceLocation L = SM.getExpansionLoc(Intro.Loc);
@@ -91,6 +134,10 @@ public:
     while (T.isNot(tok::eod)) {
       rest.push_back(PP.getSpelling(T));
       PP.Lex(T);
+    }
+    if (borrows) {
+      handleBorrows(PP, L, rest);
+      return;
     }
     if (bounds > 0)
       PI->boundsFiles.insert(SM.getFileID(L));
@@ -128,6 +175,7 @@ void registerPragmas(Preprocessor &PP, std::shared_ptr<PragmaInfo> PI) {
   PP.AddPragmaHandler("lendle", new LendlePragma("unchecked", PI, true));
   PP.AddPragmaHandler("lendle", new LendlePragma("bounds", PI, false, 1));
   PP.AddPragmaHandler("lendle", new LendlePragma("no_bounds", PI, false, -1));
+  PP.AddPragmaHandler("lendle", new LendlePragma("borrows", PI, false));
 }
 
 // Diagnostic texts, indexed by enum lendle_diag_kind.
@@ -236,6 +284,8 @@ static const DiagSpec kDiags[] = {
     {DiagnosticsEngine::Error, "making %1 of raw pointer '%0' needs unsafe: lendle doesn't track what it points to; write 'unsafe' before the statement, or keep it raw [raw-deref]"},
     {DiagnosticsEngine::Error, "'raw' on '%0' can't go with %1: a raw pointer has no ownership, lifetime or effect [annotation-arg]"},
     {DiagnosticsEngine::Error, "'%0' points to %1: that needs unsafe, since a raw pointer and an owner or a borrow can't be read or stored through each other's slots; write 'unsafe' before the statement, or make the two slot types agree [raw-deref]"},
+    {DiagnosticsEngine::Error, "'%1' may keep this pointer after the call (lendle has no contract that says it doesn't), but it points to %0: pass an owner, which moves in, or static data; if '%1' only borrows it, redeclare '%1' with mut(_) or ref(_) on that parameter, or write 'unsafe' before the statement [may-keep]"},
+    {DiagnosticsEngine::Error, "'%1' may keep the pointers passed in its '...', but this one points to %0: pass an owner, which moves in, or static data; if '%1' only reads them, give it a format attribute or mark its header with #pragma lendle borrows, or write 'unsafe' before the statement [may-keep]"},
     {DiagnosticsEngine::Error, "indexing '%0' needs a slice type: lendle can't tell how many elements it points to; index through a slice type's functions (slice_impl), or write 'unsafe' before the statement [bounds]"},
     {DiagnosticsEngine::Error, "pointer arithmetic on '%0' needs a slice type: lendle can't tell how many elements it points to; go through a slice type's functions (slice_impl), or write 'unsafe' before the statement [bounds]"},
     {DiagnosticsEngine::Error, "%0 is out of bounds: %1 [bounds]"},
@@ -426,6 +476,30 @@ struct TUBuilder {
   }
   bool inUnsafeFile(SourceLocation L) const {
     return L.isValid() && PI.unsafeFiles.count(SM.getFileID(SM.getExpansionLoc(L))) > 0;
+  }
+  // A file whose functions only borrow (#pragma lendle borrows).
+  bool inBorrowsFile(SourceLocation L) const {
+    if (L.isInvalid())
+      return false;
+    FileID F = SM.getFileID(SM.getExpansionLoc(L));
+    if (PI.borrowsFiles.count(F))
+      return true;
+    if (PI.borrowsHeaders.empty())
+      return false;
+    OptionalFileEntryRef FE = SM.getFileEntryRefForID(F);
+    return FE && PI.borrowsHeaders.count(&FE->getFileEntry()) > 0;
+  }
+  // The C library's functions (tools/libc-names.py), and the reserved
+  // names (a leading underscore), which belong to the implementation.
+  static bool libcName(llvm::StringRef n) {
+    static const char *const names[] = {
+#include "LibcNames.inc"
+    };
+    if (n.empty() || n[0] == '_')
+      return !n.empty();
+    auto it = std::lower_bound(std::begin(names), std::end(names), n,
+                               [](const char *a, llvm::StringRef b) { return b.compare(a) > 0; });
+    return it != std::end(names) && n == *it;
   }
   // Bounds are checked in code written in any file, except under
   // --no-bounds or in a file with #pragma lendle no_bounds; a file with
@@ -661,6 +735,12 @@ struct TUBuilder {
     t.fn_ptr = a.fnPtr;
     t.pointee_const = a.pointeeConst;
     t.is_void = T->isVoidType();
+    if (t.is_void) {
+      const Type *ty = T.getTypePtr();
+      while (auto *ET = dyn_cast<ElaboratedType>(ty))
+        ty = ET->getNamedType().getTypePtr();
+      t.handle = isa<TypedefType>(ty);
+    }
     t.unknown = a.unknown;
     t.raw_mixed = a.mixed;
     t.is_uninit = a.isUninit;
@@ -1033,6 +1113,10 @@ struct TUBuilder {
         }
     s.unsafe_file = inUnsafeFile(best->getLocation());
     s.unsafe_fn = markedUnsafe(FD);
+    s.libc = libcName(FD->getName());
+    for (const FunctionDecl *R : FD->redecls())
+      if (inBorrowsFile(R->getLocation()))
+        s.lends = true;
     s.is_main = FD->isMain();
     s.ret = typeId(slotType(FD, -1));
     DeclAttrs ca = contractAttrs(FD);
@@ -1066,7 +1150,7 @@ struct TUBuilder {
     auto it = fnTypeSigIds.find(T.getAsOpaquePtr());
     if (it != fnTypeSigIds.end())
       return it->second;
-    bool system = false, sawPtr = false;
+    bool system = false, sawPtr = false, lends = false;
     const FunctionProtoType *FPT = nullptr;
     QualType Q = T;
     while (!Q.isNull() && !FPT) {
@@ -1074,6 +1158,8 @@ struct TUBuilder {
       if (auto *TT = dyn_cast<TypedefType>(ty)) {
         if (inSystem(TT->getDecl()->getLocation()))
           system = true;
+        if (inBorrowsFile(TT->getDecl()->getLocation()))
+          lends = true;
         Q = TT->getDecl()->getUnderlyingType();
       } else if (auto *AT = dyn_cast<AttributedType>(ty)) {
         Q = AT->getModifiedType();
@@ -1125,6 +1211,7 @@ struct TUBuilder {
       s.annotated = ann;
       s.variadic = FPT->isVariadic();
       s.system = system;
+      s.lends = lends;
       s.ret = typeId(FPT->getReturnType());
       s.params = list(std::move(ps));
       id = (lendle_id)sigs.size();

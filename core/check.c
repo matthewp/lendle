@@ -67,6 +67,8 @@ static bool unsafe_permits(int kind) {
   case LENDLE_D_RawDeref:
   case LENDLE_D_RawConvert:
   case LENDLE_D_RawSlot:
+  case LENDLE_D_MayKeep:
+  case LENDLE_D_MayKeepVa:
   case LENDLE_D_Untracked:
   case LENDLE_D_UntrackedStore:
   case LENDLE_D_UntrackedEffect:
@@ -436,6 +438,99 @@ lifetimes(r) static lendle_id
   return r == LT_NONE ? LT_FAILED : r;
 }
 
+// ---------------------------------------------------------------------------
+// Calls lendle can't see (docs/core.md): what a callee without a checked
+// contract may keep of its pointer arguments.
+
+// Memory of type t (an element, a field, what a pointer points to) may hold
+// a data pointer: a pointer, void (anything), a struct lendle can't see
+// into, or one with such a field. Function pointers point to code, which
+// lives for the whole program.
+bool type_holds_ptr(const struct lendle_tu *tu, lendle_id t, uint32_t depth) {
+  if (t < 0 || depth > 16)
+    return true;
+  const struct lendle_type *ty = ir_type(tu->types, t);
+  if (ty->fn_ptr)
+    return false;
+  if (ty->is_ptr || ty->is_void)
+    return true;
+  if (ty->is_array)
+    return type_holds_ptr(tu, ty->pointee, depth + 1);
+  if (ty->rec >= 0) {
+    const struct lendle_record *R = ir_record(tu->records, ty->rec);
+    if (!R->has_def)
+      return true;
+    for (uint32_t i = 0; i < R->fields.n; i++)
+      if (type_holds_ptr(tu, ir_field(tu->fields, ir_id(R->fields, i))->type, depth + 1))
+        return true;
+  }
+  return false;
+}
+
+// Type t is a struct lendle can't see into (struct lib; declared, never
+// defined) or a typedef name for void (typedef void CURL): the program
+// can't make one, only the library can, so a pointer to it is the
+// library's own (a handle), whatever it keeps.
+bool type_opaque(const struct lendle_tu *tu, lendle_id t) {
+  if (t < 0)
+    return false;
+  const struct lendle_type *ty = ir_type(tu->types, t);
+  if (ty->is_void)
+    return ty->handle;
+  return !ty->is_ptr && !ty->is_array && ty->rec >= 0 &&
+         !ir_record(tu->records, ty->rec)->has_def;
+}
+
+// Parameter k of the function named n keeps its argument (KEEP_SELF) or
+// the pointers in what it points to (KEEP_CONTENTS), if it is one of these
+// C library functions: the ones that hold on to a pointer after they
+// return. Everything else the C library declares only borrows.
+static uint8_t libc_keeps(const struct lendle_tu *tu, lendle_id n, uint32_t k) {
+  // a buffer a stream uses until it is closed
+  if (name_is(tu, n, "setvbuf") || name_is(tu, n, "setbuf") || name_is(tu, n, "setbuffer"))
+    return k == 1 ? KEEP_SELF : KEEP_NONE;
+  // a string that becomes part of the environment, the program name for
+  // the log, strtok's string between calls, getopt's argv (optarg points
+  // into it), a node's key in a tree
+  if (name_is(tu, n, "putenv") || name_is(tu, n, "openlog") || name_is(tu, n, "strtok") ||
+      name_is(tu, n, "tsearch") || name_is(tu, n, "setstate") || name_is(tu, n, "setstate_r") ||
+      name_is(tu, n, "makecontext") || name_is(tu, n, "fopencookie") ||
+      name_is(tu, n, "fmemopen") || name_is(tu, n, "aio_read") || name_is(tu, n, "aio_write") ||
+      name_is(tu, n, "aio_read64") || name_is(tu, n, "aio_write64") || name_is(tu, n, "hsearch") ||
+      name_is(tu, n, "hsearch_r"))
+    return k == 0 ? KEEP_SELF : KEEP_NONE;
+  if (name_is(tu, n, "getopt") || name_is(tu, n, "getopt_long") ||
+      name_is(tu, n, "getopt_long_only") || name_is(tu, n, "initstate") ||
+      name_is(tu, n, "initstate_r") || name_is(tu, n, "pthread_setspecific") ||
+      name_is(tu, n, "tss_set") || name_is(tu, n, "pthread_attr_setstack") ||
+      name_is(tu, n, "pthread_attr_setstackaddr") || name_is(tu, n, "on_exit") ||
+      name_is(tu, n, "aio_fsync") || name_is(tu, n, "aio_fsync64"))
+    return k == 1 ? KEEP_SELF : KEEP_NONE;
+  // a thread's argument
+  if (name_is(tu, n, "pthread_create"))
+    return k == 3 ? KEEP_SELF : KEEP_NONE;
+  if (name_is(tu, n, "thrd_create"))
+    return k == 2 ? KEEP_SELF : KEEP_NONE;
+  // linked into a queue
+  if (name_is(tu, n, "insque"))
+    return k <= 1 ? KEEP_SELF : KEEP_NONE;
+  // where open_memstream writes the buffer and its size, at each flush
+  if (name_is(tu, n, "open_memstream") || name_is(tu, n, "open_wmemstream"))
+    return k <= 1 ? KEEP_SELF : KEEP_NONE;
+  // the struct is copied, the pointers in it are kept: a sigevent's
+  // sival_ptr, an alternate stack, the aiocbs of a list, epoll's data.ptr
+  if (name_is(tu, n, "timer_create") || name_is(tu, n, "mq_notify"))
+    return k == 1 ? KEEP_CONTENTS : KEEP_NONE;
+  if (name_is(tu, n, "sigaltstack") || name_is(tu, n, "sigstack"))
+    return k == 0 ? KEEP_CONTENTS : KEEP_NONE;
+  if (name_is(tu, n, "lio_listio") || name_is(tu, n, "lio_listio64") ||
+      name_is(tu, n, "getaddrinfo_a"))
+    return k == 1 || k == 3 ? KEEP_CONTENTS : KEEP_NONE;
+  if (name_is(tu, n, "epoll_ctl"))
+    return k == 3 ? KEEP_CONTENTS : KEEP_NONE;
+  return KEEP_NONE;
+}
+
 lifetimes(r) static void build_sig(const struct arena *ref(r) A,
                                    const struct LT(tuctx, r) *T,
                                    const struct lendle_sig *b,
@@ -455,6 +550,10 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
   s->ret_fail = RET_OK;
   s->take = -1;
   s->out_i = s->out_src = -1;
+  s->null_own = -1;
+  s->va_keep = false;
+  uint32_t outown = 0; // B_OUTOWN: the out-parameter
+  bool out_new = false; // ...out only, set on success
   s->status = false;
   s->ok_rel = b->ok_rel;
   s->ok_k = b->ok_k;
@@ -487,7 +586,8 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
     // borrow for the call (buffer code asks with cursors into it live)
     if ((name_is(tu, n, "malloc_usable_size") || name_is(tu, n, "malloc_size")) && s->np > 0)
       anns_at(&s->params, 0)->pointee_const = true;
-    if (name_is(tu, n, "malloc") || name_is(tu, n, "aligned_alloc"))
+    if (name_is(tu, n, "malloc") || name_is(tu, n, "aligned_alloc") ||
+        name_is(tu, n, "memalign") || name_is(tu, n, "valloc") || name_is(tu, n, "pvalloc"))
       s->builtin = B_ALLOC;
     else if (name_is(tu, n, "calloc"))
       s->builtin = B_ZALLOC;
@@ -497,9 +597,19 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
       s->builtin = B_MEMMOVE;
     else if (name_is(tu, n, "strdup") || name_is(tu, n, "strndup") || name_is(tu, n, "fopen") ||
              name_is(tu, n, "fdopen") || name_is(tu, n, "tmpfile") ||
-             name_is(tu, n, "open_memstream"))
+             name_is(tu, n, "open_memstream") || name_is(tu, n, "open_wmemstream") ||
+             name_is(tu, n, "fopen64") || name_is(tu, n, "tmpfile64") ||
+             name_is(tu, n, "fmemopen") || name_is(tu, n, "fopencookie") ||
+             name_is(tu, n, "popen") || name_is(tu, n, "opendir") ||
+             name_is(tu, n, "fdopendir") || name_is(tu, n, "setmntent") ||
+             name_is(tu, n, "wcsdup") || name_is(tu, n, "tempnam") ||
+             name_is(tu, n, "canonicalize_file_name") ||
+             name_is(tu, n, "get_current_dir_name") || name_is(tu, n, "backtrace_symbols"))
       s->builtin = B_OWNRET;
-    else if (name_is(tu, n, "free") || name_is(tu, n, "fclose"))
+    else if (name_is(tu, n, "free") || name_is(tu, n, "fclose") || name_is(tu, n, "pclose") ||
+             name_is(tu, n, "closedir") || name_is(tu, n, "endmntent") ||
+             name_is(tu, n, "free_sized") || name_is(tu, n, "free_aligned_sized") ||
+             name_is(tu, n, "freeaddrinfo") || name_is(tu, n, "freeifaddrs"))
       s->builtin = B_FREE;
     else if (name_is(tu, n, "realloc") || name_is(tu, n, "reallocarray"))
       s->builtin = B_REALLOC;
@@ -507,6 +617,17 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
              name_is(tu, n, "asprintf") || name_is(tu, n, "vasprintf") ||
              name_is(tu, n, "posix_memalign"))
       s->builtin = B_OUTOWN;
+    // a list they allocate, on success (0), for freeaddrinfo / freeifaddrs
+    else if (name_is(tu, n, "getaddrinfo") || name_is(tu, n, "getifaddrs")) {
+      s->builtin = B_OUTOWN;
+      outown = name_is(tu, n, "getaddrinfo") ? 3 : 0;
+      out_new = true;
+    }
+    // a new string when the buffer given is NULL, else that buffer
+    else if (name_is(tu, n, "realpath") || name_is(tu, n, "getcwd")) {
+      s->builtin = B_NULLOWN;
+      s->null_own = name_is(tu, n, "realpath") ? 1 : 0;
+    }
     else if (name_is(tu, n, "scanf") || name_is(tu, n, "fscanf") || name_is(tu, n, "sscanf") ||
              name_is(tu, n, "vscanf") || name_is(tu, n, "vfscanf") || name_is(tu, n, "vsscanf"))
       s->builtin = B_SCANF;
@@ -538,7 +659,7 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
       case B_FREE: keep = own_p0; break;
       case B_REALLOC: keep = own_ret && own_p0; break;
       case B_OUTOWN:
-        keep = s->np > 0 && anns_ref(&s->params, 0)->inner_kind == LENDLE_PK_OWN;
+        keep = outown < s->np && anns_ref(&s->params, outown)->inner_kind == LENDLE_PK_OWN;
         break;
       default: break;
       }
@@ -553,9 +674,20 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
       s->take = 0;
     }
     // *lineptr (*strp, *memptr) is an owned pointer the callee may free,
-    // replace or allocate: as if declared char *own *lineptr
-    if (s->builtin == B_OUTOWN && s->np > 0)
-      anns_at(&s->params, 0)->inner_kind = LENDLE_PK_OWN;
+    // replace or allocate: as if declared char *own *lineptr. *res of
+    // getaddrinfo is out only, set on success: struct addrinfo *own
+    // *uninit on_ok res, with ok_if(0); getifaddrs returns 0 or -1
+    if (s->builtin == B_OUTOWN && outown < s->np) {
+      anns_at(&s->params, outown)->inner_kind = LENDLE_PK_OWN;
+      if (out_new) {
+        anns_at(&s->params, outown)->is_uninit = true;
+        anns_at(&s->params, outown)->when = LENDLE_WHEN_OK;
+        s->ok_rel = outown == 0 ? (uint8_t)REL_ZERO_OR_M1 : LENDLE_REL_EQ;
+        s->ok_k = 0;
+      }
+    }
+    if (s->builtin == B_NULLOWN && (uint32_t)s->null_own >= s->np)
+      s->builtin = B_NONE;
     // the T ** they write, and the string it then points into: strtol's
     // *endptr (always set) into nptr, strtok_r's *saveptr into str,
     // strsep's *stringp into its own old value
@@ -602,6 +734,60 @@ lifetimes(r) static void build_sig(const struct arena *ref(r) A,
   // leaves the allocation alone)
   if (s->builtin == B_REALLOC && s->take >= 0)
     anns_at(&s->params, s->take)->when = LENDLE_WHEN_OK;
+
+  // What a callee lendle can't check may keep (docs/core.md, "Calls
+  // lendle can't see"). A declaration lendle trusts without seeing the
+  // code (a system header's, or an unsafe file's) and that says nothing
+  // about its pointers may keep each of them, unless it points to const
+  // data that can't hold a pointer (or to const void: bytes); C library
+  // functions keep only what
+  // the table above says. A `...` keeps what is passed in it, unless the
+  // function only reads it (a format attribute, the C library), even when
+  // the user redeclares it with annotations. #pragma lendle borrows says
+  // a header's functions only borrow. A handle (a pointer to a struct the
+  // program can't see into) is the library's own memory: not kept.
+  s->keep = u8s_znew(A, b->params.n + 1);
+  bool trusted_decl = (b->system || b->unsafe_file) && !b->annotated && !b->lends;
+  bool libc = b->libc && (b->system || b->system_first) && !b->unsafe_file;
+  for (uint32_t i = 0; i < s->np && trusted_decl; i++) {
+    const struct ann *a = anns_ref(&s->params, i);
+    // a struct by value: the pointers in it may be kept
+    if (!a->is_ptr && !libc && a->rec >= 0 && type_holds_ptr(tu, ir_id(b->params, i), 0))
+      *u8s_at(&s->keep, i) = KEEP_CONTENTS;
+    if (!a->is_ptr || a->fn_ptr || a->kind != LENDLE_PK_NONE)
+      continue;
+    lendle_id pt = ir_type(tu->types, ir_id(b->params, i))->pointee;
+    // (const void *: bytes, as write's buffer; the callee has no type to
+    // find a pointer in them by)
+    bool bytes = pt >= 0 && ir_type(tu->types, pt)->is_void;
+    if (libc)
+      *u8s_at(&s->keep, i) = libc_keeps(tu, b->name, i);
+    else if (!type_opaque(tu, pt) && (!a->pointee_const || (!bytes && type_holds_ptr(tu, pt, 0))))
+      *u8s_at(&s->keep, i) = KEEP_SELF;
+  }
+  // A C library function that returns 0 on success keeps nothing when it
+  // fails (pthread_create, setvbuf, putenv): an owner moves in only on
+  // success, so the caller may free it when the call fails.
+  static const char *const keeps_on_ok[] = {
+      "pthread_create", "thrd_create", "pthread_setspecific", "tss_set",
+      "pthread_attr_setstack", "pthread_attr_setstackaddr", "putenv", "setvbuf",
+      "on_exit", "aio_read", "aio_write", "aio_read64", "aio_write64", "aio_fsync",
+      "aio_fsync64"};
+  if (trusted_decl && libc && !s->ret.is_ptr && s->ok_rel == LENDLE_REL_NONE)
+    for (size_t k = 0; k < sizeof keeps_on_ok / sizeof keeps_on_ok[0]; k++)
+      if (name_is(tu, b->name, keeps_on_ok[k])) {
+        for (uint32_t i = 0; i < s->np; i++)
+          if (u8s_get(&s->keep, i) == KEEP_SELF)
+            anns_at(&s->params, i)->when = LENDLE_WHEN_OK;
+        s->ok_rel = LENDLE_REL_EQ;
+        s->ok_k = 0;
+      }
+  // (hsearch's ENTRY, a struct by value: the pointers in it)
+  for (uint32_t i = 0; i < s->np && trusted_decl && libc; i++)
+    if (!anns_ref(&s->params, i)->is_ptr && libc_keeps(tu, b->name, i) != KEEP_NONE)
+      *u8s_at(&s->keep, i) = KEEP_CONTENTS;
+  s->va_keep = b->variadic && b->format == LENDLE_FMT_NONE && !libc && !b->lends &&
+               (trusted_decl || (b->annotated && b->system_first));
 
   // Defaults for checked code: an unannotated pointer parameter is a
   // borrow with a fresh lifetime, shared if it points to const and mutable

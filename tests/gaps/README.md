@@ -22,7 +22,8 @@ flip when the checker changes:
 Status (2026-12-19): all three false positives are fixed (`f01`-`f03`
 are clean), and so are the holes `h01`-`h04`, `h06`-`h12`, `h14`-`h17`,
 `h19`, `h20`, `h25`-`h29` and `k02`. Partly fixed: `h05` (not d),
-`h13` (not b), `h18` (a only). Still open: `h21`-`h24`, `k01`, `k03`-`k06`.
+`h13` (not b), `h18` (a only). Still open: `h21`-`h24`, `k01`, `k03`-`k05`
+(`k06` was fixed later, with the `m` cases).
 The top-level README's "Known gaps from the Rust review" says why for
 each.
 
@@ -346,3 +347,22 @@ reported. Blocks, functions and files keep reporting nothing inside.
 
 Still open: `k13` (a raw pointer laundered through an integer variable,
 `memcpy` or a union; listed with `h23`) and `d06` (by design, as Rust).
+
+## Calls lendle can't see
+
+Functions lendle doesn't check (declared in system headers or unsafe
+code) were taken to give back every pointer they were given, which let a
+pointer they keep dangle (`docs/core.md`, "Calls lendle can't see").
+`m_lib.h` is a library header modelled on a common HTTP client's. The
+`m` cases:
+
+* `m01` (fixed): C library functions that keep a pointer (`setvbuf`,
+  `putenv`, `pthread_create`);
+* `m02` (fixed): a library variadic setter that keeps the buffer it is
+  given, with the raw-pointer way to free it after the handle;
+* `m03` (known): a library function's result the caller must free;
+* `m04` (known, by design): a library keeping a `const char *`;
+* `m05` (known): a library function declared by a prototype copied into
+  checked code.
+
+`k06` (trusted callees that keep pointers) is fixed with them.

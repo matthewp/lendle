@@ -21,6 +21,10 @@ struct PragmaInfo {
   std::set<clang::FileID> unsafeFiles;            // #pragma lendle unsafe(file)
   std::set<clang::FileID> boundsFiles;            // #pragma lendle bounds
   std::set<clang::FileID> noBoundsFiles;          // #pragma lendle no_bounds
+  // #pragma lendle borrows: the files whose functions only borrow their
+  // pointer arguments (the file the pragma is in, or the header it names)
+  std::set<clang::FileID> borrowsFiles;
+  std::set<const clang::FileEntry *> borrowsHeaders;
   std::vector<clang::SourceLocation> unsafeLocs;  // the unsafe / unchecked macros
   // for each, where the unsafe macro was written when that is inside
   // another macro's body (`#define SET(n, p) do { unsafe (n)->prev = (p); }

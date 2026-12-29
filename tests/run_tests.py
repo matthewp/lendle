@@ -119,8 +119,45 @@ def lendle_args(path):
     return []
 
 
+def isystem_args():
+    return [a for d in os.environ.get("LENDLE_TEST_ISYSTEM", "").split(os.pathsep) if d
+            for a in ("-isystem", d)]
+
+
+def clang_args(path):
+    """A file's own compiler flags (`// clang-args: -include stubs/zlib.h`;
+    paths relative to the repository), plus -isystem for each directory in
+    LENDLE_TEST_ISYSTEM (a library's headers installed somewhere else)."""
+    extra = isystem_args()
+    try:
+        with open(path) as f:
+            for line in f:
+                m = re.match(r"\s*// clang-args: (.*)$", line)
+                if m:
+                    return extra + [a if a.startswith("-") or not os.path.exists(os.path.join(ROOT, a))
+                                    else os.path.join(ROOT, a) for a in m.group(1).split()]
+    except OSError:
+        pass
+    return extra
+
+
+def needs_header(path):
+    """The library header a file needs (`// needs-header: zlib.h`), if it
+    isn't installed: such a file is skipped."""
+    with open(path) as f:
+        for line in f:
+            m = re.match(r"\s*// needs-header: (\S+)$", line)
+            if m:
+                src = "#include <%s>\n" % m.group(1)
+                p = subprocess.run([CLANG, "-fsyntax-only", "-x", "c", "-", *isystem_args()],
+                                   input=src, capture_output=True, text=True)
+                if p.returncode != 0:
+                    return m.group(1)
+    return None
+
+
 def run_checker(path, variant):
-    args = [LENDLE, path, *lendle_args(path), "--", "-I" + INCLUDE]
+    args = [LENDLE, path, *lendle_args(path), "--", "-I" + INCLUDE, *clang_args(path)]
     if variant:
         args.append("-D" + variant)
     limit = time_limit(path)
@@ -391,6 +428,19 @@ def main():
         print("gap cases (tests/gaps)")
     for f in gapfiles:
         check_file(os.path.join(gapdir, f), "gaps/" + f)
+    # The stub headers (stubs/), on code that uses the library, where its
+    # own header is installed
+    stubdir = os.path.join(ROOT, "tests", "stubs")
+    stubfiles = sorted(f for f in os.listdir(stubdir) if f.endswith(".c")
+                       and (not only or "stubs" in only or any(o in f for o in only)))
+    if stubfiles:
+        print("stub headers (stubs/)")
+    for f in stubfiles:
+        missing = needs_header(os.path.join(stubdir, f))
+        if missing:
+            record(f"stubs/{f} [skipped: no <{missing}>]", True)
+        else:
+            check_file(os.path.join(stubdir, f), "stubs/" + f)
     # The primitive x place-kind matrix (tools/matrix.py, docs/core.md)
     if not only or "matrix" in only:
         mdir = os.path.join(ROOT, "build", "matrix")

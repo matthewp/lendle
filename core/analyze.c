@@ -252,6 +252,10 @@ struct lifetimes(r) fa {
                                       // only stop moves (borrows are checked
                                       // against the other arguments in call)
   lendle_loc held_loc;
+  // the callee a kept argument goes to (check_kept), and whether through
+  // its `...`
+  lendle_id kept_callee;
+  bool kept_va;
   const struct iset *ref(r) access_except; // loans access() doesn't check against
   bool moving_fresh; // the move being made returns fresh memory (sig->ret_mem)
   bool lend_uninit; // the borrow being made is for a T *uninit parameter: its
@@ -2061,6 +2065,7 @@ static struct rset rel_set(uint8_t rel, int64_t k) {
   case LENDLE_REL_LE: s.hi = k; break;
   case LENDLE_REL_GT: s.lo = k == INT64_MAX ? k : k + 1; break;
   case LENDLE_REL_GE: s.lo = k; break;
+  case REL_ZERO_OR_M1: s.lo = s.hi = 0; break;
   default: break;
   }
   return s;
@@ -2094,6 +2099,12 @@ static uint8_t outcome(struct rset e, struct rset p) {
 // it), so `n < 0` tests failure exactly (f10).
 static uint8_t status_outcome(struct rset e, uint8_t prel, int64_t pk) {
   struct rset p = rel_set(prel, pk);
+  // (0 or -1 and nothing else: whichever of the two E holds)
+  if (prel == REL_ZERO_OR_M1) {
+    bool has0 = e.ne ? e.lo != 0 : e.lo <= 0 && 0 <= e.hi;
+    bool has_m1 = e.ne ? e.lo != -1 : e.lo <= -1 && -1 <= e.hi;
+    return has0 && !has_m1 ? OUT_OK : has_m1 && !has0 ? OUT_ERR : OUT_UNKNOWN;
+  }
   if (prel == LENDLE_REL_NE && pk < 0 && !e.ne) {
     bool has_k = e.lo <= pk && pk <= e.hi, has_pos = e.hi >= 0;
     if (has_k && !has_pos)
@@ -3944,7 +3955,22 @@ lifetimes(r) static void lt_mismatch(struct LT(fa, r) *F, lendle_loc loc, int ki
 
 // Loans escaping the function, through the return value (ret) or a store
 // into memory the caller can see, must have one of the allowed lifetimes.
-enum { ESC_STORE, ESC_RETURN, ESC_STATIC, ESC_REGION, ESC_REGION_OUT, ESC_OUT };
+enum { ESC_STORE, ESC_RETURN, ESC_STATIC, ESC_REGION, ESC_REGION_OUT, ESC_OUT, ESC_KEPT };
+
+// A kept argument (ESC_KEPT, check_kept) that points to WHAT, which
+// doesn't live for the whole program.
+lifetimes(r) static bool kept_err(struct LT(fa, r) *F, lendle_loc loc, const char *what,
+                                  const char *name) {
+  struct LT(sbuf, r) b = {NULL, 0, 0};
+  sb_add(F->A, &b, what);
+  if (name) {
+    sb_add(F->A, &b, "'");
+    sb_add(F->A, &b, name);
+    sb_add(F->A, &b, "'");
+  }
+  return err(F, loc, F->kept_va ? LENDLE_D_MayKeepVa : LENDLE_D_MayKeep, 2, b.s,
+             callee_name(F, F->kept_callee, "the callee"));
+}
 
 lifetimes(r) static bool arena_param(struct LT(fa, r) *F, const struct LT(sig, r) *s, int32_t i);
 
@@ -3973,6 +3999,10 @@ lifetimes(r) static void check_escape(struct LT(fa, r) *F, const struct iset *ls
   bool outp = how == ESC_OUT;
   if (outp)
     how = ESC_STORE;
+  // ESC_KEPT: given to a callee that may keep it (check_kept): 'static
+  bool kept = how == ESC_KEPT;
+  if (kept)
+    how = ESC_STATIC;
   bool ret = how == ESC_RETURN, st = how == ESC_STATIC, rg = how == ESC_REGION;
   int kLocal = ret  ? LENDLE_D_ReturnLocal
                : st ? LENDLE_D_StaticLocal
@@ -3997,11 +4027,15 @@ lifetimes(r) static void check_escape(struct LT(fa, r) *F, const struct iset *ls
     if (L.region >= 0) {
       if (rg && !out)
         continue; // a region opened here, in a place of this function: fine
-      err(F, loc, rg ? LENDLE_D_StoreRegion : kRegion, 0, NULL, NULL);
+      if (kept)
+        kept_err(F, loc, "region memory", NULL);
+      else
+        err(F, loc, rg ? LENDLE_D_StoreRegion : kRegion, 0, NULL, NULL);
       return;
     }
     if (L.param == VA_LOAN) {
-      if (err(F, loc, kLt, 2, lt_name(F->T, L.lt), lt_name(F->T, first)))
+      if (kept ? kept_err(F, loc, "a pointer read with va_arg", NULL)
+               : err(F, loc, kLt, 2, lt_name(F->T, L.lt), lt_name(F->T, first)))
         note(F, L.loc, LENDLE_N_Info, 1,
              "a pointer read with va_arg is only borrowed for the call: pass it as a named "
              "parameter with a lifetime to keep it");
@@ -4011,7 +4045,10 @@ lifetimes(r) static void check_escape(struct LT(fa, r) *F, const struct iset *ls
       if (L.lt != s_static && !lt_in(allowed, L.lt) &&
           !(L.lt == F->T->s_region && region_outlives_any(F, allowed)) &&
           !(ret && arg_outlives_any(F, L.lt, allowed))) {
-        lt_mismatch(F, loc, kLt, L.lt, first);
+        if (kept)
+          kept_err(F, loc, "a borrow with lifetime ", lt_name(F->T, L.lt));
+        else
+          lt_mismatch(F, loc, kLt, L.lt, first);
         return;
       }
       continue;
@@ -4049,25 +4086,35 @@ lifetimes(r) static void check_escape(struct LT(fa, r) *F, const struct iset *ls
         uint32_t pi = (uint32_t)ir_var(vars, root)->param;
         if (pi < self->np && i32s_get(&self->plt, pi) != s_static &&
             !lt_in(allowed, i32s_get(&self->plt, pi))) {
-          lt_mismatch(F, loc, kLt, i32s_get(&self->plt, pi), first);
+          if (kept)
+            kept_err(F, loc, "a borrow with lifetime ", lt_name(F->T, i32s_get(&self->plt, pi)));
+          else
+            lt_mismatch(F, loc, kLt, i32s_get(&self->plt, pi), first);
           return;
         }
         continue;
       }
       if (viaDeref && ann_own(&ra)) {
-        err(F, loc, kOwned, 1, var_name(F, root), NULL);
+        if (kept)
+          kept_err(F, loc, "data owned by ", var_name(F, root));
+        else
+          err(F, loc, kOwned, 1, var_name(F, root), NULL);
         return;
       }
     }
     if (viaDeref && ann_borrow(&ra))
       continue; // its own loans are in the set too
     if (viaDeref && ann_own(&ra)) {
-      err(F, loc, kOwned, 1, var_name(F, root), NULL);
+      if (kept)
+        kept_err(F, loc, "data owned by ", var_name(F, root));
+      else
+        err(F, loc, kOwned, 1, var_name(F, root), NULL);
       return;
     }
     if (viaDeref)
       continue;
-    if (err(F, loc, kLocal, 1, place_name(F, L.place), NULL)) {
+    if (kept ? kept_err(F, loc, "local variable ", place_name(F, L.place))
+             : err(F, loc, kLocal, 1, place_name(F, L.place), NULL)) {
       struct lendle_vars vars = F->vars;
       note(F, ir_var(vars, root)->loc, LENDLE_N_DeclaredHere, 1, var_name(F, root));
     }
@@ -4085,6 +4132,19 @@ lifetimes(r) static void check_return_loans(struct LT(fa, r) *F, const struct is
 lifetimes(r) static void check_static(struct LT(fa, r) *F, const struct iset *ls, lendle_loc loc) {
   lendle_id s_static = F->T->s_static;
   check_escape(F, ls, idlist_one(&s_static), loc, ESC_STATIC);
+}
+
+// A pointer given to a callee that may keep it (enum keep; docs/core.md,
+// "Calls lendle can't see"): what it carries (LS) must live for the whole
+// program, as for a ref(static) parameter. VA: through the `...`.
+lifetimes(r) static void check_kept(struct LT(fa, r) *F, const struct iset *ls, lendle_loc loc,
+                                    lendle_id callee, bool va) {
+  if (!F->reporting || !iset_size(ls))
+    return;
+  lendle_id s_static = F->T->s_static;
+  F->kept_callee = callee;
+  F->kept_va = va;
+  check_escape(F, ls, idlist_one(&s_static), loc, ESC_KEPT);
 }
 
 // A borrow given to a ref(region) field or variable, or to a ref(region)
@@ -5646,6 +5706,7 @@ static const struct sig no_sig = {.name = CALLEE_FNPTR,
                                   .take = -1,
                                   .out_i = -1,
                                   .out_src = -1,
+                                  .null_own = -1,
                                   .ret_mem = RM_NONE};
 
 // The callee's implicit 'region outlives lifetime x: a borrowed parameter
@@ -5925,7 +5986,7 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
         // (in the `...` of a function not known to only lend: as an owner
         // there, h67, h75)
         if (direct && !(i < sig->np) && sig->variadic && !sig->system &&
-            sig->format == LENDLE_FMT_NONE && F->reporting) {
+            sig->format == LENDLE_FMT_NONE && !sig->va_keep && F->reporting) {
           struct LT(sbuf, r) b = {NULL, 0, 0};
           sb_add(F->A, &b, v.has_place ? "'" : "the result of '");
           sb_add(F->A, &b,
@@ -5964,6 +6025,7 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
         // (va_arg into an owner), and nothing says so (fail closed, h67).
         // What it holds afterwards is unknown, so nothing follows on.
         if (direct && sig->variadic && !sig->system && sig->format == LENDLE_FMT_NONE &&
+            !sig->va_keep &&
             (ann_own(&v.ann) || v.k == V_OWN || v.own_temp) && v.k != V_NULL && !v.derived) {
           if (F->reporting)
           {
@@ -5980,6 +6042,34 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
           }
           continue;
         }
+      }
+      // a callee that may keep what it is given (enum keep; docs/core.md,
+      // "Calls lendle can't see"): a pointer it keeps must live for the
+      // whole program, or be an owner, which moves in (with what it holds)
+      uint8_t kp = known ? u8s_get(&sig->keep, i)
+                   : direct && sig->va_keep ? (uint8_t)KEEP_SELF
+                                            : (uint8_t)KEEP_NONE;
+      if (v.rawp || (ir_node(nodes, arg)->flags & LENDLE_F_NPC) || v.k == V_NULL)
+        kp = KEEP_NONE;
+      // (in the `...`, by the argument's type, as for a named parameter: a
+      // library's handle is its own memory, and const data that holds no
+      // pointer, or const void, is only read)
+      if (!known && kp != KEEP_NONE && ir_node(nodes, arg)->type >= 0) {
+        const struct lendle_type *at = ir_type(F->tu->types, ir_node(nodes, arg)->type);
+        lendle_id apt = at->is_ptr && !at->fn_ptr ? at->pointee : -1;
+        if (apt >= 0 &&
+            (type_opaque(F->tu, apt) ||
+             (at->pointee_const && (ir_type(F->tu->types, apt)->is_void ||
+                                    !type_holds_ptr(F->tu, apt, 0)))))
+          kp = KEEP_NONE;
+      }
+      if (kp == KEEP_SELF && pa.is_ptr && !ann_raw(&pa) &&
+          (ann_own(&v.ann) || v.k == V_OWN || v.own_temp) && !v.derived) {
+        check_kept(F, v.inner, aloc, sig->name, !known);
+        struct dest d = {DEST_PARAM, sig->name};
+        flow_own(F, S, &v, d, aloc);
+        moved = true;
+        continue;
       }
       // a raw parameter: nothing is lent or moved (the callee keeps no
       // loan and takes nothing; docs/core.md, "Raw pointers")
@@ -6044,6 +6134,10 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
         *isets_at(&argLoans, i) = flow_borrow(F, S, &v, mutDest, arg, aloc, ivecs_at(&created, i));
         F->lend_uninit = false;
         *bools_at(&createdMut, i) = mutDest;
+        if (kp != KEEP_NONE)
+          check_kept(F,
+                     kp == KEEP_SELF ? iset_union(A, isets_get(&argLoans, i), v.inner) : v.inner,
+                     aloc, sig->name, !known);
         // &owner for a checked T ** parameter: the callee may put a borrowed
         // pointer where the caller keeps an owner (Rust: &mut Box<T> isn't
         // &mut &T)
@@ -6122,6 +6216,9 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
           lt_union(A, &byLt, idlist_get(idlists_ref(&sig->pargs, i), j), v.inner);
       if (known && reaches_region(F, &pa))
         rgn = iset_union(A, rgn, region_loans(F, v.inner));
+      // a struct by value: the pointers in it may be kept
+      if (kp != KEEP_NONE)
+        check_kept(F, iset_union(A, v.outer, v.inner), aloc, sig->name, !known);
       if (v.own_temp && F->reporting)
         err(F, aloc, LENDLE_D_OwnTempBorrowed, 1, callee_name(F, v.callee, ""), NULL);
     } while (0);
@@ -6444,6 +6541,13 @@ lifetimes(r) static struct LT(absval, r) call(struct LT(fa, r) *F,
       // T *ref(a) *mut(b) result: what it points to holds borrows of a
       if (sig->rilt != LT_NONE && sig->rilt != F->T->s_static && sig->rilt != F->T->s_region)
         res.inner = iset_union(A, res.inner, lt_get_implied(A, sig, &byLt, sig->rilt));
+    } else if (direct && sig->builtin == B_NULLOWN && (uint32_t)sig->null_own < na &&
+               (ir_node(nodes, ir_id(n->list, 2 * (uint32_t)sig->null_own))->flags &
+                LENDLE_F_NPC)) {
+      // realpath(path, NULL): a new string, the caller's to free
+      res.k = V_OWN;
+      res.own_temp = true;
+      res.ann.kind = LENDLE_PK_OWN;
     } else {
       res.k = V_RAW;
       res.outer = allPtrLoans;
@@ -8480,11 +8584,23 @@ lifetimes(r) static void dataflow(struct LT(fa, r) *F) {
 
 // An expression whose value is a fresh owned pointer: a call to a
 // function returning own (malloc, strdup, ...), through casts and ?:.
+// realpath(path, NULL) and the like (B_NULLOWN): a call whose result is
+// owned because it was given NULL for its buffer.
+lifetimes(r) static bool null_own_call(const struct LT(fa, r) *F, int32_t e) {
+  const struct lendle_node *n = ir_node(F->nodes, e);
+  if (n->kind != LENDLE_N_CALL || n->sig < 0)
+    return false;
+  const struct LT(sig, r) *sg = sigs_ref(F->sigs, n->sig);
+  if (sg->builtin != B_NULLOWN || sg->null_own < 0 || (uint32_t)sg->null_own >= n->list.n / 2)
+    return false;
+  return (ir_node(F->nodes, ir_id(n->list, 2 * (uint32_t)sg->null_own))->flags & LENDLE_F_NPC) != 0;
+}
+
 lifetimes(r) static bool owned_source(const struct LT(fa, r) *F, int32_t e) {
   while (e >= 0) {
     const struct lendle_node *n = ir_node(F->nodes, e);
     if (n->kind == LENDLE_N_CALL)
-      return n->sig >= 0 && ann_own(&sigs_ref(F->sigs, n->sig)->ret);
+      return n->sig >= 0 && (ann_own(&sigs_ref(F->sigs, n->sig)->ret) || null_own_call(F, e));
     if (n->kind == LENDLE_N_COND)
       return owned_source(F, n->a) || owned_source(F, n->b);
     bool cast = (n->kind == LENDLE_N_ICAST || n->kind == LENDLE_N_ECAST) &&

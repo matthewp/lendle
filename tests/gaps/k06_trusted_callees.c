@@ -1,5 +1,10 @@
-// KNOWN (README: trusted callees are assumed not to keep the pointers they
-// are given; only the listed libc functions own or consume).
+// k06 FIXED: a callee lendle can't check may keep a pointer it is given
+// unless it is a C library function that doesn't (strtok does: the owner
+// moves in, as into any function that may keep it), and opendir/closedir
+// are in the table (docs/core.md, "Calls lendle can't see").
+// KNOWN before (README: trusted callees were assumed not to keep the
+// pointers they are given; only the listed libc functions owned or
+// consumed).
 #define _DEFAULT_SOURCE
 #include <dirent.h>
 #include <stdio.h>
@@ -14,7 +19,7 @@ void stale_strtok(void) {
     return;
   char *t = strtok(buf, " ");
   (void)t;
-  free(buf); // known-gap: cannot free 'buf' because it is borrowed
+  free(buf); // expect-error: use of moved value 'buf'
   t = strtok(NULL, " "); // walks the freed buffer
   if (t)
     puts(t);
@@ -27,7 +32,7 @@ void dir_misuse(const char *path) {
   if (!d)
     return;
   closedir(d);
-  (void)readdir(d); // use after close // known-gap: use of
+  (void)readdir(d); // use after close // expect-error: use of
   DIR *e = opendir(path); // never closed
   (void)e;
-} // known-gap: 'e' leaks
+} // expect-error: 'e' leaks
