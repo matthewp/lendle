@@ -154,15 +154,21 @@ Ownership and borrows are still checked.</dd>
 <dt><code>unsafe</code></dt>
 <dd>Before a block: no diagnostics inside, though its moves and frees
 still count. Before a statement: the statement may use raw pointers,
-index and do pointer arithmetic, and
-do what lendle says it can&rsquo;t follow (the
+index and do pointer arithmetic, pass a library a pointer it may keep,
+and do what lendle says it can&rsquo;t follow (the
 <code>[raw-deref]</code>, <code>[bounds]</code>,
-<code>[slice-field]</code> and <code>[untracked-*]</code> errors); every
+<code>[slice-field]</code>, <code>[may-keep]</code> and
+<code>[untracked-*]</code> errors); every
 other error on it is still reported, and a variable it declares is
 checked from there on. Before a function: its body isn&rsquo;t checked
 and its signature is trusted. <code>#pragma lendle unsafe(file)</code>:
 the whole file. Inside a macro&rsquo;s body, <code>unsafe</code> covers
 the whole use of the macro.</dd>
+<dt><code>#pragma lendle borrows</code> [<code>&lt;</code><i>header</i><code>&gt;</code> | <code>"</code><i>header</i><code>"</code>]</dt>
+<dd>The functions declared in <i>header</i> (found as
+<code>#include</code> would find it), or with no argument in this file,
+only borrow the pointers they are given, those in <code>...</code>
+included: none keeps one after it returns.</dd>
 </dl>
 
 <h2>DEFAULTS</h2>
@@ -197,9 +203,20 @@ an error otherwise.</dd>
 <dt><code>main</code>&rsquo;s parameters</dt>
 <dd>Plain pointers, borrowed from no one.</dd>
 <dt>system headers, <code>unsafe</code> declarations</dt>
-<dd>Trusted: a call borrows its pointer arguments for the call, and a
-returned pointer may borrow from all of them. The C library&rsquo;s
-allocation, string and stdio functions have built-in rules.</dd>
+<dd>Trusted: a call borrows its pointer arguments, and a returned
+pointer may borrow from all of them. The C library&rsquo;s allocation,
+string and stdio functions have built-in rules, and its functions give
+the pointers back when they return, except those known to keep one
+(<code>setvbuf</code>, <code>putenv</code>, <code>pthread_create</code>
+and the like). Another library&rsquo;s function may keep each pointer
+it is given (and a variadic one what its <code>...</code> is given,
+unless it has a <code>format</code> attribute), so it must be an owner,
+which moves in, or static data; not kept are pointers to
+<code>const</code> data with no pointers in it, <code>const void
+*</code>, handles (pointers to an undefined struct or a
+<code>void</code> typedef) and function pointers. An annotated
+redeclaration or <code>#pragma lendle borrows</code> says
+otherwise.</dd>
 </dl>
 
 <h2>DIAGNOSTICS</h2>
@@ -217,7 +234,7 @@ through one of two places, or read with <code>va_arg</code>.</dd>
 <dt>[untracked-effect]</dt>
 <dd>An <code>uninit</code>, <code>drop</code> or <code>clear</code>
 effect on such a place; an owner passed in the <code>...</code> of a
-function not known only to lend it; an <code>__atomic</code> builtin on a
+checked variadic function with no <code>format</code> attribute; an <code>__atomic</code> builtin on a
 pointer.</dd>
 <dt>[untracked-fnptr]</dt>
 <dd>A function pointer whose function can&rsquo;t be told.</dd>
@@ -235,6 +252,9 @@ that names no such field or slice type.</dd>
 reassigns, steps or indexes.</dd>
 <dt>[nesting-depth]</dt>
 <dd>Owned fields nested more than 64 structs deep by value.</dd>
+<dt>[may-keep]</dt>
+<dd>A pointer that isn&rsquo;t an owner or static data, passed where a
+library function may keep it after the call.</dd>
 <dt>[raw-deref]</dt>
 <dd>Reading or writing through a raw pointer, making an owner or a
 borrow of one, or using a pointer to a raw pointer as a pointer to an
@@ -322,7 +342,10 @@ Error while processing words.c.
 
 <h2>BUGS</h2>
 <p>Checking is one function at a time: callees are trusted
-to keep the promises in their declarations. Ownership is tracked for the
+to keep the promises in their declarations. A library function is
+assumed not to keep a pointer to <code>const</code> data with no
+pointers in it, and a pointer it returns is a borrow until it is
+declared <code>own</code>. Ownership is tracked for the
 outermost pointer of each place, so <code>char *own *own</code>
 isn&rsquo;t tracked per element, and the elements of an array are one
 place. Globals aren&rsquo;t tracked. Two named lifetimes are unrelated.

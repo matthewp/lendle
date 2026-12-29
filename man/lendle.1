@@ -1,5 +1,5 @@
 .\" Made from site/src/pages/lendle.1.html by tools/man.py; edit that.
-.TH LENDLE 1 2026-12-27 Lendle "General Commands Manual"
+.TH LENDLE 1 2026-12-29 Lendle "General Commands Manual"
 .SH NAME
 lendle \- check C for ownership, borrowing and bounds errors
 .SH SYNOPSIS
@@ -170,13 +170,18 @@ Ownership and borrows are still checked.
 \fBunsafe\fR
 Before a block: no diagnostics inside, though its moves and frees still count.
 Before a statement: the statement may use raw pointers, index and do pointer
-arithmetic, and do what lendle says it can't follow (the \fB[raw\-deref]\fR,
-\fB[bounds]\fR, \fB[slice\-field]\fR and \fB[untracked\-*]\fR errors); every
-other error on it is still reported, and a variable it declares is checked from
-there on.
+arithmetic, pass a library a pointer it may keep, and do what lendle says it
+can't follow (the \fB[raw\-deref]\fR, \fB[bounds]\fR, \fB[slice\-field]\fR,
+\fB[may\-keep]\fR and \fB[untracked\-*]\fR errors); every other error on it is
+still reported, and a variable it declares is checked from there on.
 Before a function: its body isn't checked and its signature is trusted.
 \fB#pragma lendle unsafe(file)\fR: the whole file.
 Inside a macro's body, \fBunsafe\fR covers the whole use of the macro.
+.TP
+\fB#pragma lendle borrows\fR [\fB<\fIheader\fB>\fR | \fB"\fIheader\fB"\fR]
+The functions declared in \fIheader\fR (found as \fB#include\fR would find it),
+or with no argument in this file, only borrow the pointers they are given, those
+in \fB...\fR included: none keeps one after it returns.
 .SH DEFAULTS
 An unannotated pointer means:
 .TP
@@ -215,9 +220,17 @@ Not tracked, unless it is declared \fBown\fR.
 Plain pointers, borrowed from no one.
 .TP
 system headers, \fBunsafe\fR declarations
-Trusted: a call borrows its pointer arguments for the call, and a returned
-pointer may borrow from all of them.
-The C library's allocation, string and stdio functions have built-in rules.
+Trusted: a call borrows its pointer arguments, and a returned pointer may borrow
+from all of them.
+The C library's allocation, string and stdio functions have built-in rules, and
+its functions give the pointers back when they return, except those known to
+keep one (\fBsetvbuf\fR, \fBputenv\fR, \fBpthread_create\fR and the like).
+Another library's function may keep each pointer it is given (and a variadic one
+what its \fB...\fR is given, unless it has a \fBformat\fR attribute), so it must
+be an owner, which moves in, or static data; not kept are pointers to
+\fBconst\fR data with no pointers in it, \fBconst void *\fR, handles (pointers
+to an undefined struct or a \fBvoid\fR typedef) and function pointers.
+An annotated redeclaration or \fB#pragma lendle borrows\fR says otherwise.
 .SH DIAGNOSTICS
 Each error is one line, \fIfile\fR:\fIline\fR:\fIcolumn\fR: \fBerror:\fR
 \fImessage\fR, followed by notes with their own locations: where the borrow was
@@ -233,8 +246,8 @@ of two places, or read with \fBva_arg\fR.
 .TP
 [untracked\-effect]
 An \fBuninit\fR, \fBdrop\fR or \fBclear\fR effect on such a place; an owner
-passed in the \fB...\fR of a function not known only to lend it; an
-\fB__atomic\fR builtin on a pointer.
+passed in the \fB...\fR of a checked variadic function with no \fBformat\fR
+attribute; an \fB__atomic\fR builtin on a pointer.
 .TP
 [untracked\-fnptr]
 A function pointer whose function can't be told.
@@ -253,6 +266,10 @@ out-parameter) that the body reassigns, steps or indexes.
 .TP
 [nesting\-depth]
 Owned fields nested more than 64 structs deep by value.
+.TP
+[may\-keep]
+A pointer that isn't an owner or static data, passed where a library function
+may keep it after the call.
 .TP
 [raw\-deref]
 Reading or writing through a raw pointer, making an owner or a borrow of one, or
@@ -346,6 +363,9 @@ Error while processing words.c.
 .SH BUGS
 Checking is one function at a time: callees are trusted to keep the promises in
 their declarations.
+A library function is assumed not to keep a pointer to \fBconst\fR data with no
+pointers in it, and a pointer it returns is a borrow until it is declared
+\fBown\fR.
 Ownership is tracked for the outermost pointer of each place, so \fBchar *own
 *own\fR isn't tracked per element, and the elements of an array are one place.
 Globals aren't tracked.

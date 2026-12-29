@@ -1400,6 +1400,12 @@ void print_lines(const struct arena *a, FILE *f)
 </pre></figure>
 <pre class=terminal>
 $ lendle lines.c -- -Iinclude
+lines.c:15:7: error: open regions differ between the paths that meet here
+   15 |       continue;
+      |       ^
+lines.c:10:16: note: this region is open on one path but not the other
+   10 |     size_t m = arena_mark(a);
+      |                ^
 lines.c:17:5: error: region released while 'first' still points into it
    17 |     arena_release(a, m);
       |     ^
@@ -1409,12 +1415,6 @@ lines.c:11:18: note: allocated from the region here
 lines.c:12:10: note: borrow later used here
    12 |     if (!first)
       |          ^
-lines.c:15:7: error: open regions differ between the paths that meet here
-   15 |       continue;
-      |       ^
-lines.c:10:16: note: this region is open on one path but not the other
-   10 |     size_t m = arena_mark(a);
-      |                ^
 2 errors generated.
 Error while processing lines.c.
 </pre>
@@ -1438,7 +1438,8 @@ frees, borrows) still counts afterwards.</dd>
 <dt><code>unsafe</code> <var>statement</var><code>;</code></dt>
 <dd>One statement, in a block or as the body of an <code>if</code>,
 <code>else</code> or loop. It may use raw pointers (RAW POINTERS), index
-and do pointer arithmetic (BOUNDS), and do
+and do pointer arithmetic (BOUNDS), pass a library a pointer it may
+keep (LIBRARIES), and do
 what lendle reports it can&rsquo;t follow (UNTRACKED ERRORS), and
 nothing more: any other error in it, such as a leak, a use after free or
 a conflicting borrow, is still reported. A variable it declares stays in
@@ -1451,17 +1452,22 @@ declaration.</dd>
 <dd>A file or header: not checked, and its declarations trusted, the way
 a system header&rsquo;s are.</dd>
 </dl>
-<p>A trusted declaration with plain pointers is read the way the C library
-is: a call borrows its pointer arguments for the duration of the call,
-and a pointer it returns may point into any of them. A header you
-don&rsquo;t want to annotate yet, such as a list library&rsquo;s, can be
-trusted whole, and code that uses it is still checked (RAW POINTERS
-below shows how to check a doubly linked list instead):</p>
+<p>A trusted declaration with plain pointers says nothing about what the
+function keeps, so a call to it may keep any pointer it is given, as a
+library function may (LIBRARIES). <code>#pragma lendle
+borrows</code> says the header&rsquo;s functions only borrow their pointer
+arguments for the duration of the call; a pointer one returns may point
+into any of them. A header you don&rsquo;t want to annotate yet, such as
+a list library&rsquo;s, can be trusted whole that way, and code that uses
+it is still checked (RAW POINTERS below shows how to check a doubly
+linked list instead):</p>
 <figure><figcaption>dlist.h</figcaption>
 <pre>
 /* A doubly linked list: every node is pointed to twice, which
-   ownership can't describe, so this header is trusted as written. */
+   ownership can't describe, so this header is trusted as written.
+   Its functions keep no pointer they are given. */
 #pragma lendle unsafe(file)
+#pragma lendle borrows
 #include <stddef.h>
 
 struct node {
@@ -1802,6 +1808,185 @@ $ lendle registry.c -- -Iinclude
 a freed node isn&rsquo;t seen. Keep the raw links few, and the code that
 follows them short.</p>
 
+<h2>LIBRARIES</h2>
+<p>A library&rsquo;s header says nothing <code>lendle</code> can check
+about what its functions do with the pointers you give them, and some
+keep one after the call returns: an HTTP client may keep the body of a
+request until it sends it, a logger the name you gave it. So a function
+declared in a system header that isn&rsquo;t part of the C library may
+keep each pointer it is given, and what you pass it must be an owner,
+which moves in, or data that lives as long as the program. Here
+<code>relay.h</code> stands in for a library installed in a system
+directory (hence <code>-isystem .</code>):</p>
+<figure><figcaption>relay.h</figcaption>
+<pre>
+/* A messaging library's header, installed with the library. */
+typedef struct relay relay;
+enum { RELAY_TOPIC = 1, RELAY_TIMEOUT = 2 };
+
+relay *relay_open(const char *host);
+int relay_set(relay *r, int option, ...);
+int relay_send(relay *r, const char *msg);
+char *relay_last_error(relay *r);
+void relay_close(relay *r);
+</pre></figure>
+<figure><figcaption>send.c</figcaption>
+<pre>
+#include <stdio.h>
+#include <relay.h>
+
+int notify(relay *r, const char *user)
+{
+  char topic[64];
+  snprintf(topic, sizeof topic, "user.%s", user);
+  relay_set(r, RELAY_TOPIC, topic);
+  return relay_send(r, "hello");
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle send.c -- -Iinclude -isystem .
+send.c:8:29: error: 'relay_set' may keep the pointers passed in its '...', but this one points to local variable 'topic': pass an owner, which moves in, or static data; if 'relay_set' only reads them, give it a format attribute or mark its header with #pragma lendle borrows, or write 'unsafe' before the statement [may-keep]
+    8 |   relay_set(r, RELAY_TOPIC, topic);
+      |                             ^
+send.c:6:8: note: 'topic' declared here
+    6 |   char topic[64];
+      |        ^
+1 error generated.
+Error while processing send.c.
+</pre>
+<p>The topic is a local array, gone when <code>notify</code> returns,
+and <code>relay_set</code> may still be holding it. A heap copy moves
+in, so freeing it afterwards is the error:</p>
+<figure><figcaption>keep.c</figcaption>
+<pre>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <relay.h>
+
+int notify(relay *r, const char *user)
+{
+  char *topic = malloc(strlen(user) + 6);
+  if (!topic)
+    return -1;
+  sprintf(topic, "user.%s", user);
+  relay_set(r, RELAY_TOPIC, topic);
+  int rc = relay_send(r, "hello");
+  free(topic);
+  return rc;
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle keep.c -- -Iinclude -isystem .
+keep.c:14:8: error: use of moved value 'topic'
+   14 |   free(topic);
+      |        ^
+keep.c:12:29: note: moved here
+   12 |   relay_set(r, RELAY_TOPIC, topic);
+      |                             ^
+1 error generated.
+Error while processing keep.c.
+</pre>
+<p>Some pointers need nothing, because a library can&rsquo;t sensibly
+keep them or almost never does:</p>
+<ul>
+<li>a pointer to <code>const</code> data with no pointers in it, such as
+<code>const char *msg</code> above, and <code>const void *</code>
+(bytes to read);</li>
+<li>a handle: a pointer to a struct the header doesn&rsquo;t define,
+such as <code>relay *</code>, or to a typedef of <code>void</code>;</li>
+<li>function pointers, NULL, and raw pointers (RAW POINTERS).</li>
+</ul>
+<p>A variadic function keeps what its <code>...</code> is given, with
+the same exceptions, unless it has a <code>format</code> attribute, as
+<code>printf</code>-like functions do. The C library is known: only
+the functions that do keep a pointer, such as <code>setvbuf</code>,
+<code>putenv</code> and <code>pthread_create</code>, are treated as
+keeping one.</p>
+<h3>Saying what a library does</h3>
+<p>If the library&rsquo;s documentation says it copies what it is
+given, say so for the whole header, in the file that includes it. The
+header is named as <code>#include</code> names it, and found the same
+way:</p>
+<figure><figcaption>send_ok.c</figcaption>
+<pre>
+#include <stdio.h>
+#include <relay.h>
+
+/* relay copies what it is given. */
+#pragma lendle borrows <relay.h>
+
+int notify(relay *r, const char *user)
+{
+  char topic[64];
+  snprintf(topic, sizeof topic, "user.%s", user);
+  relay_set(r, RELAY_TOPIC, topic);
+  return relay_send(r, "hello");
+}
+</pre></figure>
+<pre class="terminal pass">
+$ lendle send_ok.c -- -Iinclude -isystem .
+</pre>
+<p><code>#pragma lendle borrows</code> with no header name says the same
+of the file it is in, for a header of your own declarations. For one
+function, redeclare it with annotations after including its header:
+its plain pointers then only borrow, <code>own</code> on a parameter
+says it takes the pointer over, and <code>ref(static)</code> that it
+keeps it for good. A redeclaration can also say what
+<code>lendle</code> can&rsquo;t tell from the header, such as a result
+you must free:</p>
+<figure><figcaption>last_error.c</figcaption>
+<pre>
+#include <stdio.h>
+#include <stdlib.h>
+#include <relay.h>
+#include "lendle.h"
+
+/* From relay's manual: the caller frees the message. */
+char *own relay_last_error(relay *r);
+
+void report(relay *r, int verbose)
+{
+  char *msg = relay_last_error(r);
+  if (!msg)
+    return;
+  if (!verbose)
+    return;
+  fprintf(stderr, "relay: %s\n", msg);
+  free(msg);
+}
+</pre></figure>
+<pre class=terminal>
+$ lendle last_error.c -- -Iinclude -isystem .
+last_error.c:15:5: error: 'msg' leaks: owned pointer is not freed or moved before the end of its scope
+   15 |     return;
+      |     ^
+last_error.c:11:9: note: 'msg' declared here
+   11 |   char *msg = relay_last_error(r);
+      |         ^
+1 error generated.
+Error while processing last_error.c.
+</pre>
+<p>Without the redeclaration, <code>msg</code> would be taken as a
+borrow of <code>r</code> and the leak would go unreported, so declare
+the results you must free. A variadic function&rsquo;s
+<code>...</code> keeps what it is given whatever the redeclaration
+says, unless it has a <code>format</code> attribute or its header is
+marked <code>borrows</code>. For a single call, <code>unsafe</code>
+before the statement permits it.</p>
+<p>Lendle&rsquo;s repository has headers of such declarations for curl
+and zlib in <a href="https://github.com/matthewp/lendle/tree/main/stubs"
+target="_blank">stubs/</a>, used with <code>-include</code>:</p>
+<pre class=terminal>
+$ lendle app.c -- -Iinclude -include stubs/curl.h
+</pre>
+<p>When a library uses a buffer until a later call, such as curl until
+<code>curl_easy_cleanup</code>, and you free it after that, give the
+library a raw pointer, which <code>lendle</code> doesn&rsquo;t track:
+<code>char *raw r = (char *raw)body;</code> gives the owner up, and the
+calls that pass <code>r</code> and later free it are
+<code>unsafe</code> statements.</p>
+
 <h2>BOUNDS</h2>
 <p>Ownership says nothing about how far a pointer reaches.
 <code>p[i]</code> with <code>i</code> past the end reads or writes
@@ -1888,12 +2073,12 @@ int week_total(const int *p)
 </pre></figure>
 <pre class=terminal>
 $ lendle days.c
-days.c:10:14: error: index into 'days' can be out of bounds: its loop takes the index from 0 to 7, and 'days' has 7 elements [bounds]
-   10 |     total -= days[i];
-      |              ^
 days.c:6:15: error: indexing 'p' needs a slice type: lendle can't tell how many elements it points to; index through a slice type's functions (slice_impl), or write 'unsafe' before the statement [bounds]
     6 |     days[i] = p[i];
       |               ^
+days.c:10:14: error: index into 'days' can be out of bounds: its loop takes the index from 0 to 7, and 'days' has 7 elements [bounds]
+   10 |     total -= days[i];
+      |              ^
 2 errors generated.
 Error while processing days.c.
 </pre>
@@ -2303,10 +2488,10 @@ first.c:4:7: error: cannot infer which parameter the pointer returned by 'join' 
 first.c:16:3: error: 'copy_of' returns owned memory, but its return type has no 'own' (an unannotated pointer result is a borrow of its pointer parameter); write 'own' after the '*'
    16 |   return strdup(s);
       |   ^
-first.c:22:14: error: pointer arithmetic on 'p' needs a slice type: lendle can't tell how many elements it points to; go through a slice type's functions (slice_impl), or write 'unsafe' before the statement [bounds]
+first.c:22:14: error: cannot advance owned pointer 'p': free() needs the pointer the allocation returned; advance a borrow of it instead (char *q = p;)
    22 |   for (; *p; p++)
       |              ^
-first.c:22:14: error: cannot advance owned pointer 'p': free() needs the pointer the allocation returned; advance a borrow of it instead (char *q = p;)
+first.c:22:14: error: pointer arithmetic on 'p' needs a slice type: lendle can't tell how many elements it points to; go through a slice type's functions (slice_impl), or write 'unsafe' before the statement [bounds]
 4 errors generated.
 Error while processing first.c.
 </pre>
@@ -2330,6 +2515,12 @@ true anyway.</dd>
 <dt>Out-parameters</dt>
 <dd>A <code>T **</code> that receives an allocation becomes <code>T *own
 *</code>.</dd>
+<dt>Pointers a library may keep</dt>
+<dd>&ldquo;may keep this pointer after the call&rdquo;
+(<code>[may-keep]</code>): if the library copies what it is given, say
+so with <code>#pragma lendle borrows &lt;its.h&gt;</code> or a
+redeclaration; if it keeps it, pass an owner or static data
+(<a href="#libraries">LIBRARIES</a>).</dd>
 <dt>Indexing and pointer arithmetic</dt>
 <dd>&ldquo;needs a slice type&rdquo; (<code>[bounds]</code>): a loop over
 a fixed-size array passes as a counting loop, a buffer and its length
@@ -2435,8 +2626,15 @@ isn&rsquo;t caught (returning one is).</li>
 <li>A status is followed through local variables, <code>?:</code>,
 <code>&amp;&amp;</code> and <code>||</code>, but not through a struct
 field or another function that returns it.</li>
-<li>Callees are trusted to keep their declarations&rsquo; promises; a
-trusted callee is assumed not to keep the pointers it is given.</li>
+<li>Callees are trusted to keep their declarations&rsquo; promises. A
+library function given a pointer to <code>const</code> data with no
+pointers in it, a <code>const void *</code> or a handle is assumed not
+to keep it, a C library function is assumed to keep only the pointers
+it is known to keep, and a pointer a library function returns is taken
+as a borrow of its arguments until it is declared <code>own</code>
+(LIBRARIES). A library function declared in your own file, rather than
+in its header, is taken at its word: its plain pointers only
+borrow.</li>
 <li>Unions, <code>setjmp</code>/<code>longjmp</code>, threads and C++
 aren&rsquo;t supported.</li>
 </ul>

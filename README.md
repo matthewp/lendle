@@ -368,9 +368,10 @@ native Linux build's on every test file (`tools/wasm/difftest.py`).
 | `unsafe { ... }` | no diagnostics inside this block (its effects are still tracked) |
 | `struct buf { char *ptr; size_t len; } slice(ptr, len);` | a slice type: `ptr` points to `len` elements. Only the type's own functions may index or offset `ptr`, or set either field, so the length its getters check against stays true (see "Bounds and slice types") |
 | `slice_impl(buf) char buf_get(...)` | before a function: it is one of `buf`'s own functions, trusted to index and offset like `unsafe` code, and to set `buf`'s fields. Names one or more slice types |
-| `unsafe stmt;` | permits raw pointer use (`[raw-deref]`), untracked places (`[untracked-*]`) and indexing and pointer arithmetic (`[bounds]`, `[slice-field]`) in one statement; other errors there are still reported. A declaration it makes stays in scope (`unsafe struct node *mut(_) n = r;` turns a raw pointer into a checked borrow) |
+| `unsafe stmt;` | permits raw pointer use (`[raw-deref]`), untracked places (`[untracked-*]`), indexing and pointer arithmetic (`[bounds]`, `[slice-field]`) and a pointer a library may keep (`[may-keep]`) in one statement; other errors there are still reported. A declaration it makes stays in scope (`unsafe struct node *mut(_) n = r;` turns a raw pointer into a checked borrow) |
 | `unsafe T f(...) { ... }` | the body of `f` isn't checked; its signature is trusted as written |
 | `#pragma lendle unsafe(file)` | this file isn't checked; its declarations are trusted as written |
+| `#pragma lendle borrows <zlib.h>` | the functions declared in that header (found as `#include` finds it; with no argument, in this file) only borrow the pointers they are given, `...` included: none keeps one after the call (see "Libraries") |
 
 Unannotated pointers take defaults (next section), so most parameters and
 locals need nothing. Annotations are needed where the defaults can't say
@@ -430,13 +431,17 @@ Checking is on for every file, and an unannotated pointer means this:
   see a plain pointer that may borrow from every argument.
 * **`main`**'s parameters stay unannotated (`argv` isn't borrowed from
   anyone the checker knows about).
-* **Trusted declarations** (system headers, `unsafe(file)` files) keep
-  unannotated pointers as plain pointers: a call borrows its pointer
-  arguments for the duration of the call (mutably if the parameter points
-  to non-const), and the result may borrow from all of them. libc's
-  allocation functions have built-in signatures on top of that (see
-  "Rules"). A redeclaration with annotations overrides both (see
-  "Redeclarations").
+* **Trusted declarations** (system headers, `unsafe(file)` files) aren't
+  checked, so lendle can't know what they do with a pointer. A call
+  borrows its pointer arguments (mutably if the parameter points to
+  non-const), and the result may borrow from all of them. A C library
+  function is taken to give them back when it returns, unless the
+  built-in table says it keeps one (`setvbuf`, `putenv`,
+  `pthread_create`'s argument). Any other library's function may keep a
+  pointer it is given: it must be an owner (which moves in) or static
+  data (see "Libraries"). libc's allocation functions have built-in
+  signatures on top of that (see "Rules"). A redeclaration with
+  annotations overrides both (see "Redeclarations").
 
 ### Redeclarations
 
@@ -469,6 +474,12 @@ error.
   signature. An unannotated redeclaration changes nothing, even one that
   comes before the system header (a project header may deprecate `strcpy`
   that way, `r20`).
+* **Libraries.** An annotated redeclaration of another library's
+  function is the user's claim about it, as for libc: its unannotated
+  pointers are borrows that end with the call. A variadic one's `...`
+  is still taken to keep what it is given, unless the redeclaration
+  has a `format` attribute. stubs/ holds such redeclarations for a few
+  common libraries.
 * **Headers.** A prototype in another file (a header) whose annotations
   differ from its annotated definition's is an error: other files see only
   the header, and are checked against it, lifetimes of what a `T **`
@@ -489,7 +500,8 @@ machine code with the annotation-free text).
   a block or as the body of an `if`, `else` or loop: it permits what
   `unsafe` is for, using raw pointers (`[raw-deref]`), places lendle
   can't follow (`[untracked-*]`), indexing and pointer arithmetic
-  (`[bounds]`, `[slice-field]`), and an unused result. Any other error
+  (`[bounds]`, `[slice-field]`), a pointer a library may keep
+  (`[may-keep]`), and an unused result. Any other error
   in the statement (a leak, a double free, a use after move) is still
   reported; to vouch for one, use a block (`unsafe { free(n); }`). A
   declaration stays in scope: `unsafe const struct node *ref(_) t =
@@ -502,13 +514,71 @@ machine code with the annotation-free text).
   need nothing special and are still checked. Marking any declaration of
   the function counts.
 * `#pragma lendle unsafe(file)`: the whole file (a `.c` or a header) isn't
-  checked, and its declarations are trusted like a system header's. In
+  checked, and its declarations are trusted like a system header's (so
+  its functions may keep the pointers they are given, unless the file
+  also says `#pragma lendle borrows`). In
   a normal build it is an unknown pragma; compilers ignore it, but
   `-Wall` warns unless `-Wno-unknown-pragmas` is given.
 
 An `unsafe` that is not right before a block, a statement or a function
 gets a warning. `unchecked` is the old name of the block form and still
 works.
+
+### Libraries
+
+A library's header says nothing lendle can check about what its
+functions do with the pointers they are given, and some keep one after
+the call: an HTTP client's `curl_easy_setopt` keeps the POST body until
+the transfer, and a logger may keep the name it is given. So an
+unannotated function declared in a system header (or an `unsafe(file)`
+file) that isn't the C library's may keep each pointer it is given, and
+what it is given must be an owner, which moves in, or static data:
+
+```c
+char *body = strdup(text);
+curl_easy_setopt(h, CURLOPT_POSTFIELDS, body);
+free(body);  // error: use of moved value 'body'
+```
+
+```c
+char body[64];
+curl_easy_setopt(h, CURLOPT_POSTFIELDS, body);
+// error: 'curl_easy_setopt' may keep the pointers passed in its '...',
+// but this one points to local variable 'body': ... [may-keep]
+```
+
+Not kept, so they need nothing: a pointer to `const` data that holds no
+pointers (`const char *`, `const struct point *`) and `const void *`
+(read as bytes); a handle, a pointer to a struct the header doesn't
+define (`sqlite3 *`, `SSL *`) or to a typedef of `void` (`CURL *`);
+function pointers; NULL; and raw pointers. A variadic function without
+a `format` attribute keeps what its `...` is given, with the same
+exceptions.
+
+To say what a library function does:
+
+* `#pragma lendle borrows <zlib.h>` (or `"mylib.h"`) in the code that
+  includes it says no function in that header keeps a pointer, `...`
+  included. With no argument, it says so of the file it is in: a
+  header of redeclarations starts with it.
+* An annotated redeclaration says it of one function: its unannotated
+  pointers borrow, `own` moves in, `ref(static)` keeps for good. A
+  variadic's `...` stays kept, unless it has a `format` attribute.
+* `unsafe` before the statement, for one call.
+
+stubs/ has headers of such redeclarations for curl and zlib (`lendle
+app.c -- -include stubs/curl.h`), with ownership too:
+`curl_easy_escape` returns an owner, freed with `curl_free`. To free
+something a library uses until a later call (`curl_easy_cleanup`), give
+it a raw pointer, which lendle doesn't track:
+
+```c
+char *raw r = (char *raw)body;  // gives the owner up
+unsafe curl_easy_setopt(h, CURLOPT_POSTFIELDS, r);
+curl_easy_perform(h);
+curl_easy_cleanup(h);
+unsafe free(r);
+```
 
 ### Rules
 
@@ -816,7 +886,7 @@ works.
 * **Function pointers** never need annotations. A call through one is
   checked against the pointer's type, with the same defaults as a
   function declaration; a function pointer type from a system header is
-  trusted like a libc function. Converting a function to a function
+  trusted like a function declared there (see "Libraries"). Converting a function to a function
   pointer type (initializing, assigning, passing, returning, a struct or
   array initializer, a cast) requires the two to agree on `own`, and on
   `mut` where the type says `ref`, for every parameter and the result,
@@ -825,17 +895,21 @@ works.
   borrows. (An argument for a system function's parameter is trusted.)
 * **libc** needs no annotated headers: lendle has a built-in table for
   unannotated functions declared in system headers. `malloc`, `calloc`,
-  `aligned_alloc`, `strdup`, `strndup`, `fopen`, `fdopen`, `tmpfile` and
-  `open_memstream` return owned pointers (`calloc`'s with null owned
+  `aligned_alloc`, `memalign`, `valloc`, `strdup`, `strndup`, `wcsdup`,
+  `fopen`, `fdopen`, `tmpfile`, `fmemopen`, `popen`, `opendir`,
+  `fdopendir`, `open_memstream`, `tempnam`, `canonicalize_file_name`,
+  `get_current_dir_name` and `backtrace_symbols` return owned pointers,
+  and so do `realpath` and `getcwd` given a NULL buffer (`calloc`'s with null owned
   fields; `memset(p, 0, n)` nulls them too, and re-initialises a struct
-  whose fields were dropped, like `*p = (T){0}`). `free` and `fclose`
+  whose fields were dropped, like `*p = (T){0}`). `free`, `fclose`,
+  `pclose`, `closedir`, `endmntent`, `freeaddrinfo` and `freeifaddrs`
   consume their argument. `realloc` and `reallocarray` return a new owner
   and take their argument only when they succeed: on NULL the old block
   is still yours, so `p = realloc(p, n)` is an error (it leaks `p` on
   failure; use a temporary). `memmove`'s arguments may overlap;
-  `memcpy`'s may not. `getline`, `getdelim`, `asprintf`, `vasprintf` and
-  `posix_memalign` fill an owned out-parameter (`char *own *`), so the
-  buffer must be freed. `scanf` and its relatives write through the
+  `memcpy`'s may not. `getline`, `getdelim`, `asprintf`, `vasprintf`,
+  `posix_memalign`, `getaddrinfo` and `getifaddrs` fill an owned
+  out-parameter (`char *own *`), so the buffer must be freed. `scanf` and its relatives write through the
   pointers in their variadic part (mutable borrows). `strchr`, `strrchr`,
   `strstr`, `strpbrk`, `memchr`, `memrchr`, `strchrnul`, `rawmemchr`,
   `strcasestr`, `memmem`, `index` and `rindex` return a shared borrow
@@ -846,11 +920,18 @@ works.
   use). `strtok_r`'s `saveptr` and `strsep`'s `*stringp` borrow the
   string, and so do their results (not the delimiters). Any other
   trusted function given `&q` for a `T **` parameter may store a pointer
-  into its other arguments there. Any other system-header
-  function borrows its pointer
-  arguments for the call (`mut` if the parameter points to non-const), and
-  the pointer it returns is assumed to borrow from all of them (so
-  `strchr(line, ',')` borrows `line`). A redeclaration with annotations
+  into its other arguments there. A few keep a pointer after the call:
+  `setvbuf`'s buffer, `putenv`'s string, `strtok`'s string,
+  `pthread_create`'s argument, `on_exit`'s, a thread's
+  stack, `aio_*` control blocks, the `sigevent` given to `timer_create`
+  (docs/core.md lists them all); what they are given must be an owner
+  (which moves in) or static data. Those that return 0 on success
+  (`pthread_create`, `setvbuf`, `putenv`) take an owner only when they
+  succeed, so `if (pthread_create(&t, NULL, run, arg) != 0) free(arg);`
+  is right. Any other libc function borrows its
+  pointer arguments for the call (`mut` if the parameter points to
+  non-const), and the pointer it returns is assumed to borrow from all
+  of them (so `strchr(line, ',')` borrows `line`). A redeclaration with annotations
   overrides all of this. (A table rather than a force-included header of
   annotated prototypes: such a header would have to include `<stdio.h>`
   and `<stdlib.h>` ahead of the file's own includes, which breaks files
@@ -1096,6 +1177,11 @@ demos/tokenize/tokenize.c:136:16: note: this region is open on one path but not 
   `slices.c` and `heartbleed.c` must also build with gcc and clang
   without lendle and give the same machine code as their annotation-free
   text.
+* **Stub headers** (`tests/stubs/*.c`): code using a library through
+  its stubs/ header, written as unit tests. `// needs-header: zlib.h`
+  skips the file where that header isn't installed, `// clang-args:
+  -include stubs/zlib.h` gives the compiler flags (paths from the
+  repository), and `LENDLE_TEST_ISYSTEM` adds directories to search.
 * **Demos**: (a) build with gcc and clang at `-O2 -Wall -Wextra -Werror`, run
   them, and compare the output with `expected.txt`; (b) run the checker on
   the correct version, which must give zero diagnostics; (c) run it once per
@@ -1113,7 +1199,8 @@ demos/tokenize/tokenize.c:136:16: note: this region is open on one path but not 
 
 * **Gap cases** (`tests/gaps/*.c`): the 141 cases of five reviews against
   Rust's rules, the 13 of the cgull trial, 11 of the curl trial and 7 of
-  a third trial (`tests/gaps/README.md`), the
+  a third trial and 5 of calls lendle can't see
+  (`tests/gaps/README.md`), the
   perf cases among them (a perf case may set its own time cap with
   `// time-limit: N`). Besides `expect-error:`, these use two
   markers that flip: `// known-gap: <text>` (Rust rejects this, lendle
@@ -2364,12 +2451,53 @@ Two others are left as they are, worked around in the core:
   s->v[i]`) is refused outside `slice_impl`; the getter is the way, and
   inlined it costs nothing.
 
+### Calls lendle can't see (after 0.2.2)
+
+The boundary to code lendle doesn't check failed open: a function
+declared in a system header or an `unsafe(file)` file was taken to give
+back every pointer when it returned. A buffer passed to curl's
+`curl_easy_setopt(h, CURLOPT_POSTFIELDS, buf)` and freed before the
+transfer, `setvbuf` given a local buffer, `putenv(s); free(s);` and
+`pthread_create` given `&counter` all passed, and so did a
+`curl_easy_escape` result leaked on an early return.
+
+Now the contract says, per parameter, whether the callee may keep what
+it is given (`docs/core.md`, "Calls lendle can't see"). A kept pointer
+must be an owner, which moves in, or static data; anything else is
+`[may-keep]`, with what it points to and the three ways out in the
+message. The C library has a table of the functions that keep (built
+from glibc's headers by tools/libc-names.py, which lists every C library
+name, plus BSD and macOS extras), and gained the ownership of
+`getaddrinfo`, `realpath(NULL)`, `popen`, `opendir` and the like. Other
+libraries' unannotated functions may keep every pointer except a
+pointer to `const` data with no pointers in it, `const void *`, a handle
+(a pointer to a struct the header doesn't define, or to a `void`
+typedef) and function pointers; a variadic without a `format`
+attribute keeps what its `...` is given. An annotated redeclaration is
+the programmer's claim about the function, and `#pragma lendle borrows
+<header>` is the audited claim about a whole header. stubs/ has curl's
+and zlib's, and `tests/stubs` checks them where the libraries are
+installed.
+
+The core needed no change: it calls only the C library. `k06` is fixed;
+`m01`-`m05` are the new gap cases, three of them the fail-open
+remainder listed under "What is not checked".
+
 ## What is not checked (honest limitations)
 
 * **Intraprocedural only.** Callees are trusted to honour their
   signatures. Functions in system headers, `unsafe` functions and
-  `unsafe(file)` files aren't checked at all, and a trusted callee is
-  assumed not to keep the pointers it is given.
+  `unsafe(file)` files aren't checked at all. A trusted callee that
+  isn't the C library's may keep what it is given, except a pointer to
+  `const` data with no pointers in it, `const void *`, a handle, or a
+  function pointer: a library that keeps one of those is missed until it
+  is redeclared (`ref(static)`). A C library function is assumed to keep
+  only what the built-in table says, and an unannotated library
+  function's pointer result is taken as a borrow, so a buffer it
+  allocates leaks unseen until the function is redeclared `own`. A
+  library's function declared in the project's own code (a copied
+  prototype, not its header) is checked code's declaration, whose
+  pointers borrow (`docs/core.md`, "Calls lendle can't see").
 * **Refused, not skipped.** What lendle can't name (an owner freed
   through storage a call returned, `c ? &a : &b`, a type spelling it
   can't read, a function pointer whose function it can't tell) is an
@@ -2478,8 +2606,12 @@ Two others are left as they are, worked around in the core:
     only to the end of the full expression; a pointer to it is kept.
   * `k01` globals and statics, `k03` unions, `k04` `setjmp`, `k05` arrays
     of owners (and `k07`, a struct holding an array of structs with owned
-    fields, copied), `k06` trusted callees that keep pointers (`strtok`)
-    or resources lendle has no table for (`opendir`), all listed above.
+    fields, copied), all listed above. (`k06`, trusted callees that
+    keep pointers and resources lendle had no table for, is fixed.)
+  * Calls lendle can't see: `m03`, a library function's result that the
+    caller must free; `m04`, a library keeping a `const char *`; `m05`,
+    a library function declared by a copied prototype. All listed
+    above; a redeclaration says what the function does.
   * `b08` (c): a compound literal with an owned field
     (`show(&(struct str){strdup(s), n})`) leaks unseen: like `h18`, the
     literal's lifetime isn't ended at its block.
@@ -2613,6 +2745,9 @@ bench/                  generators, timing table (make bench), snapshot.sh
 tests/unit/*.c, *.h     unit tests with expect-error comments (headers, lendle-args: see Tests)
 tests/gaps/*.c          the Rust-review cases, with known-gap markers that flip
 tools/matrix.py         the primitive x context matrix generator (make matrix)
+tools/libc-names.py     writes tool/LibcNames.inc, the C library's function names
+stubs/                  redeclarations of common libraries' functions (curl, zlib)
+tests/stubs/*.c         code using the stubs/ headers, run where the library is installed
 docs/core.md            the contract and the primitives the core is built from
 demos/<name>/           the demo programs and their run fixtures
 site/                   the project page, a cgull program (site/README.md)
