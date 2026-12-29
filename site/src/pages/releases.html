@@ -12,6 +12,46 @@ installed the first, or download the new archive and replace the old one,
 change between versions while Lendle is young; when one does, the notes
 here say how to update your code.</p>
 
+<h2>0.3.0</h2>
+<p><b>December 29, 2026.</b> Libraries: <code>lendle</code> no longer
+assumes that a function it can&rsquo;t see gives your pointers back when
+it returns. This breaks code that 0.2 accepted; see below for how to say
+what a library does.
+<a href="https://github.com/matthewp/lendle/releases/tag/v0.3.0">Download
+it from GitHub</a>.</p>
+<ul>
+<li><b>Library functions may keep pointers</b> (breaking). A function
+from a library header, with no annotations, may keep each pointer it is
+given, so what you pass it must be an owner, which moves in, or static
+data. <code>const char *</code> and <code>const void *</code> arguments,
+handles to undefined structs (<code>CURL *</code>), function pointers and
+<code>NULL</code> are fine as they are. Arguments passed through
+<code>...</code> are judged the same way, unless the function has a
+<code>format</code> attribute. The errors end in
+<code>[may-keep]</code>. See <a href="/guide#libraries">Libraries</a>.</li>
+<li><b>Saying what a library does.</b> Redeclare a function with
+annotations (a plain pointer borrows, <code>own</code> takes it over,
+<code>ref(static)</code> keeps it for good), or mark a whole header with
+<code>#pragma lendle borrows &lt;zlib.h&gt;</code> when its functions
+only borrow. <code>unsafe</code> before a statement permits one
+call.</li>
+<li><b>The C library is known.</b> Its functions only borrow, except for
+the ones that keep a pointer: <code>setvbuf</code>, <code>putenv</code>,
+<code>strtok</code>, the argument to <code>pthread_create</code>,
+<code>aio_*</code>, <code>tsearch</code>, <code>fmemopen</code> and
+others. Those that report success with 0 take an owner only when they
+succeed.</li>
+<li><b>More of the C library hands out owners:</b>
+<code>getaddrinfo</code>, <code>getifaddrs</code>, <code>popen</code>,
+<code>opendir</code>, <code>realpath</code> and <code>getcwd</code> with
+a <code>NULL</code> buffer, <code>wcsdup</code>,
+<code>backtrace_symbols</code> and others.</li>
+<li><b>Stubs for curl and zlib</b> in the repository&rsquo;s
+<a href="https://github.com/matthewp/lendle/tree/main/stubs"><code>stubs/</code></a>:
+annotated declarations to include before your code
+(<code>-- -include stubs/curl.h</code>).</li>
+</ul>
+
 <h2>0.2.2</h2>
 <p><b>December 29, 2026.</b> Lendle is on npm again
 (<code>npm i -g @matthewp/lendle</code>); 0.2.1 didn&rsquo;t reach it.
